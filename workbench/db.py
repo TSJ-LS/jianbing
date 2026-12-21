@@ -1,0 +1,291 @@
+"""工作台数据层（M0）。
+
+- get_conn(): SQLite 连接统一开启 WAL + busy_timeout=30000
+- backup_db(): 用 sqlite3.Connection.backup() 生成在线一致快照，保留最近 20 份
+- file_lock(): Windows 兼容的跨平台文件锁（os.O_CREAT | os.O_EXCL + 超时重试 + finally 清理）
+- migrate_feedback(): feedback 表一次性加 candidate_id / draft_id 列并回填历史行
+- feedback_attribution(): 归因读取，对 candidate_id 仍为 NULL 的旧行做 email/company fallback
+"""
+import contextlib
+import os
+import re
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DB = ROOT / "02-线索" / "leads.db"
+BACKUP_DIR = ROOT / "02-线索" / "backups"
+BACKUP_KEEP = 20
+FEEDBACK_EXTRA_COLUMNS = (("candidate_id", "INTEGER"), ("draft_id", "INTEGER"))
+
+
+def get_conn(db_path=DB):
+    """返回统一配置的连接：WAL + busy_timeout=30000，Row 工厂。"""
+    con = sqlite3.connect(str(db_path), timeout=30.0)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=30000")
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
+
+
+@contextlib.contextmanager
+def file_lock(path, timeout=15.0, poll=0.05, stale_after=300.0):
+    """跨平台文件锁 context manager。
+
+    os.open(O_CREAT | O_EXCL) 原子创建锁文件；超时抛 TimeoutError；退出时删锁文件。
+    超过 stale_after 秒的陈旧锁（进程崩溃残留）会被清掉后重试。
+    """
+    lock_path = Path(path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            break
+        except FileExistsError:
+            try:
+                if stale_after and (time.time() - lock_path.stat().st_mtime) > stale_after:
+                    lock_path.unlink()
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError("等待文件锁超时：%s（%.0fs）" % (lock_path, timeout))
+            time.sleep(poll)
+    try:
+        os.write(fd, ("pid=%d\n" % os.getpid()).encode("ascii"))
+        yield
+    finally:
+        try:
+            os.close(fd)
+        finally:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
+
+def _prune_backups(out_dir, keep):
+    """只清理本模块生成的 leads-<ts>-<tag>.db，按文件名（时间戳前缀）保留最新 keep 份。"""
+    files = sorted(out_dir.glob("leads-*.db"), key=lambda p: p.name)
+    removed = []
+    if keep > 0 and len(files) > keep:
+        for p in files[:-keep]:
+            try:
+                p.unlink()
+                removed.append(p)
+            except OSError:
+                pass
+    return removed
+
+
+def backup_db(tag="manual", db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
+    """在线备份到 02-线索/backups/，返回备份文件 Path；自动保留最近 keep 份。"""
+    db_path = Path(db_path)
+    out_dir = Path(backup_dir) if backup_dir else BACKUP_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(tag or "manual")).strip("-") or "manual"
+    dest = out_dir / ("leads-%s-%s.db" % (datetime.now().strftime("%Y%m%d-%H%M%S-%f"), safe_tag))
+    with file_lock(out_dir / ".backup.lock"):
+        src = get_conn(db_path)
+        dst = sqlite3.connect(str(dest))
+        try:
+            # 必须走 SQLite Backup API：WAL 模式下 shutil.copy 可能拿到坏快照
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        _prune_backups(out_dir, keep)
+    return dest
+
+
+# ─────────────────────────── feedback 迁移与回填 ───────────────────────────
+def _rows_as_dicts(cur):
+    keys = [d[0] for d in cur.description]
+    return [dict(zip(keys, r)) for r in cur.fetchall()]
+
+
+def _norm_company(s):
+    return re.sub(r"\s+", " ", str(s or "").strip().lower())
+
+
+def _split_emails(s):
+    return [x.strip().lower() for x in re.split(r"[\s,;]+", str(s or "")) if "@" in x]
+
+
+def _split_domains(s):
+    return [x.strip().lower() for x in re.split(r"[\s,;]+", str(s or "")) if x.strip()]
+
+
+def _build_lookup(con):
+    """一次性构建 feedback 归因用的反查表（只读）。"""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    lookup = {
+        "cand_by_email": {}, "cand_by_domain": {}, "cand_by_company": {},
+        "cand_by_id": {}, "draft_cids_by_email": {}, "drafts_by_cid": {}, "draft_by_id": {},
+        "lead_to_cid": {}, "contact_to_cid": {},
+    }
+
+    def add(bucket, key, cid):
+        if key and cid is not None:
+            lookup[bucket].setdefault(key, set()).add(cid)
+
+    if "candidates" in tables:
+        for r in _rows_as_dicts(con.execute(
+                "SELECT id, company, name, verified_email, gh_email, emails, domain, root_domain, tree_node_id "
+                "FROM candidates")):
+            cid = r["id"]
+            lookup["cand_by_id"][cid] = {"id": cid, "company": r["company"] or r["name"] or "",
+                                         "tree_node_id": r["tree_node_id"] or ""}
+            for em in _split_emails(r["verified_email"]) + _split_emails(r["gh_email"]) + _split_emails(r["emails"]):
+                add("cand_by_email", em, cid)
+            for dom in (r["domain"], r["root_domain"]):
+                add("cand_by_domain", _split_domains(dom)[0] if _split_domains(dom) else "", cid)
+            add("cand_by_company", _norm_company(r["company"]), cid)
+
+    if "outreach_drafts" in tables:
+        for r in _rows_as_dicts(con.execute(
+                "SELECT id, candidate_id, recipient_email, hook_type, sku_price_tag, gate_tag, card_date "
+                "FROM outreach_drafts")):
+            cid = r["candidate_id"]
+            info = {"id": r["id"], "candidate_id": cid, "recipient_email": r["recipient_email"] or "",
+                    "hook_type": r["hook_type"] or "", "sku_price_tag": r["sku_price_tag"] or "",
+                    "gate_tag": r["gate_tag"] or "", "card_date": r["card_date"] or ""}
+            lookup["draft_by_id"][r["id"]] = info
+            if cid is not None:
+                lookup["drafts_by_cid"].setdefault(cid, []).append(info)
+            if r["recipient_email"]:
+                add("draft_cids_by_email", r["recipient_email"].strip().lower(), cid)
+
+    if "leads" in tables:
+        leads = _rows_as_dicts(con.execute("SELECT id, company, domain, contact_email FROM leads"))
+        for r in leads:
+            cid = _unique(lookup["cand_by_email"].get((r["contact_email"] or "").strip().lower()))
+            if cid is None:
+                for dom in _split_domains(r["domain"]):
+                    cid = _unique(lookup["cand_by_domain"].get(dom))
+                    if cid is not None:
+                        break
+            if cid is None:
+                cid = _unique(lookup["cand_by_company"].get(_norm_company(r["company"])))
+            if cid is not None:
+                lookup["lead_to_cid"][r["id"]] = cid
+
+    if "contacts" in tables:
+        for r in _rows_as_dicts(con.execute("SELECT id, lead_id, email FROM contacts")):
+            cid = _unique(lookup["cand_by_email"].get((r["email"] or "").strip().lower()))
+            if cid is None and r["lead_id"] is not None:
+                cid = lookup["lead_to_cid"].get(r["lead_id"])
+            if cid is not None:
+                lookup["contact_to_cid"][r["id"]] = cid
+
+    return lookup
+
+
+def _unique(ids):
+    return next(iter(ids)) if ids and len(ids) == 1 else None
+
+
+def _resolve_candidate(row, lookup):
+    """按 email（草稿收件人/候选人邮箱/联系人邮箱）→ contact_id → lead_id → company 反查，歧义即跳过。"""
+    email = (row.get("email") or "").strip().lower()
+    if email:
+        for bucket in ("draft_cids_by_email", "cand_by_email"):
+            cid = _unique(lookup[bucket].get(email))
+            if cid is not None:
+                return cid
+    if row.get("contact_id") is not None:
+        cid = lookup["contact_to_cid"].get(row["contact_id"])
+        if cid is not None:
+            return cid
+    if row.get("lead_id") is not None:
+        cid = lookup["lead_to_cid"].get(row["lead_id"])
+        if cid is not None:
+            return cid
+    return _unique(lookup["cand_by_company"].get(_norm_company(row.get("company"))))
+
+
+def _resolve_draft(row, cid, lookup):
+    """精确锁定草稿：优先同邮箱草稿；无邮箱时仅当该候选只有 1 封草稿才认。"""
+    cand_drafts = lookup["drafts_by_cid"].get(cid) or []
+    email = (row.get("email") or "").strip().lower()
+    if email:
+        hits = [d["id"] for d in cand_drafts if (d["recipient_email"] or "").strip().lower() == email]
+        return hits[0] if len(hits) == 1 else None
+    return cand_drafts[0]["id"] if len(cand_drafts) == 1 else None
+
+
+def migrate_feedback(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
+    """feedback 表一次性加列（缺哪列补哪列）+ 旧行回填；幂等。返回摘要 dict。"""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    created = False
+    if "feedback" not in tables:
+        con.execute("""CREATE TABLE feedback (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            lead_id INTEGER, contact_id INTEGER,
+            company TEXT, person TEXT, email TEXT,
+            result TEXT, note TEXT,
+            refer_name TEXT, refer_email TEXT,
+            logged_at TEXT)""")
+        created = True
+    cols = {r[1] for r in con.execute("PRAGMA table_info(feedback)")}
+    missing = [name for name, _ in FEEDBACK_EXTRA_COLUMNS if name not in cols]
+    if missing:
+        if not created and Path(db_path).exists() and str(db_path) != ":memory:":
+            backup_db("before-feedback-migration", db_path=db_path, backup_dir=backup_dir, keep=keep)
+        for name in missing:
+            con.execute("ALTER TABLE feedback ADD COLUMN %s INTEGER" % name)
+        con.commit()
+    added = list(missing)
+
+    lookup = _build_lookup(con)
+    rows = _rows_as_dicts(con.execute(
+        "SELECT id, lead_id, contact_id, company, email, candidate_id, draft_id FROM feedback"))
+    filled_c = filled_d = 0
+    for row in rows:
+        cid = row["candidate_id"]
+        if cid is None:
+            cid = _resolve_candidate(row, lookup)
+            if cid is not None:
+                con.execute("UPDATE feedback SET candidate_id=? WHERE id=?", (cid, row["id"]))
+                filled_c += 1
+        if row["draft_id"] is None and cid is not None:
+            did = _resolve_draft(row, cid, lookup)
+            if did is not None:
+                con.execute("UPDATE feedback SET draft_id=? WHERE id=?", (did, row["id"]))
+                filled_d += 1
+    con.commit()
+    unresolved = con.execute("SELECT COUNT(*) FROM feedback WHERE candidate_id IS NULL").fetchone()[0]
+    return {"created": created, "added_columns": added, "backfilled_candidate": filled_c,
+            "backfilled_draft": filled_d, "unresolved": unresolved, "total": len(rows)}
+
+
+def feedback_attribution(con):
+    """读 feedback 并做只读 fallback 归因（旧行 candidate_id 为空时按 email/company 反查）。"""
+    lookup = _build_lookup(con)
+    out = []
+    for row in _rows_as_dicts(con.execute("SELECT * FROM feedback ORDER BY id")):
+        cid = row.get("candidate_id")
+        if cid is None:
+            cid = _resolve_candidate(row, lookup)
+        did = row.get("draft_id")
+        if did is None and cid is not None:
+            did = _resolve_draft(row, cid, lookup)
+        draft = lookup["draft_by_id"].get(did) if did is not None else None
+        cand = lookup["cand_by_id"].get(cid) if cid is not None else None
+        out.append({
+            "id": row["id"], "candidate_id": cid, "draft_id": did,
+            "company": row.get("company") or "", "email": row.get("email") or "",
+            "result": row.get("result") or "", "note": row.get("note") or "",
+            "logged_at": row.get("logged_at") or "",
+            "hook_type": draft["hook_type"] if draft else "",
+            "sku_price_tag": draft["sku_price_tag"] if draft else "",
+            "card_date": draft["card_date"] if draft else "",
+            "tree_node_id": cand["tree_node_id"] if cand else "",
+            "company_resolved": cand["company"] if cand else "",
+            "resolved": bool(cid is not None),
+        })
+    return out

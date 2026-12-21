@@ -490,6 +490,55 @@ def _is_animatronics_row(r):
         r"dark\s*ride|暗黑骑乘|橱窗|特效|道具|\bprop(?:s)?\b", txt, re.I))
 
 
+_CONTACT_SPLIT_RE = re.compile(r"\s*(?:/|、|;|,|&|\band\b)\s*", re.I)
+_CONTACT_TITLE_RE = re.compile(r"^(?:Dr|Prof|Mr|Mrs|Ms|Mx|Ing|Dipl\.?\s*-?\s*Ing)\.?\s+", re.I)
+
+
+def extract_contact_names(contact):
+    """从 f_contact 提取真人姓名（支持 /、/;/,/& 多人与 Dr. 等头衔）。"""
+    out = []
+    for part in _CONTACT_SPLIT_RE.split(contact or ""):
+        nm = _CONTACT_TITLE_RE.sub("", part.strip()).strip(" .-")
+        if len(nm) < 3 or not re.search(r"[A-Za-zÀ-ÿ]", nm):
+            continue
+        if nm.lower() not in {x.lower() for x in out}:
+            out.append(nm)
+    return out
+
+
+def direct_upgrade_dm(row, extra_domains=None):
+    """已核实 f_contact 的终端：不请求 Tavily，直接生成 4 种常见邮箱格式。"""
+    names = extract_contact_names(row["f_contact"] if "f_contact" in row.keys() else "")
+    if not names:
+        return None
+    root = (row["root_domain"] if "root_domain" in row.keys() else "") or ""
+    dom = (row["domain"] if "domain" in row.keys() else "") or ""
+    base = (root or dom).strip().lower().replace("https://", "").replace("http://", "").strip("/")
+    if base.startswith("www."):
+        base = base[4:]
+    doms = []
+    for d in [base] + list(extra_domains or []):
+        d = (d or "").strip().lower().replace("https://", "").replace("http://", "").strip("/").rstrip(".")
+        if d.startswith("www."):
+            d = d[4:]
+        if d and "." in d and d not in doms:
+            doms.append(d)
+    cands = []
+    for d in doms:
+        for nm in names:
+            # 直推不使用公开样本反推格式：role_account 的 shop@/info@ 不能代表个人前缀
+            for e in guess_emails(nm, d, None, row["company_size"] if "company_size" in row.keys() else None,
+                                  row["employees_count"] if "employees_count" in row.keys() else None,
+                                  allow_multi=True):
+                if e not in cands:
+                    cands.append(e)
+    if not cands:
+        return None
+    return {"email": cands[0], "emails": cands, "name": " / ".join(names),
+            "title": (row["f_contact_title"] if "f_contact_title" in row.keys() else "") or "",
+            "source": "f_contact"}
+
+
 def select_infer_targets(con, upgrade=False):
     if upgrade:
         rows = con.execute("""
@@ -500,7 +549,6 @@ def select_infer_targets(con, upgrade=False):
               AND COALESCE(verify_status,'')='role_account'
               AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
               AND COALESCE(verify_note,'') NOT LIKE '%[upgrade]%'
-              AND COALESCE(f_contact,'')='' AND COALESCE(hunter_name,'')=''
             ORDER BY COALESCE(servo_hits,0) DESC, id""").fetchall()
     else:
         rows = con.execute("""
@@ -523,43 +571,57 @@ def select_infer_targets(con, upgrade=False):
     return out
 
 
-def run_infer_dm(domains=None, dry_run=False, limit=0, upgrade=False):
+def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_domains=None):
     con = sqlite3.connect(DB, timeout=30)
     con.row_factory = sqlite3.Row
     ensure_inferred_col(con)
     keys = load_keys()
-    if not keys:
-        print("❌ 没有 Tavily key")
-        con.close()
-        return 2
     rows = select_infer_targets(con, upgrade=upgrade)
     if domains:
         ds = {d.lower().replace("www.", "") for d in domains}
-        rows = [r for r in rows if (r["domain"] or "").lower().replace("www.", "") in ds]
+        rows = [r for r in rows if any(
+            (r[k] or "").lower().replace("www.", "") in ds
+            for k in ("domain", "root_domain") if k in r.keys())]
     if limit:
         rows = rows[:limit]
+    if not keys and not upgrade:
+        print("❌ 没有 Tavily key")
+        con.close()
+        return 2
     print(f"【--{'upgrade-role' if upgrade else 'infer-dm'}】目标 {len(rows)} 家（dry-run={dry_run}）\n")
     hit = 0
     for r in rows:
-        dm = infer_dm_one(r, keys)
+        dm = None
+        if upgrade:
+            dm = direct_upgrade_dm(r, extra_domains=extra_domains)
+        if dm is None:
+            if not keys:
+                print(f"  · {r['name'][:24]:<26}{(r['domain'] or '')[:26]:<28}无 Tavily key，且无可用 f_contact，跳过")
+                continue
+            dm = infer_dm_one(r, keys)
         if not dm:
             print(f"  · {r['name'][:24]:<26}{(r['domain'] or '')[:26]:<28}未找到决策人")
             continue
         name, title = (dm.get("name") or "").strip(), (dm.get("title") or "").strip()
         dom = (r["domain"] or "").strip().lower()
         email = (dm.get("email") or "").strip().lower()
-        cand_list = [email] if email else []
-        if not cand_list:
-            sample = [x.strip() for x in (r["emails"] or "").split(",") if x.strip()]
-            # 已拿到真名 + 非 catch_all 优质终端（trigger 已保证）→ 允许最多 4 种常见格式
-            cand_list = guess_emails(name, dom, sample, r["company_size"],
-                                     r["employees_count"], allow_multi=True)
+        if dm.get("source") == "f_contact":
+            cand_list = [x.strip().lower() for x in (dm.get("emails") or []) if x]
+        else:
+            cand_list = [email] if email else []
+            if not cand_list:
+                sample = [x.strip() for x in (r["emails"] or "").split(",") if x.strip()]
+                # 已拿到真名 + 非 catch_all 优质终端（trigger 已保证）→ 允许最多 4 种常见格式
+                cand_list = guess_emails(name, dom, sample, r["company_size"],
+                                         r["employees_count"], allow_multi=True)
         if not name or not cand_list:
             print(f"  · {r['name'][:24]:<26}{dom:<28}信息不全（name={name!r}）")
             continue
         hit += 1
         email = cand_list[0]
         payload = {"email": email, "emails": cand_list, "name": name, "title": title}
+        if dm.get("source"):
+            payload["source"] = dm["source"]
         old_mails = [x.strip() for x in (r["emails"] or "").split(",") if x.strip()]
         new_mails = list(cand_list) + [m for m in old_mails if m.lower() not in {c.lower() for c in cand_list}]
         print(f"  ✅ {r['name'][:24]:<26}{dom:<28}{name} / {title or '—'} → {' | '.join(cand_list)}")
@@ -567,12 +629,10 @@ def run_infer_dm(domains=None, dry_run=False, limit=0, upgrade=False):
             con.execute("UPDATE candidates SET inferred_dm=?, emails=? WHERE id=?",
                         (json.dumps(payload, ensure_ascii=False),
                          join_emails_fit(new_mails, 250), r["id"]))
-    if not dry_run:
-        con.commit()
+            con.commit()          # 每家立刻落盘，防 560s 超时整趟白跑
     print(f"\n命中 {hit}/{len(rows)} 家{'（dry-run 未写库）' if dry_run else ''}")
     con.close()
     return 0
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -582,13 +642,17 @@ def main():
     ap.add_argument("--upgrade-role", action="store_true",
                     help="2026-12-21：对 role_account 的优质终端二次定人（写 inferred_dm，交给 verify_api --upgrade-role）")
     ap.add_argument("--dry-run", action="store_true", help="配合 --infer-dm/--upgrade-role：只打印不写库")
-    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=20,
+                    help="默认 20 家；显式 --limit 0 全量")
+    ap.add_argument("--extra-domains", default="",
+                    help="配合 --upgrade-role：额外推导域名（逗号分隔，如 isento.de）")
     a = ap.parse_args()
 
     if a.infer_dm or a.upgrade_role:
         doms = [d.strip() for d in a.domains.split(",") if d.strip()] if a.domains else None
+        extra = [x.strip() for x in a.extra_domains.split(",") if x.strip()]
         return run_infer_dm(domains=doms, dry_run=a.dry_run, limit=a.limit,
-                            upgrade=a.upgrade_role)
+                            upgrade=a.upgrade_role, extra_domains=extra)
 
     con = sqlite3.connect(DB, timeout=30)
     con.row_factory = sqlite3.Row

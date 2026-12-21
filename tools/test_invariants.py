@@ -902,6 +902,8 @@ def main():
     # 坏 key 切换：k1 401 耗尽 → DAILY_LEFT[k1]=0，自动切 k2 成功
     _orig_keys18, _orig_dl18 = _va.KEYS, dict(_va.DAILY_LEFT)
     _orig_il18, _orig_open18, _orig_used18, _orig_db18 = dict(_va.INSTANT_LEFT), _va._open, _va.used, _va.DB
+    _orig_sleep18 = _va.time.sleep
+    _va.time.sleep = lambda *a: None
     _tmpd18 = _tf18.mkdtemp()
     _tmpdb18 = Path(_tmpd18) / "v.db"
     _tcon18 = _sq18.connect(str(_tmpdb18))
@@ -937,6 +939,7 @@ def main():
     finally:
         _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT = _orig_keys18, _orig_dl18, _orig_il18
         _va._open, _va.used, _va.DB = _orig_open18, _orig_used18, _orig_db18
+        _va.time.sleep = _orig_sleep18
 
     # 推箱失败 / 质检失败 → main 返回非零
     import outreach_push as _op18
@@ -1286,6 +1289,86 @@ def main():
           and bool(_or21.RE_EXEC.search("CEO")))
     check("seed_queue 输出区分现有/本次新增",
           "本次新增" in (Path(__file__).resolve().parent / "seed_queue.py").read_text(encoding="utf-8"))
+
+
+    # ── [23] 2026-12-21 B 线：综合电商拦截 / f_contact 直推 / 预算语义 / 退避 ──
+    print()
+    print("[23] 2026-12-21 B 线：大型综合电商拦截 / f_contact 直推 / 预算语义")
+    check("classify: digitec.ch 域名级硬拦截 → rejected",
+          _cl21.classify({"domain": "digitec.ch", "name": "Digitec",
+                          "f_what": "在线数码商城", "location": "瑞士"})[0] == "hard_reject")
+    check("classify: 垂直机器人/RC 店不被大型综合电商规则误杀",
+          _cl21.classify({"domain": "nodna.de", "name": "Nodna",
+                          "f_what": "robot kit shop for STEM education", "location": "德国"})[0] != "hard_reject")
+    _src23 = _j19.loads((Path(__file__).resolve().parent / "sources.json").read_text(encoding="utf-8"))
+    check("sources.json global_exclude: 大型综合电商域名已入列",
+          all(x in _src23["global_exclude"] for x in ("digitec", "galaxus", "bol.com", "fnac", "mediamarkt", "rakuten")))
+    check("email_hunt: f_contact 多姓名/Dr. 头衔可解析",
+          _eh19.extract_contact_names("Dr. Shota Okujava / Dr. Jürgen Baier")
+          == ["Shota Okujava", "Jürgen Baier"])
+    _row23 = {"root_domain": "pib.rocks", "domain": "shop.pib.rocks",
+              "f_contact": "Dr. Shota Okujava / Dr. Jürgen Baier",
+              "f_contact_title": "Co-Founder/CEO / Co-Founder",
+              "emails": "shop@pib.rocks", "company_size": None, "employees_count": None}
+    _dm23 = _eh19.direct_upgrade_dm(_row23, extra_domains=["isento.de"])
+    check("email_hunt: f_contact 直推不靠 Tavily，2 人×2 域×4 格式",
+          _dm23 and _dm23.get("source") == "f_contact"
+          and "shota.okujava@pib.rocks" in _dm23["emails"]
+          and "juergen.baier@isento.de" in _dm23["emails"]
+          and len(_dm23["emails"]) == 16,
+          str(_dm23 and _dm23.get("emails")))
+    import inspect as _inspect23
+    check("email_hunt: infer/upgrade 默认 limit=20，且支持 --limit 0 全量",
+          _inspect23.signature(_eh19.run_infer_dm).parameters["limit"].default == 20
+          and "default=20" in (Path(__file__).resolve().parent / "email_hunt.py").read_text(encoding="utf-8"))
+    check("harvest_tavily: 连续失败/432 退出并提示切 web_search",
+          "web_search" in (Path(__file__).resolve().parent / "harvest_tavily.py").read_text(encoding="utf-8")
+          and "return 3 if aborted else 0" in (Path(__file__).resolve().parent / "harvest_tavily.py").read_text(encoding="utf-8"))
+
+    # verify 预算：瞬时失败不扣 used/DAILY_LEFT；收到有效 JSON 才扣
+    _orig23 = (_va.KEYS, dict(_va.DAILY_LEFT), dict(_va.INSTANT_LEFT), _va._open, _va.used, _va.DB, _va.time.sleep)
+    _td23 = _tf18.mkdtemp()
+    _db23 = Path(_td23) / "v.db"
+    _c23 = _sq18.connect(str(_db23))
+    _c23.execute("CREATE TABLE usage_log (email TEXT, domain TEXT, key_idx INTEGER, status TEXT)")
+    _c23.commit(); _c23.close()
+    try:
+        _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT, _va.used, _va.DB = ["k1"], {"k1": 1}, {}, 0, _db23
+        _va.time.sleep = lambda *a: None
+        class _FailOpen23:
+            def __enter__(self): raise TimeoutError("net down")
+            def __exit__(self, *a): return False
+        _va._open = lambda *a, **k: _FailOpen23()
+        _st23, _ = _va.verify("a@b.com", 5)
+        check("verify: 瞬时失败不扣 used/DAILY_LEFT", _st23 == "error" and _va.used == 0 and _va.DAILY_LEFT.get("k1") == 1,
+              f"{_st23} used={_va.used} dl={_va.DAILY_LEFT}")
+        class _OkOpen23:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"status":"safe"}'
+        _va._open = lambda *a, **k: _OkOpen23()
+        _st23b, _ = _va.verify("a@b.com", 5)
+        check("verify: 有效响应才扣 used/DAILY_LEFT", _st23b == "safe" and _va.used == 1 and _va.DAILY_LEFT.get("k1") == 0,
+              f"{_st23b} used={_va.used} dl={_va.DAILY_LEFT}")
+        # quota 瞬时失败后成功（退避重试）
+        _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT, _va.used = ["k1"], {}, {}, 0
+        _cnt23 = {"n": 0}
+        class _QOk23:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"remaining_daily_credits": 7, "remaining_instant_credits": 3}'
+        def _qopen23(url, timeout=25):
+            _cnt23["n"] += 1
+            if _cnt23["n"] < 3:
+                raise TimeoutError("transient")
+            return _QOk23()
+        _va._open = _qopen23
+        _qd23, _qi23, _qok23 = _va.quota()
+        check("quota: 瞬时失败退避重试后恢复，不把余额当 0",
+              _qd23 == 7 and _qi23 == 3 and _qok23 is True and _cnt23["n"] == 3,
+              f"{_qd23}/{_qi23}/{_qok23} tries={_cnt23['n']}")
+    finally:
+        _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT, _va._open, _va.used, _va.DB, _va.time.sleep = _orig23
 
     return 1 if FAILED else 0
 

@@ -1,0 +1,129 @@
+"""工作台启动入口（M4）。
+
+默认且仅监听 127.0.0.1:8787（--port 可改端口，不提供 0.0.0.0）。
+启动时先做只读体检（DB 存在 / WAL / 只读查询 / feedback 列 / DeepSeek Key 尾号），
+若 feedback 缺列则按计划先 backup() 再做一次性迁移；然后打印本机访问地址并启动。
+
+用法：
+    python tools/workbench.py                # 127.0.0.1:8787
+    python tools/workbench.py --port 8788
+"""
+import argparse
+import sqlite3
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+# 注意：tools/workbench.py 与 workbench/ 包同名 → ROOT 必须排在 TOOLS 前面
+for _p in (str(ROOT), str(TOOLS)):
+    while _p in sys.path:
+        sys.path.remove(_p)
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(ROOT))
+
+DB = ROOT / "02-线索" / "leads.db"
+HOST = "127.0.0.1"
+DEFAULT_PORT = 8787
+
+
+def _ro_conn():
+    return sqlite3.connect(Path(DB).resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def _feedback_cols():
+    con = _ro_conn()
+    try:
+        return {r[1] for r in con.execute("PRAGMA table_info(feedback)")}
+    finally:
+        con.close()
+
+
+def ensure_feedback_migration():
+    """feedback 缺 candidate_id / draft_id 时按 M0 方案先 backup 再迁移（已就位则直接返回 None）。"""
+    try:
+        cols = _feedback_cols()
+    except sqlite3.Error:
+        return None
+    if {"candidate_id", "draft_id"} <= cols:
+        return None
+    from workbench.db import get_conn, migrate_feedback
+    con = get_conn(DB)
+    try:
+        return migrate_feedback(con, db_path=DB)
+    finally:
+        con.close()
+
+
+def startup_health():
+    """只读体检，返回 (ok, lines)。不写库、不切 journal_mode。"""
+    if not DB.is_file():
+        return False, ["❌ 找不到数据库：%s" % DB]
+    try:
+        con = _ro_conn()
+        try:
+            jm = str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            n = con.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]
+            cols = {r[1] for r in con.execute("PRAGMA table_info(feedback)")}
+        finally:
+            con.close()
+    except Exception as e:
+        return False, ["❌ 只读体检失败：%s" % e]
+    lines = []
+    if jm == "wal":
+        lines.append("✅ WAL 模式：wal")
+    else:
+        lines.append("⚠️ journal_mode=%s（期望 wal）" % jm)
+    lines.append("✅ 只读体检：candidates %d 行可读" % n)
+    if {"candidate_id", "draft_id"} <= cols:
+        lines.append("✅ feedback 迁移就位（candidate_id / draft_id）")
+    else:
+        lines.append("⚠️ feedback 缺 candidate_id / draft_id（启动时会先 backup 再迁移）")
+    try:
+        import llm_client
+        try:
+            cfg = llm_client.get_config()
+            tail = cfg["api_key"][-4:] if len(cfg["api_key"]) >= 4 else cfg["api_key"]
+            lines.append("✅ DeepSeek Key 已配置（尾号 %s，model=%s）" % (tail, cfg["model"]))
+        except llm_client.LLMConfigError as e:
+            lines.append("⚠️ %s（其余页面可用，AI 重写不可用）" % e)
+    except Exception as e:  # noqa: BLE001
+        lines.append("⚠️ DeepSeek Key 状态检查失败：%s" % e)
+    return jm == "wal", lines
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="尖兵外贸获客工作台 v1（仅监听 127.0.0.1，无 0.0.0.0 选项）")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口（默认 8787；仅绑定 127.0.0.1）")
+    a = ap.parse_args(argv)
+    if not (1 <= a.port <= 65535):
+        ap.error("--port 必须在 1–65535 之间")
+
+    print("=" * 60)
+    print("尖兵外贸获客工作台 · v1 本地单操作员工位")
+    print("=" * 60)
+    try:
+        mig = ensure_feedback_migration()
+        if mig:
+            print("  ✅ feedback 已完成一次性迁移：%s" % mig)
+    except Exception as e:  # noqa: BLE001
+        print("  ❌ feedback 迁移失败：%s" % e)
+        return 1
+    ok, lines = startup_health()
+    for line in lines:
+        print("  " + line)
+    if not ok:
+        print("\n❌ 启动前体检未通过，已中止。")
+        return 1
+    print("\n  访问地址：http://%s:%d/" % (HOST, a.port))
+    print("  监听：%s:%d（不提供 0.0.0.0；无鉴权，仅本机可访问）" % (HOST, a.port))
+    print("  v1 只推草稿箱、不代发；写操作请避开 07:00 / 08:15 / 13:00 定时任务窗口")
+    print("=" * 60)
+    import uvicorn
+    from workbench.app import app
+    uvicorn.run(app, host=HOST, port=a.port, log_level="info")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

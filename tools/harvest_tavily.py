@@ -20,6 +20,7 @@ import sqlite3
 import sys
 import time
 import urllib.request
+import urllib.error
 from datetime import date
 from pathlib import Path
 
@@ -206,23 +207,40 @@ def main():
 
     total_new = 0
     cross = 0            # 跨树双命中（补打标签）计数
+    consecutive_fail = 0
+    aborted = False
     for t in tasks:
         blocked = make_blocker(cfg["global_exclude"], t.get("exclude_extra") or [])
         tag = f"[{t['bucket_hint'][:4]}]{t['tree_node_id']}"
         res = None
+        last_code = None
         for _try in range(len(ks)):
-            try:
-                res = tv(t["query"], ks[ki])
-                break
-            except Exception as e:
-                if getattr(e, "code", None) in (401, 403, 429, 432, 433) and _try + 1 < len(ks):
-                    ki = (ki + 1) % len(ks)
-                    print(f"  ⚠ key 受限（HTTP {e.code}），换下一把重试")
-                    continue
-                print(f"  ✗ {tag} {t['query'][:44]} → {type(e).__name__}")
+            k = ks[(ki + _try) % len(ks)]
+            for attempt in range(4):
+                try:
+                    res = tv(t["query"], k)
+                    break
+                except Exception as e:
+                    code = getattr(e, "code", None)
+                    last_code = code
+                    if code in (401, 403, 429, 432, 433):
+                        print(f"  ⚠ key 受限（HTTP {code}），换下一把重试")
+                        break
+                    if attempt < 3:
+                        time.sleep((5, 15, 30)[attempt])
+                        continue
+                    print(f"  ✗ {tag} {t['query'][:44]} → {type(e).__name__}")
+            if res is not None:
+                ki = (ki + _try) % len(ks)
                 break
         if res is None:
+            consecutive_fail += 1
+            if last_code == 432 or consecutive_fail >= 2:
+                print("⚠ Tavily 连续失败/432，停止本次采集；请切 Agent web_search 兜底补采")
+                aborted = True
+                break
             continue
+        consecutive_fail = 0
         found = {}
         hit = blk = kn = 0
         for r in res:
@@ -293,7 +311,7 @@ def main():
         else:
             print(f"   续航估算：约 {days:.1f} 天（按每天 12 条）")
     con.close()
-    return 0
+    return 3 if aborted else 0
 
 
 if __name__ == "__main__":

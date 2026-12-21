@@ -110,6 +110,11 @@ HARD = [
 
      r"equipment\s+broker|studio\s+rental", "影视租赁/二手器材经纪"),
 
+    # 2026-12-21：综合商城/比价站短语兜底（域名级在 classify() 先拦）
+    (r"department\s+store|price\s+comparison\s+(?:site|website)|"
+     r"online\s+marketplace\s+for\s+(?:electronics|appliances|consumer)|"
+     r"consumer\s+electronics\s+(?:retailer|store)", "大型综合电商/比价平台"),
+
 ]
 
 
@@ -121,6 +126,19 @@ CN_TLD = re.compile(r"\.(cn|hk|tw|com\.cn|net\.cn)$", re.I)
 # 2026-12-17：硬拦截国（中国含港澳台同行 / 伊朗 / 朝鲜 / 俄罗斯）—— 域名后缀
 
 BANNED_TLD = re.compile(r"\.(ir|kp|ru|su)$", re.I)
+
+# 2026-12-21：欧美日大型综合 3C/百货/比价平台 —— 域名级硬拦截（垂类机器人/RC/创客店不拦）
+BIG_RETAIL_DOMAINS = (
+    "digitec.ch", "galaxus.ch", "galaxus.de", "bol.com", "coolblue.nl", "coolblue.be",
+    "fnac.com", "fnac.fr", "cdiscount.com", "ldlc.com", "mediamarkt.de", "mediamarkt.at",
+    "saturn.de", "otto.de", "kaufland.de", "manomano.fr", "bestbuy.com", "target.com",
+    "rakuten.co.jp", "rakuten.com", "yodobashi.com", "biccamera.com", "monotaro.com",
+    "idealo.de", "geizhals.de", "geizhals.at",
+)
+
+def is_big_retail_domain(dom):
+    d = (dom or "").lower().strip().rstrip(".")
+    return any(d == x or d.endswith("." + x) for x in BIG_RETAIL_DOMAINS)
 
 
 
@@ -227,6 +245,8 @@ def classify(r):
     """返回 (bucket, status, reason)"""
 
     dom = (r["domain"] or "").lower()
+    if is_big_retail_domain(dom):
+        return "hard_reject", "rejected", "大型综合电商/比价平台"
 
     txt = text_of(r)
 

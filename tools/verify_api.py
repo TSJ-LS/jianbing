@@ -222,10 +222,11 @@ INSTANT_LEFT = {}       # key -> 一次性余额（仅 --allow-instant 时并入
 used = 0
 
 
-def pick_key():
-    """取一个还有当日额度的 key；都没有则返回 None"""
+def pick_key(exclude=None):
+    """取一个还有当日额度的 key；都没有则返回 None。exclude 用于本轮瞬时失败跳过。"""
+    skip = set(exclude or ())
     for k in KEYS:
-        if DAILY_LEFT.get(k, 0) > 0:
+        if k not in skip and DAILY_LEFT.get(k, 0) > 0:
             return k
     return None
 
@@ -247,59 +248,68 @@ def rnd(dom):
 
 
 def verify(email, budget):
-    """返回 (status, 原始 dict)；额度用完抛额度异常
+    """返回 (status, 原始 dict)；额度用完抛额度异常。
 
-    2026-12-18：某 key 耗尽重试仍 http_error/error → 本轮 DAILY_LEFT[k]=0，
-    自动切换下一个健康 key；避免坏 key 一直占着 pick_key() 首位把后面的 key 饿死。
+    预算口径（2026-12-21 业主拍板）：只有 Reoon 返回有效 JSON 响应才
+    used += 1 并扣减 DAILY_LEFT；URLError/Timeout/5xx 重试不扣本地预算。
+    瞬时失败不把 key 永久置 0，改用 exclude 集合在本次调用内切下一个 key；
+    重试退避 5s → 15s → 30s（指数退避）。
     """
     global used
     last = ("error", {})
     tried_keys = 0
+    skipped_keys = set()
+    backoff = (5, 15, 30)
     while True:
         if used >= budget:
             raise Budget()
-        k = pick_key()
+        k = pick_key(skipped_keys)
         if k is None:
             return last
         tried_keys += 1
         q = urllib.parse.urlencode({"email": email, "key": k, "mode": "power"})
-        for attempt in range(3):
-            if used >= budget:                  # 每次真实调用都记数：接口故障时预算仍是安全阀
+        fatal_key = False
+        for attempt in range(4):
+            if used >= budget:
                 raise Budget()
-            used += 1
             try:
                 with _open(f"{BASE}?{q}", timeout=45) as r:
-                    d = json.loads(r.read())
-                DAILY_LEFT[k] = DAILY_LEFT.get(k, 0) - 1     # 本地扣减
-                # 落账：没有这张表就无法回溯每日额度消耗与命中率
-                try:
-                    dom = email.split("@")[-1] if "@" in email else ""
-                    _con = sqlite3.connect(DB, timeout=30)
-                    try:
-                        _con.execute("INSERT INTO usage_log (email,domain,key_idx,status) VALUES (?,?,?,?)",
-                                     (email, dom, KEYS.index(k) + 1, d.get("status", "unknown")))
-                        _con.commit()
-                    finally:
-                        _con.close()
-                except Exception as exc:
-                    print(f"  ⚠ usage_log 记录失败：{exc}")
-                return d.get("status", "unknown"), d
+                    raw_body = r.read()
+                d = json.loads(raw_body)
             except urllib.error.HTTPError as e:
                 body = e.read()[:160].decode("utf-8", "ignore")
-                if e.code in (429, 503) and attempt < 2:
-                    time.sleep(15 * (attempt + 1))
+                if e.code in (429, 503) and attempt < 3:
+                    time.sleep(backoff[attempt])
                     continue
                 last = ("http_error", {"http_error": e.code, "body": body})
+                fatal_key = e.code in (401, 403)
                 break
             except Exception as e:
-                if attempt < 2:
-                    time.sleep(5)
+                if attempt < 3:
+                    time.sleep(backoff[attempt])
                     continue
                 last = ("error", {"error": f"{type(e).__name__}"})
                 break
-        # 该 key 耗尽重试仍失败：本轮停用，切下一个健康 key（无剩余则返回上次错误）
-        DAILY_LEFT[k] = 0
-        if tried_keys >= len(KEYS) or pick_key() is None:
+            # 收到 Reoon 有效 JSON 响应才计费/扣本地额度
+            used += 1
+            DAILY_LEFT[k] = DAILY_LEFT.get(k, 0) - 1
+            try:
+                dom = email.split("@")[-1] if "@" in email else ""
+                _con = sqlite3.connect(DB, timeout=30)
+                try:
+                    _con.execute("INSERT INTO usage_log (email,domain,key_idx,status) VALUES (?,?,?,?)",
+                                 (email, dom, KEYS.index(k) + 1, d.get("status", "unknown")))
+                    _con.commit()
+                finally:
+                    _con.close()
+            except Exception as exc:                 # noqa: BLE001
+                print(f"  ⚠ usage_log 记录失败：{exc}")
+            return d.get("status", "unknown"), d
+        if fatal_key:
+            DAILY_LEFT[k] = 0
+        else:
+            skipped_keys.add(k)     # 瞬时失败：仅本次跳过，不把 key 饿死
+        if tried_keys >= len(KEYS) or pick_key(skipped_keys) is None:
             return last
 
 
@@ -308,21 +318,32 @@ class Budget(Exception):
 
 
 def quota():
-    """查所有 key 的余额并填 DAILY_LEFT：返回 (daily_left 合计, instant_left 合计)"""
+    """查所有 key 的余额并填 DAILY_LEFT：返回 (daily_left 合计, instant_left 合计)。
+    2026-12-21：URLError/Timeout 退避重试 5/15/30 秒，不把瞬时失败当 0 额度。"""
     daily = instant = 0
     ok_all = True
     for i, k in enumerate(KEYS, 1):
-        try:
-            q = urllib.parse.urlencode({"key": k})
-            with _open(
-                    f"https://emailverifier.reoon.com/api/v1/check-account-balance/?{q}",
-                    timeout=25) as r:
-                d = json.loads(r.read())
+        d = None
+        err = None
+        for attempt in range(4):
+            try:
+                q = urllib.parse.urlencode({"key": k})
+                with _open(
+                        f"https://emailverifier.reoon.com/api/v1/check-account-balance/?{q}",
+                        timeout=25) as r:
+                    d = json.loads(r.read())
+                err = None
+                break
+            except Exception as e:               # noqa: BLE001
+                err = e
+                if attempt < 3:
+                    time.sleep((5, 15, 30)[attempt])
+        if d is None:
+            print(f"  ⚠ key{i} 余额查询失败（{type(err).__name__}），按 0 条处理并跳过该 key")
+            dl, il, ok_all = 0, 0, False
+        else:
             dl = int(d.get("remaining_daily_credits", 0))
             il = int(d.get("remaining_instant_credits", 0))
-        except Exception as e:
-            print(f"  ⚠ key{i} 余额查询失败（{type(e).__name__}），按 0 条处理并跳过该 key")
-            dl, il, ok_all = 0, 0, False
         DAILY_LEFT[k] = dl
         INSTANT_LEFT[k] = il
         daily += dl
@@ -591,7 +612,8 @@ def _upgrade_pool(con):
 
 
 def phase_upgrade(con, budget):
-    """2026-12-21 独立升级闭环：只验证 inferred_dm 候选，safe/valid 命中才替换主邮箱/联系人。"""
+    """2026-12-21 独立升级闭环：只验证 inferred_dm 候选，safe/valid 命中才替换主邮箱/联系人。
+    f_contact 直推候选最多验 16 条（2 人 × 2 域 × 4 格式），网页推导仍最多 4 条。"""
     rows = _upgrade_pool(con)
     rows.sort(key=lambda r: (phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
     print(f"【UPGRADE】role_account 决策人升级：{len(rows)} 条候选\n")
@@ -605,25 +627,39 @@ def phase_upgrade(con, budget):
             e0 = str(dm["email"]).strip().lower()
             if e0 and e0 not in cands:
                 cands.insert(0, e0)
-        cands = list(dict.fromkeys(cands))[:4]
+        cap = 16 if dm.get("source") == "f_contact" else 4
+        cands = list(dict.fromkeys(cands))[:cap]
         if not cands:
             continue
-        log, best, best_status = [], "", ""
-        for a in cands:
-            try:
-                st, _ = verify(a, budget)
-            except Budget:
-                print("  ⛔ 额度用完，停止")
-                return
-            log.append(f"{a}={st}")
-            if st in GOOD:
-                best, best_status = a, st
-                break
-        note = (" / ".join(log)[:170] + " [upgrade]").strip()
+
+        def _try_round():
+            log, best, best_status = [], "", ""
+            for a in cands:
+                try:
+                    st, _ = verify(a, budget)
+                except Budget:
+                    raise
+                log.append(f"{a}={st}")
+                if st in GOOD:
+                    best, best_status = a, st
+                    break
+            return log, best, best_status
+
+        log, best, best_status = _try_round()
+        # 全部瞬时网络失败：延迟补验 1 次，不写 [upgrade]，避免误封
+        _states = [x.split("=", 1)[-1] for x in log]
+        if best_status not in GOOD and _states and all(s in ("error", "http_error") for s in _states):
+            time.sleep(5)
+            log, best, best_status = _try_round()
+            _states = [x.split("=", 1)[-1] for x in log]
         if best_status in GOOD and best:
+            note = (" / ".join(log)[:170] + " [upgrade]").strip()
             rec(con, r["id"], best_status, best, note)
             promote_inferred_dm(con, r["id"], best, best_status)
             print(f"  ✅ {r['name'][:22]:<24}{(r['domain'] or '')[:24]:<26}{best_status:<12}{best}")
+        elif _states and all(s in ("error", "http_error") for s in _states):
+            # 瞬时失败不写 [upgrade]；留给下次
+            print(f"  ? {r['name'][:22]:<24}{(r['domain'] or '')[:24]:<26}{' / '.join(log)[:60]}（瞬时失败，下次重试）")
         else:
             # 不修改原 role_account @public 邮箱；只落 [upgrade] 防止重复烧额度
             con.execute("""UPDATE candidates SET
@@ -633,18 +669,23 @@ def phase_upgrade(con, budget):
             con.commit()
             print(f"  ✗ {r['name'][:22]:<24}{(r['domain'] or '')[:24]:<26}{' / '.join(log)[:60]}")
 
-
-def phase_a(con, budget):
+def phase_a(con, budget, only_ids=None, _allow_retry=True):
     # 防重验：已验过的（verified_on 非空）不再花额度；
     # 例外：unknown 满 3 天且未带 [recheck] 的可复验 1 次（见 _phase_a_pool）
     # 终端优先：terminal > channel_parked > unknown，同档内按舵机信号
     # 2026-12-17 验前硬门禁：只允许 terminal / channel_parked（禁 unknown 花额度）、
     # location 非空且不在硬拦截国、status 非 rejected / parked_qdd
-    rows = _phase_a_pool(con)
+    if only_ids is not None:
+        ids = list(dict.fromkeys(only_ids))
+        rows = con.execute("SELECT * FROM candidates WHERE id IN (%s)" % ",".join("?" * len(ids)), ids).fetchall() if ids else []
+    else:
+        rows = _phase_a_pool(con)
     rows = [r for r in rows if not is_banned_location(r["location"])]
     # 2026-12-17：按含金量与时机插队（有具名/推导人 + 明确时机 > 欧美高单价区 > 沉底缓冲垫）
     rows.sort(key=lambda r: (phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
     print(f"【A】验证已抓到的邮箱：{len(rows)} 条候选\n")
+    retry_ids = []
+    consec_fail = 0
     for r in rows:
         # 2026-12-18：把实名证据（hunter_email / inferred_dm）传给 rank_emails 排第 0 位
         _named = []
@@ -711,10 +752,25 @@ def phase_a(con, budget):
         st_final = best_status or (log[-1].split("=")[-1] if log else "unknown")
         _transient = st_final in ("error", "http_error")
         rec(con, r["id"], st_final, best, " / ".join(log)[:180], verified=not _transient)
+        if _transient:
+            retry_ids.append(r["id"])
+            consec_fail += 1
+            if consec_fail >= 2:
+                print("  ⏸ 连续 2 条网络异常，冷却 60 秒")
+                time.sleep(60)
+                consec_fail = 0
+        else:
+            consec_fail = 0
         if best_status in GOOD and best:
             promote_inferred_dm(con, r["id"], best, best_status)
         mark = "✅" if best_status in GOOD else ("◐" if best_status in ROLE else "✗")
         print(f"  {mark} {r['name'][:22]:<24}{(r['domain'] or '')[:24]:<26}{st_final:<14}{' / '.join(log)[:60]}")
+
+    if _allow_retry and retry_ids:
+        time.sleep(5)
+        ids = list(dict.fromkeys(retry_ids))
+        print(f"  ↻ 瞬时失败延迟补验 {len(ids)} 家（不写 [recheck]）")
+        phase_a(con, budget, only_ids=ids, _allow_retry=False)
 
 
 def phase_b(con, budget):

@@ -1,0 +1,1523 @@
+"""尖兵外贸获客工作台 · FastAPI 后端（M2）。
+
+边界：
+- 所有旧工具（tools/*.py）只 import / 调用，不修改；
+- workbench 写操作统一走 get_conn() + file_lock()，并在写前做 mtime 乐观校验（旧 cron 不读锁，靠 mtime 兜底）；
+- 所有写接口都写 02-线索/_activity.jsonl（log_activity），不记录正文与 .env 密钥；
+- 任何接口都不返回 .env 明文密钥（仅脱敏尾号）；不提供重置全表 / 自动发信。
+"""
+import contextlib
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import threading
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+# ROOT 必须排在 TOOLS 前：tools/workbench.py 与 workbench/ 包同名
+for _p in (str(ROOT), str(TOOLS)):
+    while _p in sys.path:
+        sys.path.remove(_p)
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(ROOT))
+
+import ai_draft              # noqa: E402
+import daily_card            # noqa: E402
+import llm_client            # noqa: E402
+import outreach_push         # noqa: E402
+import outreach_route        # noqa: E402
+import plan as plan_tool     # noqa: E402
+from workbench import activity as wb_activity   # noqa: E402
+from workbench import mailbox                   # noqa: E402
+from workbench.db import (                      # noqa: E402
+    feedback_attribution, file_lock, get_conn,
+)
+
+# 测试可 patch 的模块级路径
+DB = ROOT / "02-线索" / "leads.db"
+OUT_DIR = ROOT / "02-线索"
+BACKUP_DIR = ROOT / "02-线索" / "backups"
+MODE_FILE = ROOT / "tools" / "mode.json"
+SOURCES_FILE = ROOT / "tools" / "sources.json"
+REPORT_DIR = ROOT / "04-报告"
+BALANCE_CSV = OUT_DIR / "balance_log.csv"
+ACTIVITY_FILE = OUT_DIR / "_activity.jsonl"
+ENV_FILE = ROOT / ".env"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_INDEX = STATIC_DIR / "index.html"
+
+SCHEDULE_NOTE = "写操作请避开 07:00 / 08:15 / 13:00 定时任务窗口"
+QUOTA_CACHE_TTL = 60.0
+_QUOTA_CACHE = {"ts": 0.0, "data": None}
+_QUOTA_LOCK = threading.Lock()
+
+app = FastAPI(title="尖兵外贸获客工作台", version="1.0.0")
+
+
+class MtimeConflict(RuntimeError):
+    """目标文件在读后发生变动，拒绝写入。"""
+
+
+# ─────────────────────────── 通用小工具 ───────────────────────────
+def _validate_date_str(s, name="date"):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(s or "")):
+        raise HTTPException(400, detail="%s 必须为 YYYY-MM-DD" % name)
+    try:
+        date.fromisoformat(s)
+    except ValueError:
+        raise HTTPException(400, detail="%s 不是合法日期：%s" % (name, s))
+    return s
+
+
+def _mtime_ns(path):
+    try:
+        return Path(path).stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _check_mtime(path, expected_ns):
+    cur = _mtime_ns(path)
+    if cur != expected_ns:
+        raise MtimeConflict(
+            "文件在读后发生变动（可能被 07:00 / 08:15 / 13:00 定时任务改写），已拒绝写入：%s；"
+            "请刷新后重试（建议避开 07:00 / 08:15 / 13:00 定时窗口）" % Path(path).name)
+
+
+def _atomic_write_text(path, text, expected_mtime_ns, lock_path=None):
+    path = Path(path)
+    lock_path = Path(lock_path) if lock_path else path.with_name("." + path.name + ".lock")
+    with file_lock(lock_path, timeout=15):
+        _check_mtime(path, expected_mtime_ns)
+        tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
+
+def _read_env_file(path=None):
+    p = Path(path) if path else ENV_FILE
+    env = {}
+    if not p.is_file():
+        return env
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        k, _, v = line.partition("=")
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        env[k.strip()] = v
+    return env
+
+
+def _env_val(env, name):
+    v = os.environ.get(name)
+    if v is not None and v.strip():
+        return v.strip()
+    return (env.get(name) or "").strip()
+
+
+def _products_by_id():
+    products = outreach_route.load_products()
+    by_id = {p.get("id"): p for p in products if isinstance(p, dict) and p.get("id")}
+    if not by_id:
+        raise HTTPException(500, detail="产品目录 products.json 缺失或为空，无法做 SKU 校验")
+    return by_id
+
+
+def _drafts_json_path(card_date):
+    return OUT_DIR / ("_outreach_drafts_%s.json" % card_date.replace("-", ""))
+
+
+def _todo_json_path(card_date):
+    return OUT_DIR / ("_outreach_todo_%s.json" % card_date.replace("-", ""))
+
+
+def _load_todo_file(card_date):
+    p = _todo_json_path(card_date)
+    if not p.is_file():
+        raise HTTPException(404, detail="找不到当日 todo：%s" % p.name)
+    try:
+        todo = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise HTTPException(409, detail="todo JSON 解析失败：%s" % e)
+    if not isinstance(todo, dict):
+        raise HTTPException(409, detail="todo JSON 必须是对象")
+    return todo
+
+
+def _find_todo_item(todo, candidate_id):
+    for item in todo.get("drafts") or []:
+        if item.get("candidate_id") == candidate_id:
+            return item
+    raise HTTPException(404, detail="candidate_id=%s 不在当日 todo 写出名单" % candidate_id)
+
+
+def _load_drafts_json(card_date):
+    p = _drafts_json_path(card_date)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise HTTPException(409, detail="草稿 JSON 解析失败：%s" % e)
+    if not isinstance(data, list):
+        raise HTTPException(409, detail="草稿 JSON 必须是数组")
+    return data
+
+
+def _batch_entries(drafts_json, con, card_date):
+    if drafts_json is not None:
+        return [{"candidate_id": d.get("candidate_id"),
+                 "hook_type": (d.get("hook_type") or "").strip(),
+                 "sku_price_tag": (d.get("sku_price_tag") or "").strip()}
+                for d in drafts_json if isinstance(d, dict)]
+    rows = con.execute("SELECT candidate_id, hook_type, sku_price_tag FROM outreach_drafts WHERE card_date=?",
+                       (card_date,)).fetchall()
+    return [{"candidate_id": r["candidate_id"], "hook_type": (r["hook_type"] or "").strip(),
+             "sku_price_tag": (r["sku_price_tag"] or "").strip()} for r in rows]
+
+
+def _drafts_from_db(con, card_date):
+    rows = con.execute(
+        "SELECT candidate_id, recipient_email, route_persona, angle, hook_source, hook_type, "
+        "sku_price_tag, gate_tag, subject, body FROM outreach_drafts WHERE card_date=? ORDER BY id",
+        (card_date,)).fetchall()
+    return [{"candidate_id": r["candidate_id"], "recipient_email": r["recipient_email"] or "",
+             "route_persona": r["route_persona"] or "", "angle": r["angle"] or "",
+             "hook_source": r["hook_source"] or "", "hook_type": r["hook_type"] or "",
+             "sku_price_tag": r["sku_price_tag"] or "", "gate_tag": r["gate_tag"] or "",
+             "subject": r["subject"] or "", "body": r["body"] or ""} for r in rows]
+
+
+def _draft_context(con, draft_row):
+    row = dict(draft_row)
+    card_date = row.get("card_date") or ""
+    if not card_date:
+        raise HTTPException(400, detail="该草稿没有 card_date，无法校验")
+    candidate_id = row.get("candidate_id")
+    todo = _load_todo_file(card_date)
+    todo_item = _find_todo_item(todo, candidate_id)
+    drafts_json = _load_drafts_json(card_date)
+    entry = None
+    if drafts_json:
+        entry = next((d for d in drafts_json
+                      if isinstance(d, dict) and d.get("candidate_id") == candidate_id), None)
+    draft_rule = {"require_private_label": entry.get("require_private_label", True) if entry else True}
+    return {"row": row, "card_date": card_date, "candidate_id": candidate_id, "todo": todo,
+            "todo_item": todo_item, "drafts_json": drafts_json, "entry": entry,
+            "draft_rule": draft_rule, "batch": _batch_entries(drafts_json, con, card_date)}
+
+
+def _entry_from_row(row, todo_item):
+    return {"candidate_id": row["candidate_id"], "recipient_email": row.get("recipient_email") or "",
+            "route_persona": row.get("route_persona") or todo_item.get("route_persona") or "",
+            "angle": row.get("angle") or todo_item.get("angle") or "",
+            "hook_source": row.get("hook_source") or "", "hook_type": row.get("hook_type") or "",
+            "sku_price_tag": row.get("sku_price_tag") or "", "gate_tag": row.get("gate_tag") or "",
+            "subject": row.get("subject") or "", "body": row.get("body") or ""}
+
+
+# ─────────────────────────── 总控驾驶舱 ───────────────────────────
+def _fetch_quota():
+    return plan_tool.get_quota()
+
+
+def _get_quota(force=False):
+    now = time.time()
+    with _QUOTA_LOCK:
+        if not force and _QUOTA_CACHE["data"] is not None and now - _QUOTA_CACHE["ts"] < QUOTA_CACHE_TTL:
+            data = dict(_QUOTA_CACHE["data"])
+            data["cached"] = True
+            return data
+    daily, instant, ok, key_count = _fetch_quota()
+    data = {"daily": daily, "instant": instant, "ok": bool(ok), "key_count": key_count,
+            "fetched_at": datetime.now().isoformat(timespec="seconds")}
+    with _QUOTA_LOCK:
+        _QUOTA_CACHE["ts"] = time.time()
+        _QUOTA_CACHE["data"] = dict(data)
+    data["cached"] = False
+    return data
+
+
+def _to_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _read_balance(days=7):
+    p = Path(BALANCE_CSV)
+    if not p.is_file():
+        return []
+    cutoff = (date.today() - timedelta(days=days - 1)).isoformat()
+    rows = []
+    with open(p, encoding="utf-8-sig", newline="") as f:
+        for r in csv.DictReader(f):
+            ts = (r.get("ts") or "").strip()
+            if not ts or ts[:10] < cutoff:
+                continue
+            rows.append({
+                "ts": ts,
+                "daily": _to_float(r.get("daily_key1")) + _to_float(r.get("daily_key2")) + _to_float(r.get("daily_key3")),
+                "instant": _to_float(r.get("instant_key1")) + _to_float(r.get("instant_key2")) + _to_float(r.get("instant_key3")),
+            })
+    return rows
+
+
+def _latest_report():
+    files = sorted(Path(REPORT_DIR).glob("报告-*-近3天.md"))
+    if not files:
+        return None
+    p = files[-1]
+    try:
+        return {"name": p.name, "content": p.read_text(encoding="utf-8", errors="replace")}
+    except OSError:
+        return None
+
+
+_API_KEY_BASES = ("REOON_API_KEY", "REOON_API_KEY_2", "REOON_API_KEY_3",
+                  "HUNTER_API_KEY", "HUNTER_API_KEY_2",
+                  "TAVILY_API_KEY", "TAVILY_API_KEY_2", "DEEPSEEK_API_KEY")
+
+
+def _api_keys_status(quota_ok):
+    env = _read_env_file()
+    out = []
+    for base in _API_KEY_BASES:
+        val = _env_val(env, base)
+        if base == "DEEPSEEK_API_KEY" and not val:
+            val = _env_val(env, "LLM_API_KEY")
+        configured = bool(val)
+        tail = val[-4:] if len(val) >= 4 else (val if val else "")
+        if not configured:
+            status = "missing"
+        elif base.startswith("REOON"):
+            status = "quota_ok" if quota_ok else "quota_fail"
+        else:
+            status = "configured"
+        out.append({"name": base, "configured": configured, "tail": tail, "status": status})
+    return out
+
+
+def _load_mode_pair():
+    try:
+        return plan_tool.load_mode(path=MODE_FILE)
+    except SystemExit as e:
+        raise HTTPException(500, detail=str(e))
+    except FileNotFoundError:
+        raise HTTPException(500, detail="找不到 mode.json：%s" % MODE_FILE)
+    except Exception as e:
+        raise HTTPException(500, detail="mode.json 解析失败：%s" % e)
+
+
+@app.get("/api/overview")
+def api_overview(refresh: int = 0):
+    con = get_conn(DB)
+    try:
+        mode_name, mode_cfg = _load_mode_pair()
+        pools = plan_tool.pool_counts(con)
+    finally:
+        con.close()
+    raw, verify_n, inv_t, inv_c, ca_term = pools
+    quota = _get_quota(force=bool(refresh))
+    plan_lines = plan_tool.build_plan(mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
+                                      quota["daily"], quota["instant"], quota["ok"], quota["key_count"])
+    return {
+        "mode": {"name": mode_name, "cfg": mode_cfg},
+        "pools": {"raw": raw, "verify": verify_n, "inv_terminal": inv_t,
+                  "inv_channel": inv_c, "catch_all_terminal": ca_term},
+        "quota": quota,
+        "plan": plan_lines,
+        "balance": {"days": _read_balance(7), "source": Path(BALANCE_CSV).name},
+        "report": _latest_report(),
+        "api_keys": _api_keys_status(quota["ok"]),
+        "server_time": datetime.now().isoformat(timespec="seconds"),
+        "schedule_note": SCHEDULE_NOTE,
+    }
+
+
+@app.get("/api/activity")
+def api_activity(since: Optional[str] = None, limit: int = Query(100), type: Optional[str] = None):
+    if since is None:
+        since = (date.today() - timedelta(days=6)).isoformat()
+    else:
+        since = _validate_date_str(since, "since")
+    limit = max(1, min(int(limit), 500))
+    con = get_conn(DB)
+    try:
+        items = wb_activity.build_timeline(con, since=since, limit=limit, type_filter=type,
+                                           activity_path=ACTIVITY_FILE)
+    finally:
+        con.close()
+    return items
+
+
+# ─────────────────────────── 出卡预览（严格只读） ───────────────────────────
+def _preview_item(r):
+    return {
+        "id": r["id"],
+        "name": daily_card.clean(r["name"] or ""),
+        "domain": r["domain"] or "",
+        "website": r["website"] or "",
+        "country": daily_card.country_of(r["location"], r["domain"]),
+        "email": daily_card.email_cell(r),
+        "bucket": r["bucket"] or "",
+        "priority": daily_card.priority_of(r),
+        "animatronics": daily_card.is_animatronics(r),
+    }
+
+
+def _preview_selection(con, card_date):
+    """镜像 daily_card.main() 的选池逻辑，但纯 SELECT、不 ensure_fill_cols、不写 xlsx/不记账。"""
+    try:
+        mode_name, mode_cfg = daily_card.load_mode(MODE_FILE)
+    except SystemExit as e:
+        raise HTTPException(500, detail=str(e))
+    except Exception as e:
+        raise HTTPException(500, detail="mode.json 读取失败：%s" % e)
+    card_cfg = mode_cfg.get("card", {})
+    cfg_term = int(card_cfg.get("terminal", 6))
+    cfg_chan = int(card_cfg.get("channel_cap", 4))
+    ca_cap = max(0, int(card_cfg.get("catch_all_cap", 1)))
+    anim_cap = max(0, int(card_cfg.get("animatronics_cap", cfg_term)))
+    cap = int(card_cfg.get("cap", 10))
+
+    gate = daily_card.gate_unqualified(con, 0, card_date)
+    if gate:
+        return {"date": card_date, "mode": mode_name, "would_block": True,
+                "blocked": [_preview_item(r) for r in gate],
+                "selected": [], "counts": {"selected": 0, "terminal": 0, "channel": 0, "cap": cap}}
+
+    term_pool = [r for r in daily_card.select(con, 0, card_date) if daily_card.usable(r)]
+    ca_term = [r for r in daily_card.select_catch_all_terminal(con, 0, card_date) if daily_card.usable(r)]
+    chan_pool = daily_card.select_channel_main(con, card_date)
+    ca_chan = [r for r in chan_pool if (r["verify_status"] or "") == "catch_all"]
+    ca_seats = []
+    if ca_cap > 0:
+        ca_seats = ca_term[:ca_cap]
+        remain = ca_cap - len(ca_seats)
+        if remain > 0:
+            ca_seats += ca_chan[:remain]
+    if ca_seats:
+        term_pool = [r for r in ca_seats if (r["bucket"] or "") == "terminal"] + term_pool
+    chan_seats = [r for r in ca_seats if (r["bucket"] or "") != "terminal"]
+    chan_pool = chan_seats + [r for r in chan_pool if (r["verify_status"] or "") != "catch_all"]
+    an_used = 0
+
+    def _cap_anim(pool):
+        nonlocal an_used
+        out = []
+        for r in pool:
+            if daily_card.is_animatronics(r):
+                if an_used >= anim_cap:
+                    continue
+                an_used += 1
+            out.append(r)
+        return out
+
+    term_pool = _cap_anim(term_pool)
+    chan_pool = _cap_anim(chan_pool)
+    main_rows, picked_t, picked_c = daily_card.apply_ratio(term_pool, chan_pool, cfg_term, cfg_chan, cap)
+    return {
+        "date": card_date, "mode": mode_name, "would_block": False, "blocked": [],
+        "pools": {"terminal_available": len(term_pool), "channel_available": len(chan_pool),
+                  "catch_all_seats": len(ca_seats)},
+        "counts": {"selected": len(main_rows), "terminal": len(picked_t),
+                   "channel": len(picked_c), "cap": cap},
+        "selected": [_preview_item(r) for r in main_rows],
+    }
+
+
+@app.get("/api/preview-card")
+def api_preview_card(date_str: Optional[str] = Query(None, alias="date")):
+    card_date = date_str or (date.today() + timedelta(days=1)).isoformat()
+    card_date = _validate_date_str(card_date, "date")
+    con = sqlite3.connect(Path(DB).resolve().as_uri() + "?mode=ro", uri=True)  # 严格只读连接
+    con.row_factory = sqlite3.Row
+    try:
+        data = _preview_selection(con, card_date)
+    finally:
+        con.close()
+    data["readonly"] = True
+    data["schedule_note"] = SCHEDULE_NOTE
+    return data
+
+
+# ─────────────────────────── 获客树 + 来源 ───────────────────────────
+@app.get("/api/tree-and-sources")
+def api_tree_and_sources():
+    con = get_conn(DB)
+    try:
+        cand_rows = con.execute("""
+            SELECT COALESCE(tree_node_id,'') AS tid, COUNT(*) AS total,
+                   SUM(CASE WHEN status NOT IN ('rejected','parked_qdd')
+                         AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>''
+                         AND COALESCE(verified_email,'')<>''
+                         AND verify_status IN ('valid','safe','role_account')
+                         AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')='' THEN 1 ELSE 0 END) AS in_stock,
+                   SUM(CASE WHEN COALESCE(sent_on,'')<>'' THEN 1 ELSE 0 END) AS sent
+            FROM candidates GROUP BY 1""").fetchall()
+        q_rows = con.execute("SELECT COALESCE(tree_node_id,'') AS tid, status, COUNT(*) AS n "
+                             "FROM query_queue GROUP BY 1,2").fetchall()
+        channels = [dict(r) for r in con.execute("SELECT * FROM channels ORDER BY id").fetchall()]
+        attr = feedback_attribution(con)
+    finally:
+        con.close()
+
+    sources_data = {}
+    try:
+        if Path(SOURCES_FILE).is_file():
+            sources_data = json.loads(Path(SOURCES_FILE).read_text(encoding="utf-8"))
+    except Exception:
+        sources_data = {}
+    name_by_tid = {}
+    for s in (sources_data.get("sources") or []):
+        if isinstance(s, dict) and s.get("tree") and s.get("node"):
+            name_by_tid["%s/%s" % (s["tree"], s["node"])] = s.get("name") or ""
+
+    nodes = {}
+
+    def _node(tid):
+        if tid not in nodes:
+            prefix = tid.split("/")[0] if "/" in tid else (tid or "unknown")
+            label = name_by_tid.get(tid) or (tid.split("/", 1)[1] if "/" in tid else tid) or "（未分类）"
+            nodes[tid] = {"tree_node_id": tid, "prefix": prefix, "label": label, "total": 0,
+                          "in_stock": 0, "sent": 0, "queries_total": 0, "queries_pending": 0,
+                          "replies": 0, "reply_rate": 0.0}
+        return nodes[tid]
+
+    for r in cand_rows:
+        n = _node(r["tid"] or "")
+        n["total"] = int(r["total"] or 0)
+        n["in_stock"] = int(r["in_stock"] or 0)
+        n["sent"] = int(r["sent"] or 0)
+    for r in q_rows:
+        n = _node(r["tid"] or "")
+        cnt = int(r["n"] or 0)
+        n["queries_total"] += cnt
+        if r["status"] == "pending":
+            n["queries_pending"] += cnt
+    for a in attr:
+        if a.get("resolved") and _classify_feedback(a.get("result"))["reply"]:
+            _node(a.get("tree_node_id") or "")["replies"] += 1
+    for n in nodes.values():
+        n["reply_rate"] = round(n["replies"] / n["sent"], 4) if n["sent"] else 0.0
+
+    order = ["industry", "ecosystem", "geo"]
+    prefixes = [p for p in order if any(n["prefix"] == p for n in nodes.values())]
+    prefixes += sorted({n["prefix"] for n in nodes.values()} - set(order))
+    group_labels = {"industry": "行业树", "ecosystem": "生态树", "geo": "地域树"}
+    groups = []
+    for p in prefixes:
+        items = [n for n in nodes.values() if n["prefix"] == p]
+        items.sort(key=lambda x: (-x["total"], -x["queries_pending"], x["tree_node_id"]))
+        groups.append({"prefix": p, "label": group_labels.get(p, p),
+                       "node_count": len(items), "nodes": items})
+    return {"generated_at": datetime.now().isoformat(timespec="seconds"),
+            "groups": groups, "nodes": list(nodes.values()),
+            "sources": sources_data, "channels": channels}
+
+
+# ─────────────────────────── 线索与背调 ───────────────────────────
+_STAGE_WHERE = {
+    "all": None,
+    "terminal_stock": ("status NOT IN ('rejected','parked_qdd') AND bucket='terminal' "
+                       "AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')='' "
+                       "AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>'' "
+                       "AND COALESCE(verified_email,'')<>'' AND verify_status IN ('valid','safe','role_account')"),
+    "channel_stock": ("status NOT IN ('rejected','parked_qdd') AND bucket='channel_parked' "
+                      "AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')='' "
+                      "AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>'' "
+                      "AND COALESCE(verified_email,'')<>'' AND verify_status IN ('valid','safe','role_account')"),
+    "raw": "COALESCE(f_what,'')='' AND status NOT IN ('rejected','parked_qdd')",
+    "parked_qdd": "status='parked_qdd'",
+    "sent": "COALESCE(sent_on,'')<>''",
+    "delivered": "COALESCE(delivered_on,'')<>''",
+}
+
+CANDIDATE_PATCH_FIELDS = ("f_what", "f_pain", "f_hook", "f_caution", "f_timing", "f_supplier",
+                          "f_contact", "f_contact_title", "bucket", "status", "location", "note")
+
+_CANDIDATE_LIST_COLS = ("id, name, company, domain, website, location, bucket, status, verify_status, "
+                        "verified_email, email_status, email_type, tree_node_id, sent_on, delivered_on, "
+                        "score, servo_hits, f_what, f_pain, f_hook, f_caution, f_timing, f_supplier, "
+                        "f_contact, f_contact_title, note, source, found_on")
+
+
+def _escape_like(s):
+    return str(s).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+@app.get("/api/candidates")
+def api_candidates(stage: str = "all", bucket: Optional[str] = None, status: Optional[str] = None,
+                   tree_node_id: Optional[str] = None, verify_status: Optional[str] = None,
+                   country: Optional[str] = None, q: Optional[str] = None,
+                   page: int = Query(1), page_size: int = Query(50)):
+    if stage not in _STAGE_WHERE:
+        raise HTTPException(400, detail="未知 stage=%r（可选：%s）" % (stage, ", ".join(_STAGE_WHERE)))
+    page = max(1, int(page))
+    page_size = max(1, min(int(page_size), 200))
+    where, args = [], []
+    if _STAGE_WHERE[stage]:
+        where.append("(" + _STAGE_WHERE[stage] + ")")
+    for col, val in (("bucket", bucket), ("status", status), ("tree_node_id", tree_node_id),
+                     ("verify_status", verify_status)):
+        if val is not None and str(val) != "":
+            where.append("%s = ?" % col)
+            args.append(val)
+    if country:
+        where.append("COALESCE(location,'') LIKE ? ESCAPE '\\'")
+        args.append("%" + _escape_like(country) + "%")
+    if q:
+        like = "%" + _escape_like(q) + "%"
+        where.append("(" + " OR ".join("COALESCE(%s,'') LIKE ? ESCAPE '\\'" % c for c in
+                                       ("name", "company", "domain", "website", "f_what", "verified_email", "note")) + ")")
+        args += [like] * 7
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    con = get_conn(DB)
+    try:
+        total = con.execute("SELECT COUNT(*) FROM candidates" + clause, args).fetchone()[0]
+        rows = con.execute("SELECT " + _CANDIDATE_LIST_COLS + " FROM candidates" + clause +
+                           " ORDER BY COALESCE(score,0) DESC, id DESC LIMIT ? OFFSET ?",
+                           args + [page_size, (page - 1) * page_size]).fetchall()
+        countries = [r[0] for r in con.execute(
+            "SELECT DISTINCT location FROM candidates WHERE TRIM(COALESCE(location,''))<>'' ORDER BY 1").fetchall()]
+    finally:
+        con.close()
+    return {"total": total, "page": page, "page_size": page_size, "countries": countries,
+            "items": [dict(r) for r in rows]}
+
+
+@app.get("/api/candidates/{candidate_id}")
+def api_candidate_detail(candidate_id: int):
+    con = get_conn(DB)
+    try:
+        row = con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, detail="线索不存在：id=%s" % candidate_id)
+        drafts = [dict(r) for r in con.execute(
+            "SELECT id, candidate_id, recipient_email, route_persona, angle, hook_source, hook_type, "
+            "sku_price_tag, gate_tag, subject, body, qa_passed, qa_errors, card_date, imap_pushed_on, "
+            "status, created_at FROM outreach_drafts WHERE candidate_id=? ORDER BY id DESC",
+            (candidate_id,)).fetchall()]
+    finally:
+        con.close()
+    return {"candidate": dict(row), "drafts": drafts}
+
+
+@app.patch("/api/candidates/{candidate_id}")
+def api_patch_candidate(candidate_id: int, payload: dict = Body(...)):
+    if not isinstance(payload, dict) or not payload:
+        raise HTTPException(400, detail="请求体必须是非空 JSON 对象")
+    unknown = sorted(set(payload) - set(CANDIDATE_PATCH_FIELDS))
+    if unknown:
+        raise HTTPException(400, detail="不允许修改字段：%s（白名单：%s）" %
+                            (", ".join(unknown), ", ".join(CANDIDATE_PATCH_FIELDS)))
+    con = get_conn(DB)
+    try:
+        row = con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, detail="线索不存在：id=%s" % candidate_id)
+        old = dict(row)
+        updates, logs = {}, []
+        for k, v in payload.items():
+            if v is not None and not isinstance(v, str):
+                raise HTTPException(400, detail="字段 %s 必须是字符串或 null" % k)
+            new_val = "" if v is None else v
+            old_val = old.get(k)
+            old_s = "" if old_val is None else str(old_val)
+            if old_s != new_val:
+                updates[k] = new_val
+                logs.append((k, old_s, new_val))
+        if updates:
+            sets = ", ".join("%s=?" % k for k in updates)
+            con.execute("UPDATE candidates SET %s WHERE id=?" % sets, list(updates.values()) + [candidate_id])
+            con.commit()
+    finally:
+        con.close()
+    company = old.get("company") or old.get("name") or ""
+    for k, ov, nv in logs:
+        wb_activity.log_activity("candidate", candidate_id, "updated", company=company,
+                                 field=k, old_val=ov, new_val=nv, path=ACTIVITY_FILE)
+    return {"ok": True, "candidate_id": candidate_id, "updated": sorted(updates),
+            "activity_logged": len(logs)}
+
+
+# ─────────────────────────── 开发信草稿 ───────────────────────────
+@app.get("/api/drafts")
+def api_drafts(date_str: Optional[str] = Query(None, alias="date")):
+    if date_str:
+        date_str = _validate_date_str(date_str, "date")
+    con = get_conn(DB)
+    try:
+        dates = [r[0] for r in con.execute(
+            "SELECT DISTINCT card_date FROM outreach_drafts WHERE card_date IS NOT NULL AND card_date<>'' "
+            "ORDER BY card_date DESC").fetchall()]
+        sel = date_str or (dates[0] if dates else None)
+        drafts_out = []
+        if sel:
+            rows = con.execute("""
+                SELECT d.*, c.company AS c_company, c.name AS c_name, c.location AS c_location,
+                       c.verified_email AS c_verified_email, c.email_status AS c_email_status,
+                       c.verify_status AS c_verify_status, c.sent_on AS c_sent_on,
+                       c.delivered_on AS c_delivered_on, c.tree_node_id AS c_tree_node_id,
+                       c.bucket AS c_bucket, c.f_what, c.f_pain, c.f_hook, c.f_caution,
+                       c.f_timing, c.f_supplier
+                FROM outreach_drafts d LEFT JOIN candidates c ON c.id = d.candidate_id
+                WHERE d.card_date=? ORDER BY d.id""", (sel,)).fetchall()
+            drafts_json = _load_drafts_json(sel) or []
+            by_cid = {d.get("candidate_id"): d for d in drafts_json if isinstance(d, dict)}
+            todo = {}
+            tp = _todo_json_path(sel)
+            if tp.is_file():
+                try:
+                    todo = json.loads(tp.read_text(encoding="utf-8"))
+                except Exception:
+                    todo = {}
+            todo_by_cid = {t.get("candidate_id"): t for t in (todo.get("drafts") or [])}
+            for r in rows:
+                j = by_cid.get(r["candidate_id"]) or {}
+                t = todo_by_cid.get(r["candidate_id"]) or {}
+                drafts_out.append({
+                    "id": r["id"], "candidate_id": r["candidate_id"], "card_date": r["card_date"],
+                    "recipient_email": r["recipient_email"] or "",
+                    "route_persona": t.get("route_persona") or r["route_persona"] or "",
+                    "route_label": t.get("route_label") or "",
+                    "angle": t.get("angle") or r["angle"] or "", "hook_source": r["hook_source"] or "",
+                    "hook_type": j.get("hook_type", r["hook_type"] or ""),
+                    "sku_price_tag": j.get("sku_price_tag", r["sku_price_tag"] or ""),
+                    "gate_tag": j.get("gate_tag", r["gate_tag"] or ""),
+                    "subject": j.get("subject", r["subject"] or ""),
+                    "body": j.get("body", r["body"] or ""),
+                    "qa_passed": bool(r["qa_passed"]), "qa_errors": r["qa_errors"] or "",
+                    "imap_pushed_on": r["imap_pushed_on"] or "", "status": r["status"] or "",
+                    "company": t.get("company") or r["c_company"] or r["c_name"] or "",
+                    "country": t.get("country") or r["c_location"] or "",
+                    "recipient_name": t.get("recipient_name") or "",
+                    "recipient_title": t.get("recipient_title") or "",
+                    "allowed_skus": t.get("allowed_skus") or [],
+                    "max_words": t.get("max_words"),
+                    "needs_referral_cta": bool(t.get("needs_referral_cta")),
+                    "require_private_label": bool(j.get("require_private_label", True)),
+                    "context": t.get("context") or {},
+                    "f_what": r["f_what"] or "", "f_pain": r["f_pain"] or "",
+                    "f_hook": r["f_hook"] or "", "f_caution": r["f_caution"] or "",
+                    "f_timing": r["f_timing"] or "", "f_supplier": r["f_supplier"] or "",
+                    "email_status": r["c_email_status"] or "",
+                    "verify_status": r["c_verify_status"] or "",
+                    "sent_on": r["c_sent_on"] or "",
+                    "tree_node_id": r["c_tree_node_id"] or "",
+                    "bucket": r["c_bucket"] or "",
+                    "has_local_edits": any(
+                        str(j.get(k, r[k] or "") or "") != str(r[k] or "")
+                        for k in ("subject", "body", "hook_type", "sku_price_tag", "gate_tag")),
+                })
+    finally:
+        con.close()
+    return {"dates": dates, "card_date": sel, "count": len(drafts_out), "drafts": drafts_out}
+
+
+@app.post("/api/drafts/{draft_id}/qa")
+def api_draft_qa(draft_id: int, payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    con = get_conn(DB)
+    try:
+        row = con.execute("SELECT * FROM outreach_drafts WHERE id=?", (draft_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, detail="草稿不存在：id=%s" % draft_id)
+        ctx = _draft_context(con, row)
+    finally:
+        con.close()
+    base = {"subject": ctx["row"].get("subject") or "", "body": ctx["row"].get("body") or "",
+            "hook_type": ctx["row"].get("hook_type") or "", "sku_price_tag": ctx["row"].get("sku_price_tag") or "",
+            "gate_tag": ctx["row"].get("gate_tag") or "", "rationale": ""}
+    if isinstance(ctx["entry"], dict):
+        for k in ("subject", "body", "hook_type", "sku_price_tag", "gate_tag"):
+            if k in ctx["entry"]:
+                base[k] = ctx["entry"][k] or ""
+    for k in ("subject", "body", "hook_type", "sku_price_tag", "gate_tag"):
+        if k in payload and payload[k] is not None:
+            base[k] = str(payload[k])
+    result, errors = ai_draft._validate(base, candidate_id=ctx["candidate_id"], card_date=ctx["card_date"],
+                                        todo_item=ctx["todo_item"], draft=ctx["draft_rule"],
+                                        products_by_id=_products_by_id(), batch=ctx["batch"])
+    words = len(outreach_push.content_of(result["body"]).split())
+    return {"passed": not errors, "qa_errors": errors, "words": words,
+            "word_limit": ai_draft._word_limit(ctx["todo_item"], ctx["todo_item"].get("route_persona") or ""),
+            "card_date": ctx["card_date"]}
+
+
+@app.put("/api/drafts/{draft_id}")
+def api_draft_save(draft_id: int, payload: dict = Body(...)):
+    """仅保存草稿（不推 IMAP）：5 项校验通过才写 _outreach_drafts_<date>.json 与 outreach_drafts。"""
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    con = get_conn(DB)
+    try:
+        row = con.execute("SELECT * FROM outreach_drafts WHERE id=?", (draft_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, detail="草稿不存在：id=%s" % draft_id)
+        ctx = _draft_context(con, row)
+        json_before = _mtime_ns(_drafts_json_path(ctx["card_date"]))
+    finally:
+        con.close()
+    old_subject = str((ctx["entry"] or {}).get("subject") or ctx["row"].get("subject") or "")
+    raw = {
+        "subject": str(payload.get("subject", old_subject)).strip(),
+        "body": str(payload.get("body", (ctx["entry"] or {}).get("body") or ctx["row"].get("body") or "")),
+        "hook_type": str(payload.get("hook_type", (ctx["entry"] or {}).get("hook_type") or ctx["row"].get("hook_type") or "")).strip(),
+        "sku_price_tag": str(payload.get("sku_price_tag", (ctx["entry"] or {}).get("sku_price_tag") or ctx["row"].get("sku_price_tag") or "")).strip(),
+        "gate_tag": str(payload.get("gate_tag", (ctx["entry"] or {}).get("gate_tag") or ctx["row"].get("gate_tag") or "")).strip(),
+        "rationale": "",
+    }
+    result, errors = ai_draft._validate(raw, candidate_id=ctx["candidate_id"], card_date=ctx["card_date"],
+                                        todo_item=ctx["todo_item"], draft=ctx["draft_rule"],
+                                        products_by_id=_products_by_id(), batch=ctx["batch"],
+                                        instruction=str(payload.get("instruction") or ""))
+    if errors:
+        raise HTTPException(400, detail={"message": "后端校验未通过，草稿未保存", "errors": errors})
+    if ctx["drafts_json"] is not None:
+        drafts_data = ctx["drafts_json"]
+    else:
+        con = get_conn(DB)
+        try:
+            drafts_data = _drafts_from_db(con, ctx["card_date"])
+        finally:
+            con.close()
+    new_entry = dict(ctx["entry"]) if ctx["entry"] else _entry_from_row(ctx["row"], ctx["todo_item"])
+    new_entry.update({"candidate_id": ctx["candidate_id"],
+                      "recipient_email": new_entry.get("recipient_email") or ctx["row"].get("recipient_email") or "",
+                      "route_persona": ctx["todo_item"].get("route_persona") or new_entry.get("route_persona") or "",
+                      "angle": ctx["todo_item"].get("angle") or new_entry.get("angle") or "",
+                      "hook_type": result["hook_type"], "sku_price_tag": result["sku_price_tag"],
+                      "gate_tag": result["gate_tag"], "subject": result["subject"], "body": result["body"]})
+    new_drafts = [new_entry if (isinstance(d, dict) and d.get("candidate_id") == ctx["candidate_id"]) else d
+                  for d in drafts_data]
+    if not any(isinstance(d, dict) and d.get("candidate_id") == ctx["candidate_id"] for d in drafts_data):
+        new_drafts.append(new_entry)
+    try:
+        _atomic_write_text(_drafts_json_path(ctx["card_date"]),
+                           json.dumps(new_drafts, ensure_ascii=False, indent=1) + "\n", json_before,
+                           lock_path=OUT_DIR / (".draft-save-%s.lock" % ctx["card_date"]))
+    except MtimeConflict as e:
+        raise HTTPException(409, detail={"message": str(e), "schedule_note": SCHEDULE_NOTE})
+    # 注：outreach_drafts 表保留「上次推送状态」（旧主题用于覆推时匹配 IMAP 旧草稿），
+    # 这里只落 JSON 工作副本；正式推草稿箱时由 save-and-repush 统一更新 DB。
+    words = len(outreach_push.content_of(result["body"]).split())
+    if old_subject != result["subject"]:
+        wb_activity.log_activity("draft", draft_id, "saved", company=ctx["todo_item"].get("company") or "",
+                                 field="subject", old_val=old_subject, new_val=result["subject"],
+                                 path=ACTIVITY_FILE)
+    else:
+        wb_activity.log_activity("draft", draft_id, "saved", company=ctx["todo_item"].get("company") or "",
+                                 field="draft",
+                                 new_val="hook=%s sku=%s words=%d" % (result["hook_type"], result["sku_price_tag"], words),
+                                 path=ACTIVITY_FILE)
+    return {"ok": True, "draft_id": draft_id, "subject": result["subject"], "hook_type": result["hook_type"],
+            "sku_price_tag": result["sku_price_tag"], "gate_tag": result["gate_tag"],
+            "qa_passed": True, "qa_errors": [], "words": words, "schedule_note": SCHEDULE_NOTE}
+
+
+@app.post("/api/drafts/{draft_id}/ai-rewrite")
+def api_draft_ai_rewrite(draft_id: int, payload: dict = Body(default={})):
+    """同步 def → Starlette 自动丢线程池；等待模型期间不持有 DB 写事务。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    con = get_conn(DB)
+    try:
+        row = con.execute("SELECT id, candidate_id, card_date FROM outreach_drafts WHERE id=?",
+                          (draft_id,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        raise HTTPException(404, detail="草稿不存在：id=%s" % draft_id)
+    instruction = str(payload.get("instruction") or payload.get("note") or "")
+    try:
+        res = ai_draft.rewrite_one(row["candidate_id"], row["card_date"], instruction, db_path=DB)
+    except llm_client.LLMConfigError as e:
+        raise HTTPException(400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e))
+    except llm_client.LLMError as e:
+        raise HTTPException(502, detail=str(e))
+    res["draft_id"] = draft_id
+    res["schedule_note"] = SCHEDULE_NOTE
+    return res
+
+
+def _sheet_rows(todo, drafts_data, con, updated_cid, updated_draft_status):
+    by_cid = {}
+    for d in drafts_data:
+        if isinstance(d, dict) and d.get("candidate_id") is not None:
+            by_cid[d["candidate_id"]] = d
+    rows = []
+    for t in todo.get("drafts") or []:
+        cid = t.get("candidate_id")
+        d = by_cid.get(cid)
+        if not d:
+            rows.append(dict(company=t.get("company") or "", email=t.get("recipient_email") or "",
+                             recipient_name=t.get("recipient_name") or "",
+                             persona_label=t.get("route_label") or "", subject="", body="",
+                             qa_status="未生成草稿", draft_status="-", attr_tags=""))
+            continue
+        if cid == updated_cid:
+            qa_status, draft_status = "通过", updated_draft_status
+        else:
+            dbrow = con.execute("SELECT qa_passed, qa_errors, imap_pushed_on FROM outreach_drafts "
+                                "WHERE candidate_id=? AND recipient_email=?",
+                                (cid, d.get("recipient_email") or "")).fetchone()
+            if dbrow and dbrow["imap_pushed_on"]:
+                qa_status, draft_status = "通过", "已推草稿箱"
+            elif dbrow and dbrow["qa_passed"]:
+                qa_status, draft_status = "通过", "质检通过（未推）"
+            elif dbrow:
+                qa_status, draft_status = (dbrow["qa_errors"] or "质检未通过"), "质检未通过"
+            else:
+                qa_status, draft_status = "未落库", "-"
+        rows.append(dict(company=t.get("company") or "", email=d.get("recipient_email") or t.get("recipient_email") or "",
+                         recipient_name=t.get("recipient_name") or "", persona_label=t.get("route_label") or "",
+                         subject=d.get("subject") or "", body=d.get("body") or "",
+                         qa_status=qa_status, draft_status=draft_status, attr_tags=outreach_push.attr_tags_of(d)))
+    for m in todo.get("blocked") or []:
+        rows.append(dict(company=m.get("company") or "", email=m.get("recipient_email") or m.get("email") or "",
+                         recipient_name="", persona_label="阻断（blocked）", subject="", body="",
+                         qa_status="blocked：%s" % (m.get("reason") or ""), draft_status="未推", attr_tags=""))
+    return rows
+
+
+def _persist_repush(*, card_date, candidate_id, drafts_path, card_path, json_mtime, xlsx_mtime,
+                    drafts_data, entry, todo, result, row, recipient_email, todo_item):
+    """本地落盘：mtime 校验 → 原子写 JSON + 原子重建 xlsx → 更新 DB。任何失败抛异常（旧草稿不删）。"""
+    new_entry = dict(entry)
+    new_entry.update({
+        "candidate_id": candidate_id, "recipient_email": recipient_email,
+        "route_persona": todo_item.get("route_persona") or new_entry.get("route_persona") or row.get("route_persona") or "",
+        "angle": todo_item.get("angle") or new_entry.get("angle") or row.get("angle") or "",
+        "hook_source": new_entry.get("hook_source") or row.get("hook_source") or "",
+        "hook_type": result["hook_type"], "sku_price_tag": result["sku_price_tag"],
+        "gate_tag": result["gate_tag"], "subject": result["subject"], "body": result["body"],
+    })
+    new_drafts = [new_entry if (isinstance(d, dict) and d.get("candidate_id") == candidate_id) else d
+                  for d in drafts_data]
+    if not any(isinstance(d, dict) and d.get("candidate_id") == candidate_id for d in drafts_data):
+        new_drafts.append(new_entry)
+
+    lock_path = OUT_DIR / (".repush-%s.lock" % card_date)
+    tmp_json = drafts_path.with_name(drafts_path.name + ".tmp.%d" % os.getpid())
+    tmp_xlsx = card_path.with_name(card_path.name + ".tmp.%d.xlsx" % os.getpid())
+    with file_lock(lock_path, timeout=15):
+        _check_mtime(drafts_path, json_mtime)
+        _check_mtime(card_path, xlsx_mtime)
+        con = get_conn(DB)
+        try:
+            try:
+                tmp_json.write_text(json.dumps(new_drafts, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+                shutil.copy2(card_path, tmp_xlsx)
+                sheet_rows = _sheet_rows(todo, new_drafts, con, candidate_id, "已推草稿箱（安全覆推）")
+                outreach_push.write_sheet(tmp_xlsx, sheet_rows)
+                os.replace(tmp_json, drafts_path)
+                os.replace(tmp_xlsx, card_path)
+                now_iso = datetime.now().isoformat(timespec="seconds")
+                d_for_db = {
+                    "candidate_id": candidate_id,
+                    "root_domain": todo_item.get("root_domain") or row.get("root_domain") or "",
+                    "recipient_email": recipient_email,
+                    "route_persona": new_entry.get("route_persona") or "",
+                    "angle": new_entry.get("angle") or "",
+                    "hook_source": new_entry.get("hook_source") or "",
+                    "hook_type": result["hook_type"], "sku_price_tag": result["sku_price_tag"],
+                    "gate_tag": result["gate_tag"], "subject": result["subject"], "body": result["body"],
+                    "qa_errors": [], "card_date": card_date,
+                }
+                outreach_push.upsert_draft(con, d_for_db)
+                con.execute("UPDATE outreach_drafts SET imap_pushed_on=?, status='pushed' "
+                            "WHERE candidate_id=? AND recipient_email=?", (now_iso, candidate_id, recipient_email))
+                con.commit()
+            finally:
+                con.close()
+        finally:
+            for tmp in (tmp_json, tmp_xlsx):
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+
+
+@app.post("/api/drafts/{draft_id}/save-and-repush")
+def api_save_and_repush(draft_id: int, payload: dict = Body(default={})):
+    """安全覆推 6 步：校验 → backup+记旧 UID/Message-ID → 推新+读回 → 本地落盘 → 删旧 → activity。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    con = get_conn(DB)
+    try:
+        row = con.execute("SELECT * FROM outreach_drafts WHERE id=?", (draft_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, detail="草稿不存在：id=%s" % draft_id)
+        row = dict(row)
+        card_date = row.get("card_date") or ""
+        candidate_id = row.get("candidate_id")
+        if not card_date:
+            raise HTTPException(400, detail="该草稿缺少 card_date，无法覆推")
+        todo = _load_todo_file(card_date)
+        todo_item = _find_todo_item(todo, candidate_id)
+        drafts_path = _drafts_json_path(card_date)
+        card_path = OUT_DIR / ("客户卡-%s.xlsx" % card_date)
+        json_before = _mtime_ns(drafts_path)
+        if json_before is None:
+            raise HTTPException(404, detail="找不到草稿 JSON：%s" % drafts_path.name)
+        xlsx_before = _mtime_ns(card_path)
+        if xlsx_before is None:
+            raise HTTPException(404, detail="找不到客户卡 xlsx：%s" % card_path.name)
+        drafts_data = _load_drafts_json(card_date)
+        if drafts_data is None:
+            raise HTTPException(404, detail="找不到草稿 JSON：%s" % drafts_path.name)
+        entry = next((d for d in drafts_data if isinstance(d, dict) and d.get("candidate_id") == candidate_id), None)
+        if entry is None:
+            entry = _entry_from_row(row, todo_item)
+        batch = _batch_entries(drafts_data, con, card_date)
+    finally:
+        con.close()
+
+    recipient_email = str(entry.get("recipient_email") or row.get("recipient_email") or "")
+    if not recipient_email:
+        raise HTTPException(400, detail="缺少收件人邮箱，无法覆推")
+    old_subject = str(entry.get("subject") or row.get("subject") or "")
+    old_pushed_subject = str(row.get("subject") or entry.get("subject") or "")
+    raw = {
+        "subject": str(payload.get("subject", old_subject)).strip(),
+        "body": str(payload.get("body", entry.get("body") or row.get("body") or "")),
+        "hook_type": str(payload.get("hook_type", entry.get("hook_type") or row.get("hook_type") or "")).strip(),
+        "sku_price_tag": str(payload.get("sku_price_tag", entry.get("sku_price_tag") or row.get("sku_price_tag") or "")).strip(),
+        "gate_tag": str(payload.get("gate_tag", entry.get("gate_tag") or row.get("gate_tag") or "")).strip(),
+        "rationale": str(payload.get("rationale") or ""),
+    }
+    draft_rule = {"require_private_label": entry.get("require_private_label", True)}
+    result, errors = ai_draft._validate(raw, candidate_id=candidate_id, card_date=card_date,
+                                        todo_item=todo_item, draft=draft_rule,
+                                        products_by_id=_products_by_id(), batch=batch,
+                                        instruction=str(payload.get("instruction") or ""))
+    if errors:
+        raise HTTPException(400, detail={"message": "后端校验未通过，未推送、未改本地", "errors": errors})
+
+    # ② 覆推前备份 + 记录旧 UID / Message-ID
+    try:
+        backup_path = _backup_before_repush()
+    except Exception as e:
+        raise HTTPException(500, detail="覆推前备份失败，已中止：%s" % e)
+
+    old_drafts = []
+    deleted_old = []
+    delete_error = None
+    new_mid = ""
+    try:
+        mb_session = mailbox.ImapSession(mailbox_id="default")
+    except Exception as e:
+        raise HTTPException(502, detail="连接邮箱草稿箱失败：%s；未推新稿、未改本地" % e)
+    with mb_session as mb:
+        try:
+            old_drafts = mb.find_old_drafts(recipient_email=recipient_email, old_subject=old_pushed_subject)
+        except Exception as e:
+            raise HTTPException(502, detail="记录旧草稿 UID/Message-ID 失败，已中止（未推新稿、未改本地）：%s" % e)
+        try:
+            _check_mtime(drafts_path, json_before)
+            _check_mtime(card_path, xlsx_before)
+        except MtimeConflict as e:
+            raise HTTPException(409, detail={"message": str(e) + "（未推新稿、未改本地）",
+                                             "schedule_note": SCHEDULE_NOTE})
+        raw_msg, new_mid = mailbox.build_message(mb.env, recipient_email, result["subject"], result["body"])
+        try:
+            mb.append(raw_msg)
+        except Exception as e:
+            raise HTTPException(502, detail="推送新草稿到草稿箱失败：%s；旧草稿未删、本地未改" % e)
+        try:
+            found = mb.find_by_message_id(new_mid)
+        except Exception:
+            found = None
+        if not found:
+            raise HTTPException(502, detail="新草稿推送后按 Message-ID 读回确认失败（%s）；旧草稿未删、本地未改" % new_mid)
+        # ④ 本地落盘（mtime 校验 + 原子写 JSON + 重建 xlsx + 更新 DB）
+        try:
+            _persist_repush(card_date=card_date, candidate_id=candidate_id, drafts_path=drafts_path,
+                            card_path=card_path, json_mtime=json_before, xlsx_mtime=xlsx_before,
+                            drafts_data=drafts_data, entry=entry, todo=todo, result=result, row=row,
+                            recipient_email=recipient_email, todo_item=todo_item)
+        except MtimeConflict as e:
+            raise HTTPException(409, detail={
+                "message": "%s；新草稿已推入草稿箱，但旧草稿未删除、本地未改，请刷新后重试/人工清理" % e,
+                "new_draft_pushed": True,
+                "old_drafts_kept": [{"uid": d["uid"], "message_id": d["message_id"]} for d in old_drafts],
+                "schedule_note": SCHEDULE_NOTE})
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(500, detail={
+                "message": "新草稿已推入草稿箱并读回确认，但本地落盘失败：%s；旧草稿未删除，请人工处理" % e,
+                "new_draft_pushed": True,
+                "old_drafts_kept": [{"uid": d["uid"], "message_id": d["message_id"]} for d in old_drafts]})
+        # ⑤ 本地全部成功后再删旧草稿
+        try:
+            if old_drafts:
+                deleted_old = mb.delete([d["uid"] for d in old_drafts])
+        except Exception as e:
+            delete_error = str(e)
+
+    # ⑥ 写 activity
+    wb_activity.log_activity("draft", draft_id, "repushed", company=todo_item.get("company") or "",
+                             field="subject", old_val=old_pushed_subject, new_val=result["subject"],
+                             path=ACTIVITY_FILE)
+    resp = {
+        "ok": True, "draft_id": draft_id, "candidate_id": candidate_id, "card_date": card_date,
+        "subject": result["subject"], "hook_type": result["hook_type"],
+        "sku_price_tag": result["sku_price_tag"], "gate_tag": result["gate_tag"],
+        "message_id": new_mid,
+        "old_drafts": [{"uid": d["uid"], "message_id": d["message_id"]} for d in old_drafts],
+        "deleted_old": deleted_old, "backup": str(backup_path),
+        "schedule_note": SCHEDULE_NOTE,
+    }
+    if delete_error:
+        resp["warning"] = ("新稿已推入草稿箱并落盘，但删除旧草稿失败（%s）；旧草稿保留，请人工清理（UID: %s）"
+                           % (delete_error, ", ".join(d["uid"] for d in old_drafts)))
+    return resp
+
+
+def _backup_before_repush():
+    from workbench.db import backup_db
+    return backup_db("before-repush", db_path=DB, backup_dir=BACKUP_DIR)
+
+
+@app.post("/api/drafts/sync-sent")
+def api_sync_sent():
+    con = get_conn(DB)
+    output = io.StringIO()
+    try:
+        before = {(r["id"], r["sent_on"]) for r in con.execute(
+            "SELECT id, sent_on FROM candidates WHERE COALESCE(sent_on,'')<>''").fetchall()}
+        try:
+            with contextlib.redirect_stdout(output):
+                rc = mailbox.sync_sent(con, mailbox_id="default")
+        except Exception as e:
+            raise HTTPException(502, detail="同步已发箱失败：%s" % e)
+        if rc not in (0, None):
+            raise HTTPException(502, detail="同步已发箱返回失败（rc=%s）" % rc)
+        after_rows = con.execute(
+            "SELECT id, sent_on, COALESCE(NULLIF(company,''), name, '') AS company, verified_email "
+            "FROM candidates WHERE COALESCE(sent_on,'')<>''").fetchall()
+        newly = [{"candidate_id": r["id"], "company": r["company"] or "",
+                  "email": r["verified_email"] or "", "sent_on": r["sent_on"]}
+                 for r in after_rows if (r["id"], r["sent_on"]) not in before]
+    finally:
+        con.close()
+    rec = wb_activity.log_activity(
+        "draft", 0, "sync_sent", company="", field="synced",
+        new_val="%d 家 %s" % (len(newly), ", ".join(x["email"] for x in newly[:3])),
+        path=ACTIVITY_FILE)
+    return {"ok": True, "count": len(newly), "synced": newly, "output": output.getvalue(),
+            "activity": rec, "schedule_note": SCHEDULE_NOTE}
+
+
+# ─────────────────────────── mode.json ───────────────────────────
+MODE_SECTION_KEYS = {
+    "card": {"terminal": (0, 50), "channel_cap": (0, 50), "catch_all_cap": (0, 10),
+             "cap": (1, 100), "animatronics_cap": (0, 50)},
+    "harvest": {"term": (0, 100), "chan": (0, 100), "low_watermark": (0, 1000)},
+    "watermarks": {"raw_low": (0, 5000), "raw_high": (0, 5000),
+                   "verify_low_mult": (0.0, 10.0), "verify_high_mult": (0.0, 10.0)},
+    "verify": {"target_remaining": (0, 100), "min_loop_trigger": (0, 1000)},
+}
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _validate_mode_payload(payload):
+    errors = []
+    if not isinstance(payload, dict):
+        return ["mode.json 必须是 JSON 对象"]
+    active = payload.get("active_mode")
+    modes = payload.get("modes")
+    if not isinstance(active, str) or not active.strip():
+        errors.append("active_mode 必须是非空字符串")
+    if not isinstance(modes, dict) or not modes:
+        errors.append("modes 必须是非空对象")
+        return errors
+    if isinstance(active, str) and active and active not in modes:
+        errors.append("active_mode=%r 不在 modes 里" % active)
+    for name, cfg in modes.items():
+        if not isinstance(cfg, dict):
+            errors.append("modes.%s 必须是对象" % name)
+            continue
+        for sec, keys in MODE_SECTION_KEYS.items():
+            obj = cfg.get(sec)
+            if not isinstance(obj, dict):
+                errors.append("modes.%s.%s 缺失或不是对象" % (name, sec))
+                continue
+            for key, (lo, hi) in keys.items():
+                if key not in obj:
+                    errors.append("modes.%s.%s.%s 缺失" % (name, sec, key))
+                    continue
+                v = obj[key]
+                if not _is_num(v):
+                    errors.append("modes.%s.%s.%s 必须是数字" % (name, sec, key))
+                elif not (lo <= v <= hi):
+                    errors.append("modes.%s.%s.%s=%s 超出范围 %s–%s" % (name, sec, key, v, lo, hi))
+        card = cfg.get("card") if isinstance(cfg.get("card"), dict) else {}
+        if all(_is_num(card.get(k)) for k in ("terminal", "channel_cap", "cap")):
+            if card["channel_cap"] > card["cap"]:
+                errors.append("modes.%s.card.channel_cap=%s 不能大于 cap=%s" % (name, card["channel_cap"], card["cap"]))
+            if card["terminal"] > card["cap"]:
+                errors.append("modes.%s.card.terminal=%s 不能大于 cap=%s" % (name, card["terminal"], card["cap"]))
+        wm = cfg.get("watermarks") if isinstance(cfg.get("watermarks"), dict) else {}
+        if all(_is_num(wm.get(k)) for k in ("raw_low", "raw_high")) and wm["raw_high"] < wm["raw_low"]:
+            errors.append("modes.%s.watermarks.raw_high=%s 不能小于 raw_low=%s" % (name, wm["raw_high"], wm["raw_low"]))
+        if (all(_is_num(wm.get(k)) for k in ("verify_low_mult", "verify_high_mult"))
+                and wm["verify_low_mult"] > wm["verify_high_mult"]):
+            errors.append("modes.%s.watermarks.verify_low_mult 不能大于 verify_high_mult" % name)
+    return errors
+
+
+def _save_mode_payload(payload, expected_mtime_ns):
+    path = Path(MODE_FILE)
+    with file_lock(path.with_name(path.name + ".lock"), timeout=15):
+        _check_mtime(path, expected_mtime_ns)
+        if path.is_file():
+            shutil.copy2(path, path.with_name(path.name + ".bak"))
+        tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+    return path
+
+
+@app.get("/api/mode")
+def api_get_mode():
+    path = Path(MODE_FILE)
+    if not path.is_file():
+        raise HTTPException(404, detail="找不到 mode.json")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise HTTPException(500, detail="mode.json 解析失败：%s" % e)
+
+
+@app.put("/api/mode")
+def api_put_mode(payload: dict = Body(...)):
+    errors = _validate_mode_payload(payload)
+    if errors:
+        raise HTTPException(400, detail={"message": "mode.json 校验未通过", "errors": errors})
+    path = Path(MODE_FILE)
+    expected = _mtime_ns(path)
+    old_active = ""
+    try:
+        if path.is_file():
+            old_active = str(json.loads(path.read_text(encoding="utf-8")).get("active_mode") or "")
+    except Exception:
+        old_active = ""
+    try:
+        _save_mode_payload(payload, expected)
+    except MtimeConflict as e:
+        raise HTTPException(409, detail={"message": str(e), "schedule_note": SCHEDULE_NOTE})
+    rec = wb_activity.log_activity("mode", 0, "updated", company="", field="active_mode",
+                                   old_val=old_active, new_val=str(payload.get("active_mode") or ""),
+                                   path=ACTIVITY_FILE)
+    return {"ok": True, "active_mode": payload.get("active_mode"),
+            "backup": str(path.with_name(path.name + ".bak")), "activity": rec,
+            "schedule_note": SCHEDULE_NOTE}
+
+
+# ─────────────────────────── query_queue 词库 ───────────────────────────
+@app.get("/api/queue")
+def api_queue(tree_node_id: Optional[str] = None, status: Optional[str] = None):
+    where, args = [], []
+    if tree_node_id:
+        where.append("tree_node_id = ?")
+        args.append(tree_node_id)
+    if status:
+        where.append("status = ?")
+        args.append(status)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    con = get_conn(DB)
+    try:
+        rows = [dict(r) for r in con.execute(
+            "SELECT id, tree_node_id, bucket_hint, query, status, used_on, found_cnt, created_on "
+            "FROM query_queue" + clause + " ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id",
+            args).fetchall()]
+    finally:
+        con.close()
+    return {"total": len(rows), "items": rows}
+
+
+@app.post("/api/queue")
+def api_queue_add(payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    items = payload.get("items")
+    if items is None and payload.get("query"):
+        items = [payload]
+    if not isinstance(items, list) or not items:
+        raise HTTPException(400, detail="items 必须是非空数组（每项：tree_node_id / bucket_hint / query）")
+    clean, errors = [], []
+    for i, it in enumerate(items):
+        if not isinstance(it, dict):
+            errors.append("items[%d] 必须是对象" % i)
+            continue
+        tid = str(it.get("tree_node_id") or "").strip()
+        bh = str(it.get("bucket_hint") or "").strip()
+        q = str(it.get("query") or "").strip()
+        if not tid or not q:
+            errors.append("items[%d] 缺少 tree_node_id 或 query" % i)
+            continue
+        if bh not in ("terminal", "channel"):
+            errors.append("items[%d].bucket_hint 只能是 terminal / channel" % i)
+            continue
+        clean.append((tid, bh, q))
+    if errors:
+        raise HTTPException(400, detail={"message": "queue 校验未通过", "errors": errors})
+    con = get_conn(DB)
+    try:
+        before = con.execute("SELECT COUNT(*) FROM query_queue").fetchone()[0]
+        con.executemany("INSERT OR IGNORE INTO query_queue (tree_node_id, bucket_hint, query) VALUES (?,?,?)", clean)
+        con.commit()
+        after = con.execute("SELECT COUNT(*) FROM query_queue").fetchone()[0]
+    finally:
+        con.close()
+    added = after - before
+    wb_activity.log_activity("queue", 0, "added", company="", field="query",
+                             new_val="+%d 条（%s）" % (added, clean[0][2]), path=ACTIVITY_FILE)
+    return {"ok": True, "added": added, "skipped": len(clean) - added, "total": after,
+            "schedule_note": SCHEDULE_NOTE}
+
+
+@app.delete("/api/queue")
+def api_queue_delete(payload: dict = Body(default={}), id: Optional[int] = Query(None),
+                     pause: int = 0):
+    payload = payload if isinstance(payload, dict) else {}
+    raw_ids = payload.get("ids") if payload.get("ids") is not None else (
+        [payload.get("id")] if payload.get("id") is not None else ([id] if id is not None else []))
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise HTTPException(400, detail="必须指定 ids（禁止清空全表；不提供重置全表接口）")
+    ids = []
+    for v in raw_ids:
+        try:
+            ids.append(int(v))
+        except (TypeError, ValueError):
+            raise HTTPException(400, detail="ids 必须是整数数组")
+    do_pause = bool(payload.get("pause")) or bool(pause)
+    con = get_conn(DB)
+    try:
+        marks = ",".join("?" for _ in ids)
+        if do_pause:
+            cur = con.execute("UPDATE query_queue SET status='paused' WHERE id IN (%s) AND status='pending'" % marks, ids)
+            action, n = "paused", cur.rowcount
+        else:
+            cur = con.execute("DELETE FROM query_queue WHERE id IN (%s)" % marks, ids)
+            action, n = "deleted", cur.rowcount
+        con.commit()
+    finally:
+        con.close()
+    wb_activity.log_activity("queue", 0, action, company="", field="ids",
+                             new_val="%s %d 条（ids=%s）" % (action, n, ids[:10]), path=ACTIVITY_FILE)
+    return {"ok": True, "action": action, "affected": n, "ids": ids, "schedule_note": SCHEDULE_NOTE}
+
+
+# ─────────────────────────── 销售反馈归因 ───────────────────────────
+_REPLY_KEYS = ("回复", "有兴趣", "有回复")
+_SAMPLE_KEYS = ("要样", "索要样品", "样品")
+_ORDER_KEYS = ("成单", "成交", "订单")
+
+
+def _classify_feedback(result):
+    r = result or ""
+    return {"reply": any(k in r for k in _REPLY_KEYS),
+            "sample": any(k in r for k in _SAMPLE_KEYS),
+            "order": any(k in r for k in _ORDER_KEYS)}
+
+
+def _feedback_summary(con):
+    attr = feedback_attribution(con)
+    by_tree, by_hook = {}, {}
+
+    def _row(key, val):
+        bucket = by_tree if key == "tree_node_id" else by_hook
+        if val not in bucket:
+            bucket[val] = {key: val, "sent": 0, "replies": 0, "samples": 0, "orders": 0}
+        return bucket[val]
+
+    for r in con.execute("SELECT COALESCE(tree_node_id,'') AS tid, COUNT(*) AS n FROM candidates "
+                         "WHERE COALESCE(sent_on,'')<>'' GROUP BY 1").fetchall():
+        _row("tree_node_id", r["tid"])["sent"] = int(r["n"] or 0)
+    for r in con.execute("SELECT COALESCE(d.hook_type,'') AS ht, COUNT(*) AS n FROM outreach_drafts d "
+                         "JOIN candidates c ON c.id=d.candidate_id WHERE COALESCE(c.sent_on,'')<>'' "
+                         "GROUP BY 1").fetchall():
+        _row("hook_type", r["ht"])["sent"] = int(r["n"] or 0)
+    for a in attr:
+        if not a.get("resolved"):
+            continue
+        cls = _classify_feedback(a.get("result"))
+        for grp in (_row("tree_node_id", a.get("tree_node_id") or ""),
+                    _row("hook_type", a.get("hook_type") or "")):
+            grp["replies"] += 1 if cls["reply"] else 0
+            grp["samples"] += 1 if cls["sample"] else 0
+            grp["orders"] += 1 if cls["order"] else 0
+
+    def _finish(bucket, key):
+        out = []
+        for g in bucket.values():
+            sent = g["sent"] or 0
+            g = dict(g)
+            g["reply_rate"] = round(g["replies"] / sent, 4) if sent else 0.0
+            g["sample_rate"] = round(g["samples"] / sent, 4) if sent else 0.0
+            g["order_rate"] = round(g["orders"] / sent, 4) if sent else 0.0
+            out.append(g)
+        out.sort(key=lambda x: (-x["sent"], -x["replies"], str(x.get(key) or "")))
+        return out
+
+    return {"by_tree_node": _finish(by_tree, "tree_node_id"),
+            "by_hook_type": _finish(by_hook, "hook_type"),
+            "totals": {
+                "sent": con.execute("SELECT COUNT(*) FROM candidates WHERE COALESCE(sent_on,'')<>''").fetchone()[0],
+                "feedback": len(attr),
+            }}
+
+
+@app.get("/api/feedback")
+def api_feedback_get():
+    con = get_conn(DB)
+    try:
+        rows = con.execute("""
+            SELECT c.id, COALESCE(NULLIF(c.company,''), c.name, '') AS company, c.location,
+                   c.tree_node_id, c.bucket, c.verified_email, c.sent_on, c.delivered_on, c.status,
+                   d.id AS draft_id, d.recipient_email, d.subject, d.card_date, d.hook_type,
+                   d.sku_price_tag, d.route_persona
+            FROM candidates c LEFT JOIN outreach_drafts d ON d.id = (
+                SELECT d2.id FROM outreach_drafts d2 WHERE d2.candidate_id = c.id
+                ORDER BY COALESCE(d2.card_date,'') DESC, d2.id DESC LIMIT 1)
+            WHERE COALESCE(c.sent_on,'')<>'' OR COALESCE(c.delivered_on,'')<>'' OR c.status='delivered'
+            ORDER BY COALESCE(NULLIF(c.sent_on,''), NULLIF(c.delivered_on,''), '') DESC, c.id DESC
+            LIMIT 500""").fetchall()
+        latest = {}
+        for r in con.execute("SELECT candidate_id, draft_id, result, note, logged_at FROM feedback "
+                             "WHERE candidate_id IS NOT NULL ORDER BY id").fetchall():
+            latest[r["candidate_id"]] = dict(r)
+        customers = []
+        for r in rows:
+            item = dict(r)
+            item["latest_feedback"] = latest.get(r["id"])
+            customers.append(item)
+        summary = _feedback_summary(con)
+    finally:
+        con.close()
+    return {"customers": customers, "summary": summary}
+
+
+@app.post("/api/feedback")
+def api_feedback_add(payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    try:
+        candidate_id = int(payload.get("candidate_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, detail="candidate_id 必须是整数")
+    result_val = str(payload.get("result") or "").strip()
+    if not result_val:
+        raise HTTPException(400, detail="result 不能为空")
+    note = str(payload.get("note") or "")[:2000]
+    con = get_conn(DB)
+    try:
+        cand = con.execute("SELECT id, company, name, verified_email, tree_node_id FROM candidates WHERE id=?",
+                           (candidate_id,)).fetchone()
+        if not cand:
+            raise HTTPException(404, detail="线索不存在：id=%s" % candidate_id)
+        draft_id = payload.get("draft_id")
+        if draft_id is not None:
+            try:
+                draft_id = int(draft_id)
+            except (TypeError, ValueError):
+                raise HTTPException(400, detail="draft_id 必须是整数")
+            drow = con.execute("SELECT id, candidate_id, recipient_email FROM outreach_drafts WHERE id=?",
+                               (draft_id,)).fetchone()
+            if not drow:
+                raise HTTPException(404, detail="草稿不存在：id=%s" % draft_id)
+            if drow["candidate_id"] != candidate_id:
+                raise HTTPException(400, detail="draft_id=%s 不属于 candidate_id=%s" % (draft_id, candidate_id))
+        else:
+            email = str(payload.get("email") or "").strip().lower()
+            hit = None
+            if email:
+                hit = con.execute("SELECT id FROM outreach_drafts WHERE candidate_id=? AND LOWER(recipient_email)=? "
+                                  "ORDER BY COALESCE(card_date,'') DESC, id DESC LIMIT 1",
+                                  (candidate_id, email)).fetchone()
+            if hit is None:
+                hit = con.execute("SELECT id FROM outreach_drafts WHERE candidate_id=? "
+                                  "ORDER BY COALESCE(card_date,'') DESC, id DESC LIMIT 1",
+                                  (candidate_id,)).fetchone()
+            draft_id = hit["id"] if hit else None
+        drow = con.execute("SELECT recipient_email FROM outreach_drafts WHERE id=?", (draft_id,)).fetchone() \
+            if draft_id is not None else None
+        email = str(payload.get("email") or (drow["recipient_email"] if drow else "") or cand["verified_email"] or "")
+        company = str(payload.get("company") or cand["company"] or cand["name"] or "")
+        person = str(payload.get("person") or "")
+        logged_at = str(payload.get("logged_at") or date.today().isoformat())
+        cur = con.execute("INSERT INTO feedback (candidate_id, draft_id, company, person, email, result, note, logged_at) "
+                          "VALUES (?,?,?,?,?,?,?,?)",
+                          (candidate_id, draft_id, company, person, email, result_val, note, logged_at))
+        con.commit()
+        fb_id = cur.lastrowid
+        summary = _feedback_summary(con)
+    finally:
+        con.close()
+    rec = wb_activity.log_activity("feedback", fb_id, "added", company=company, field="result",
+                                   old_val="", new_val=result_val + ((" | " + note) if note else ""),
+                                   path=ACTIVITY_FILE)
+    return {"ok": True, "id": fb_id, "candidate_id": candidate_id, "draft_id": draft_id,
+            "email": email, "result": result_val, "summary": summary, "activity": rec,
+            "schedule_note": SCHEDULE_NOTE}
+
+
+# ─────────────────────────── 静态单页（M3） ───────────────────────────
+@app.get("/", include_in_schema=False)
+def index_page():
+    if not STATIC_INDEX.is_file():
+        raise HTTPException(404, detail="前端页面不存在：workbench/static/index.html")
+    return FileResponse(str(STATIC_INDEX), media_type="text/html; charset=utf-8")

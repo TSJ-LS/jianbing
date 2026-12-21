@@ -3,7 +3,7 @@
 > **项目代号：尖兵（Jianbing）** —— 这是本项目在对话里的统一称呼，
 > 说「尖兵」即指 `Desktop\外贸获客`，不需要再解释是哪条线。
 
-> 维护：获客（1 人 + AI）｜建立：2026-11-24 ｜ 最后更新：2026-12-17
+> 维护：获客（1 人 + AI）｜建立：2026-11-24 ｜ 最后更新：2026-12-21
 > 原则：**数据要真、要能对比、要能交接**。不存演示数据。
 
 
@@ -42,7 +42,7 @@
 
 ## 当前阶段
 
-**当前形态（2026-12-21 收口）：日更改「按实数出卡、宁缺毋滥」；12-15 / 12-16 / 12-17 / 12-18 / 12-21 五张卡各 10 封开发信共 50 封在 `suzhi@robotreal.cn` 草稿箱（发件人 Suzhi Ou）待销售审核；12-21 新增四类终端词（P1 kit-shop 扩展 / P2 陪伴 / P3 农业 / P4 实验室）、鬼屋/特效单日上限 `animatronics_cap=1`；13:00 班升级 A/B 分档背调 SOP 并接入 `--upgrade-role`；test_invariants 310 条。**
+**当前形态（2026-12-21 收口）：日更改「按实数出卡、宁缺毋滥」；12-21 批次 10 封开发信已由人工从 `suzhi@robotreal.cn` 草稿箱发出，Sent 10 封、草稿箱余 40 封（12-15/16/17/18 旧批次，待销售审核）；12-21 新增四类终端词（P1 kit-shop 扩展 / P2 陪伴 / P3 农业 / P4 实验室）、鬼屋/特效单日上限 `animatronics_cap=1`；13:00 班实跑 A/B 分档背调 SOP + `--upgrade-role`（0 命中），Reoon 免费日额剩 52；test_invariants 328 条；pib 已升级具名个人邮 shota.okujava@pib.rocks（safe），digitec.ch 已判死；工作台 v1 M0+M1 并行开发中（未合并）。**
 
 ```
 交付台账   三张卡共 40 家（12-04 19 家 / 12-09 11 家 / 12-14 10 家），sent_on 全部落库
@@ -57,17 +57,16 @@
            草稿 SKU 修正：PLEN→DS-R047A 微舵 / MakerMods→DS-R065A+ST-3250-C001 总线双档 / Creation→DS-S020A-C 防水 / SculptDecor→DS-S020 / Wheelspin→DS-S020 中段空档 / Kunkune 去贴牌
 12-18 卡   10 条（终端 6 + 渠道 4）；10 封开发信已推草稿箱。BABSCO→DS-R065A(12V同封装) / Esperbionics→CEO 问路版 / Campustore→Reoon 验 sales@ 替换 formazione@ + DS-S006L 9g 主推 / Kitronik 归因 $2.35；EZ-Robot 不动
            12-18 代码固化：verify_api 选邮分层（HARD/SOFT_DROP+合法 local+rank_emails(named)）/ status_map 外语部门词→role / outreach_route allowed_skus+sku_source_ok+needs_referral_cta / outreach_push 4 道 QA 硬门禁 / 审查收口：unknown 3 天复验 1 次+[recheck] / phase_b 瞬时防护 / 坏 key 切换 / 推箱失败非零退出 / **mode.json 三档 + plan.py 动态算账（07:00 daily=0 待验目标不归零）+ deep_probe/email_hunt 放行 servo_hits=0** / test_invariants 280 条
-12-21 卡   10 条（终端 6 + 渠道 4）；10 封草稿已推草稿箱。覆推修复：Weiss→DS-R014 条件句（99 词）/ OnRobot→78 词极简转介版（sku_price_tag 空）；12-22 预览 6 终端全非鬼屋（鬼屋 0 席）
+12-21 卡   10 条（终端 6 + 渠道 4）；10 封草稿已推草稿箱；12-21 批次 10 封已由人工发出（Sent 10，sent_on 已回填；草稿箱剩 40 封旧批次）。覆推修复：Weiss→DS-R014 条件句（99 词）/ OnRobot→78 词极简转介版（sku_price_tag 空）；12-22 预览 6 终端全非鬼屋（鬼屋 0 席）
            12-21 代码：新终端 3 条路由缩圈 + 工业夹爪 DS-R014 / animatronics_cap=1 + daily_card --date / classify f_what 锁 / seed_queue --reset 保护 / email_hunt f.last+欧陆法定头衔+法国 API / verify_api --upgrade-role；25 条 P1–P4 新词入库
-13:00 班   快筛 42 家（通过 6 终端 / 渠道 7 / 判死 29）→ 验活 12 家（用 13 条 key1 额度）→ 补深背调 15 家；待验池 0 家
-下午续跑   61 毛坯池细筛（terminal 3 / channel 15 / parked_qdd 7 / rejected 36）→ email_hunt 5 域捞邮 → 验活 +8（含 safe 3：PLEN/Creation/Makermods；耗 11 条 key1+key2）→ 深背调 5 家
-晚班续跑   38 家带邮箱 unknown 细筛（rejected 32 / 渠道 4 / 终端 2）+ 顺延无邮箱 unknown：新终端 Kitronik（role_account）/ Eduino（safe，原渠道归终端，自有品牌 SG90/MG996 舵机）已补深背调；PathOn/Playto/Nori/Velleman 验为 catch_all 不计常规现货；email_hunt --infer-dm 3 家 0 命中；再耗约 36 条把当日 Reoon 免费额度吃满
+12-21 13:00 下午班  harvest +74 新域名（毛坯 32→106）；enrich 42/60（18 站点不可达）；classify --write 10；快筛 98 → 通过 9（terminal 1：pib / isento；channel 8）/ 判死 89；验活 8 家全有结果（耗 Reoon 8 条，daily 60→52，instant 197 未动）；--upgrade-role 0 命中；深背调 9 家（A 档 1：pib / isento；B 档 8）；收工成品 25 终端 / 48 渠道、待验池 0、毛坯池 5、catch_all 候补 17
+12-21 B 线收口   pib f_contact 回填 + f_contact 直推 → shota.okujava@pib.rocks safe（耗 1 条，daily 52→51）；digitec.ch 标 rejected（大型综合电商）；sources/classify 域名级拦截；verify 预算语义 / 退避 / 重试队列；email_hunt 默认 limit 20 + 每家 commit；成品 25 终端 / 47 渠道
 自动化     cron 7:00 出卡（宁缺毋滥；开工先跑 plan.py，按 mode.json/水位/实时额度执行）→ 独立 cron 8:15（ac4229ead977）二阶段：outreach_route（产出 allowed_skus / sku_source_ok / needs_referral_cta）→ 写信（优先用 allowed_skus.price_tag；needs_referral_cta=true 必用转介问句；自述统一 I'm Suzhi Ou at / Suzhi Ou here at；主题 5–7 词 + 2 专属特征）→ 反向挑刺自审（改事实必须同步回写 leads.db + 客户卡 Sheet1，列清单）→ outreach_push（代码硬门禁：SO-101 12V/TTL、CEO/pr 禁推型号、转介 CTA、自述语病 + hook≤3/单 SKU≤4）推 suzhi@robotreal.cn 草稿箱；Prompt 3993 字；13:00 班 A/B 分档背调 + 有 Reoon 盈余时跑 email_hunt --upgrade-role + verify_api --upgrade-role
 下午班     13:00「下午加工蓄水班」（97c0d3eaa287, agent）：先跑 plan.py → enrich → 快筛（3 条一票否决）→ deep_probe --write / email_hunt / --infer-dm → verify_api（按实时额度循环到 ≤ target_remaining）→ 有盈余则 email_hunt --upgrade-role + verify_api --upgrade-role → 深背调 A/B 分档（A 档 5–6 家真深挖）；给次日 07:00 攒成品库存（默认不跑 harvest_tavily）
 日更链路   体检 → 采集 → 快筛 → 归属 → 公司信息 → 挖邮箱 → 决策人 → 验证 → 深背调 → 出卡
-三棵树     候选库 1121 家（status：rejected 799 / channel_parked 109 / enriched 95 / delivered 58 / new 38 / parked_qdd 22；bucket：terminal 213 / channel_parked 149 / unknown 282 / hard_reject 376）；12-21 新域名 37 已入库（P1+P2 9 条查询）
-库存       12-21 实际出卡 10 家；12-22 预览 10 条（终端 6 全非鬼屋 + 渠道 4）；成品现货 24 终端 / 43 渠道（12-21 下午班口径）；12-21 新增域名 37（terminal 1 / channel 2 / hard_reject 2 / unknown 32）
-额度       Reoon 3 把 key（key1/key2/key3，**共 60 条/天**；⚠ 纯后台 cron 不触发免费额度重置，**每天 09:00 前人工用无痕/两套浏览器各点开刷新一次**是解锁 40/60 条的唯一前提）：12-17 晚 key1 0 / key2 0 / key3 0（全天 60 条免费额度用完，其中晚间续跑约 36 条：38 家细筛 + 顺延渠道 + Kamami）；instant 5 / 95 / 100 未动（key3 20 条专门撬高价值终端具名决策人，Step B 无样本可试最多 3 种格式）；balance_log.sh 已补 key3 列；**Hunter 两把 key 均 restricted_account（companies/find 429）** → company_info 暂停；Tavily 3 把 key 轮换
+三棵树     候选库 1195 家（status：rejected 893 / channel_parked 107 / enriched 102 / delivered 58 / new 13 / parked_qdd 22；bucket：terminal 264 / channel_parked 196 / unknown 336 / hard_reject 399）；12-21 新增域名 111（上午 37 + 下午 74）
+库存       12-21 实际出卡 10 家，已发 10 封；12-22 预览 10 条（终端 6 全非鬼屋 + 渠道 4）；成品现货 25 终端 / 47 渠道（12-21 B 线收口口径；digitec 判死后渠道 -1）；待验池 0 / 毛坯池 5 / catch_all 候补 17；12-21 新增域名 111
+额度       Reoon 3 把 key（key1/key2/key3，**共 60 条/天**；⚠ 纯后台 cron 不触发免费额度重置，**每天 09:00 前人工用无痕/两套浏览器各点开刷新一次**是解锁 40/60 条的唯一前提）：12-17 晚 key1 0 / key2 0 / key3 0（全天 60 条免费额度用完，其中晚间续跑约 36 条：38 家细筛 + 顺延渠道 + Kamami）；instant 5 / 95 / 100 未动（key3 20 条专门撬高价值终端具名决策人，Step B 无样本可试最多 3 种格式）；12-21 收工 key1 11/2、key2 20/95、key3 20/100（daily/instant），daily 51 / instant 197 未动（下午 8 条 + pib 升级 1 条）；balance_log.sh 已补 key3 列；**Hunter 两把 key 均 restricted_account（companies/find 429）** → company_info 暂停；Tavily 3 把 key 轮换
 唯一断点   销售反馈没给公司名 → 算不出「哪条枝产出」，暂时不能按来源剪枝
 ```
 
@@ -773,7 +772,7 @@ f = sorted(glob.glob("02-线索/交销售-客户卡-第二批-*.xlsx"))[-1]
 | `mode.json` | **唯一策略真相**（tools/mode.json）：active_mode + fill/steady/scale 三档，含 card（terminal/channel_cap/catch_all_cap/cap）、harvest（term/chan/low_watermark）、watermarks（raw_low/high/verify 系数）、verify（target_remaining/min_loop_trigger）；sources.json 的 ratio 已迁出 |
 | `plan.py` | **当日行动计划（极薄算账口）**：`python tools/plan.py` 读 mode.json + candidates 水位 + verify_api.quota() 实时余额；待验目标按「len(KEYS)×20×系数」算（07:00 daily=0 不归零），追验按实时 daily_left ≥ min_loop_trigger 判断；输出 6 行 |
 | `health_check` | 体检：0x08 退格符 + 编译 + 关键规则自检（cron 第 0 步） |
-| `test_invariants` | **319 条**回归断言（选人优先级 / 额度熔断 / 归属解析 / 出卡门禁 / unknown·location 硬门禁 / 二阶段路由与质检 / 公关邮箱防线 / 渠道规格 / 结尾问号门禁 / 风险词·ccTLD·转写·插队·hook≤3·SKU≤4 / 渠道区域优先 / harvest_daily 403 快速退出 / **[17] 选邮分层·status_map 部门词·suggest_skus·4 道 QA 硬门禁** / **[18] unknown 3 天复验 1 次·坏 key 切换·推箱失败退出码** / **[19] mode.json 切档·plan.py 早班不归零·捞邮池 servo_hits=0 放行** / **[20] score=NULL·域精确匹配·SSRF 拦截·版本号邮箱·连续失败熔断** / **[21] animatronics_cap·新赛道路由·f.last 推导·欧陆头衔·upgrade-role 闭环**） |
+| `test_invariants` | **328 条**回归断言（选人优先级 / 额度熔断 / 归属解析 / 出卡门禁 / unknown·location 硬门禁 / 二阶段路由与质检 / 公关邮箱防线 / 渠道规格 / 结尾问号门禁 / 风险词·ccTLD·转写·插队·hook≤3·SKU≤4 / 渠道区域优先 / harvest_daily 403 快速退出 / **[17] 选邮分层·status_map 部门词·suggest_skus·4 道 QA 硬门禁** / **[18] unknown 3 天复验 1 次·坏 key 切换·推箱失败退出码** / **[19] mode.json 切档·plan.py 早班不归零·捞邮池 servo_hits=0 放行** / **[20] score=NULL·域精确匹配·SSRF 拦截·版本号邮箱·连续失败熔断** / **[21] animatronics_cap·新赛道路由·f.last 推导·欧陆头衔·upgrade-role 闭环** / **[22] 审查 P1+P2** / **[23] 大电商拦截·f_contact 直推·预算语义·退避**） |
 | `harvest_daily` | 每日 GitHub 生态源：读 `GITHUB_TOKEN`（环境变量 / `.env` 自动附带 `Authorization: Bearer`，未配静默匿名）；`X-RateLimit-Remaining=0` / `Retry-After` / 403·429 含 rate limit → 立即抛 `RateLimited`、保存已入库结果并打印 reset 优雅退出（不再 sleep 60s×3；实测 token 下 core.limit=5000） |
 | `report_3d` | 三日报告（含销售反馈闭环板块） |
 | `outreach_route` | **二阶段 · 开发信 5 级硬路由**：当日卡 → `_outreach_todo_YYYYMMDD.json`（drafts 全部出信、通常 10 家；宁缺毋滥时按实数；含 `pr_redirect` 78 词）；**2026-12-18 起**每条输出 `allowed_skus`（1–3 款带 weight/voltage/torque/comm/price_usd/price_tag/waterproof；CEO/pr=[]；SO-101/STS3215/TTL→12V TTL、微舵≤15g/两档配对、防水优先）/ `sku_source_ok`（目录缺失 false）/ `needs_referral_cta`（marketing/press/pr/formazione 等） |
@@ -875,6 +874,39 @@ python tools/daily_card.py --with-forms  # 内部工作台：额外列出走表�
 
 **当前主力**：CH-B1 竞品客户反查 + CH-B3 融资新闻，都是零成本、已验证。
 **已排除**：CH-A3 展会名录（JS 反爬 + 会员用工业伺服，行业错配）、CH-C1 提单数据（欧盟无统一进口商库，客户走空运抓不到）。
+
+## 尖兵工作台 v1（本地单操作员工位，2026-12-21 上线）
+
+> 薄壳套旧核：只 import / 调用 `tools/*.py` 的既有函数与校验，不改旧业务逻辑、不动 11 个 Hermes 定时任务。
+> 单操作员本地工位，无鉴权；**只监听 `127.0.0.1:8787`**，不提供 `0.0.0.0`。
+
+```powershell
+cd C:\Users\Administrator\Desktop\外贸获客
+python tools/workbench.py              # http://127.0.0.1:8787/（--port 8788 可改端口）
+```
+
+启动时会先做只读体检（DB 存在 / WAL / 只读查询 / feedback 迁移就位 / DeepSeek Key 尾号）并打印访问地址；`GET /` 即单页工作台（`workbench/static/index.html`，零外链、零构建）。
+
+**5 个页面**
+
+| 页面 | 能做什么 | 对应后端 |
+|---|---|---|
+| 总控驾驶舱 | 4 张 KPI（毛坯 / 待验 / 成品现货 / Reoon 额度）+ `plan.py` 6 行行动建议 + 刷新实时额度 + 预览明日出卡（严格只读弹窗）+ 近 7 天额度余额 SVG 图 + API Key 脱敏状态灯 + 最新 3 日报告 + 「最近动态」时间线（按线索 / 草稿 / 配置 / 反馈筛选） | `GET /api/overview` · `GET /api/activity` · `GET /api/preview-card` |
+| 线索与背调池 | 6 枚业务阶段胶囊（全部 / 终端现货 / 渠道现货 / 待筛毛坯 / 关节电机储备 / 已发信）+ 动态节点 / 国家 / 验证状态 / 关键词筛选；点行滑出 560px 背调抽屉（六维字段 + 联系人可编辑，判死 `rejected`、转关节电机 `parked_qdd`） | `GET /api/candidates` · `GET/PATCH /api/candidates/{id}` · `GET /api/tree-and-sources` |
+| 开发信审稿台 | 日期切换 + 左侧草稿列表 + 只读背调卡（`allowed_skus` 芯片）+ 主题 / 正文编辑器 + 实时词数与 5 项 QA 红绿灯 + DeepSeek 4 个快捷改写芯片 / 自定义指令（预览对比后人工「采纳到编辑器」）+「仅保存草稿」+「安全覆推此封到草稿箱」（二次确认）+「同步已发」 | `GET /api/drafts` · `PUT /api/drafts/{id}` · `POST /api/drafts/{id}/qa` · `POST /api/drafts/{id}/ai-rewrite` · `POST /api/drafts/{id}/save-and-repush` · `POST /api/drafts/sync-sent` |
+| 获客树、渠道方法与策略配置 | 动态获客树（`industry` / `ecosystem` / `geo` 等，点节点跳转线索池）+ `sources.json` 采集源 + `channels` 台账 + `mode.json` 可视化编辑（带校验 / `.bak` / 原子写）+ `query_queue` 词库（批量新增 / 暂停 / 删除） | `GET /api/tree-and-sources` · `GET/PUT /api/mode` · `GET/POST/DELETE /api/queue` |
+| 销售反馈回填 | 已出卡 / 已发信客户列表 + 快捷结果标签（已发 / 退信 / OOO休假 / 有回复 / 索要样品 / 成单 / 无需求）+ 备注 + 按 `tree_node_id` 与 `hook_type` 的实发 / 回复 / 要样 / 成单归因表 | `GET/POST /api/feedback` |
+
+**安全边界（v1 红线）**
+
+- **只推草稿箱，不代发邮件**：没有 `/api/drafts/{id}/send`、没有 SMTP 发送；最终发送由人工在企业邮箱客户端确认。覆推走「校验（含同批配额）→ `backup_db("before-repush")` + 记旧 UID/Message-ID → 推新并按 Message-ID 读回 → 原子写 JSON / xlsx / DB → 删旧 → 写审计」6 步，任一步失败都不删旧草稿。
+- **无鉴权 → 仅本机**：默认只绑 `127.0.0.1:8787`；多销售登录 / RBAC、云部署归 v2，v1 不支持也不声称支持。
+- **密钥不外泄**：任何接口不返回 `.env` 明文密钥（只回尾号与配置状态）；写操作审计落 `02-线索/_activity.jsonl`（字段值截断 ≤80 字、脱敏、绝不记正文与密钥）。
+- **数据不进 Git**：`.env`、`config.yaml`、`02-线索/`、`03-反馈/`、`01-市场情报/`、`04-报告/`、`04-竞品/`、`05-复盘/`、`*客户卡*.xlsx`、`*_outreach_*.json`、`_activity.jsonl`、`*.db*`、`*.pdf`、`00-方案/01-线索名单-P0-v1.csv` 均被 `.gitignore` 屏蔽。
+- **只改一处库结构**：`feedback` 表一次性加 `candidate_id` / `draft_id` 列（已迁移，迁移前备份在 `02-线索/backups/`）；工作日写操作请**避开 07:00 / 08:15 / 13:00 定时任务窗口**（写前做 mtime 乐观校验，文件被旧定时任务改过会 409 拒写）。
+- **AI 改写不走后门**：缺 `DEEPSEEK_API_KEY` 明确报错不静默降级；模型返回必须过后端 5 项强校验（SKU 目录与 `allowed_skus` 白名单、价格防篡改、同批 `hook_type` 配额、同批 SKU 配额、`qa_check` 全参数且 `today=card_date`），任一失败把全部报错回传重试最多 2 轮，仍不过标 `qa_passed=False` 禁止保存 / 覆推。
+
+**实现与测试**：`workbench/`（`app.py` / `db.py` / `activity.py` / `mailbox.py` / `static/index.html`）+ `tools/workbench.py`（启动）+ `tools/llm_client.py` + `tools/ai_draft.py`；回归 `python workbench/test_workbench.py`（临时库 + Mock IMAP / LLM）。旧基线 `tools/test_invariants.py`、`tools/health_check.py` 保持全绿。
 
 ## 免费核查渠道（德国及部分欧盟）
 
