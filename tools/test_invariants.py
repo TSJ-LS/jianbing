@@ -1,0 +1,1294 @@
+"""
+业务不变量回归测试
+
+为什么要有：今天（2026-12-14）连修了四处逻辑，全是「改对了但没东西守着」的类型 ——
+下次改动很容易又退回去，而卡面上看起来只是「职位不对」，不容易第一时间发现。
+
+这里把每条修复固化成一个断言，跑一次 3 秒：
+    python tools/test_invariants.py
+
+覆盖：
+1. 选人优先级：采购/供应链 > 运营 > 高管(CEO>CTO>Director)
+2. 双联系人：主=最对口，次=另一个角色族；没有合适的不硬凑
+3. 邮箱格式校验：拒绝版本号串、拒绝缺 TLD
+4. 额度熔断：按查询次数计，不按公司数
+5. 归属解析：正例抽得出、反例抽不出
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+FAILED = []
+
+
+def check(name, cond, detail=""):
+    print(f"  {'✅' if cond else '❌'} {name:<44}{detail}")
+    if not cond:
+        FAILED.append(name)
+
+
+def person(email, position, seniority="senior", conf=80, first="", last=""):
+    return {"email": email, "position": position, "seniority": seniority,
+            "confidence": conf, "first": first, "last": last, "type": "personal"}
+
+
+def main():
+    import hunter
+    import daily_card as dc
+    import ownership_check as oc
+
+    # ── 1. 选人优先级 ───────────────────────────────────
+    print("\n[1] 选人优先级")
+    pool = [
+        person("ceo@x.com", "Chief Executive Officer", "executive", 99),
+        person("cro@x.com", "Chief Revenue Officer", "executive", 98),
+        person("ops@x.com", "Operations Manager", "senior", 97),
+        person("scm@x.com", "Supply Chain Manager", "senior", 60),
+        person("hr@x.com", "Hr Manager", "senior", 99),
+    ]
+    primary, second = hunter.pick_two(pool)
+    check("主联系人取采购/供应链（不是 CEO/HR）",
+          primary and primary["email"] == "scm@x.com", primary["email"] if primary else "-")
+    check("次联系人取高管（CEO 优先于 CRO）",
+          second and second["email"] == "ceo@x.com", second["email"] if second else "-")
+    check("HR 不进候选", all("hr@" not in (p["email"] if p else "") for p in (primary, second)))
+
+    check("exec_rank: CEO < Director",
+          hunter.exec_rank("Chief Executive Officer") < hunter.exec_rank("Director of Clinical Services"))
+    check("exec_rank: CEO < 其他 Chief",
+          hunter.exec_rank("Chief Executive Officer") < hunter.exec_rank("Chief Revenue Officer"))
+    check("buyer_rank: Supply Chain < Operations",
+          hunter.buyer_rank("Supply Chain Manager") < hunter.buyer_rank("Operations Manager"))
+
+    # ── 2. 不硬凑第二个 ─────────────────────────────────
+    print("\n[2] 不硬凑第二个联系人")
+    single = [person("only@x.com", "Supply Chain Manager")]
+    p1, s1 = hunter.pick_two(single)
+    check("只有一个合适的人 → 次联系人为空", s1 is None, str(s1))
+    only_hr = [person("hr2@x.com", "Human Resources Manager"), person("mk@x.com", "Marketing Manager")]
+    p2, s2 = hunter.pick_two(only_hr)
+    check("只有 HR/市场 → 不产生次联系人", s2 is None)
+
+    # ── 3. 邮箱格式校验 ─────────────────────────────────
+    print("\n[3] 邮箱格式校验")
+    good = ["james.hunt@covvi.com", "a@b.co", "x.y+z@sub.example.org"]
+    bad = ["intl-segmenter@11.7.10", "rspack@1.6.8", "no-at-sign.com", "a@b", "a@b.c"]
+    check("合法邮箱全部通过", all(dc.is_email(x) for x in good))
+    check("版本号串/缺 TLD 全部拦下", not any(dc.is_email(x) for x in bad))
+
+    # ── 4. 额度熔断按查询次数 ───────────────────────────
+    print("\n[4] 额度熔断")
+    src = Path(hunter.__file__).read_text(encoding="utf-8")
+    check("存在查询次数上限常量 MAX_SEARCHES", "MAX_SEARCHES" in src)
+    check("按 spent 累计而非按公司数", "spent += org" in src or "spent += used" in src)
+    check("domain_search 返回消耗计数", src.count("return good, [], used") == 1)
+
+    # ── 5. 归属解析 ─────────────────────────────────────
+    print("\n[5] 归属解析")
+    check("正例：acquired by",
+          oc.parse_parent("Inertial Labs was acquired by VIAVI Solutions.", "Inertial Labs")
+          == ["VIAVI Solutions"])
+    check("正例：a X Company",
+          oc.parse_parent("Inertial Labs, a VIAVI Solutions Company", "Inertiallabs")
+          == ["VIAVI Solutions"])
+    check("反例：无关历史句",
+          oc.parse_parent("In 1989, it was renamed and settled in Naples.", "Everaxis") == [])
+    check("反例：本公司收购别人不算被收购",
+          oc.parse_parent("Everaxis acquires 2G Engineering.", "Everaxis") == [])
+
+    # ── 6. 门禁字段 ─────────────────────────────────────
+    print("\n[6] 出卡门禁")
+    cap = Path(dc.__file__).read_text(encoding="utf-8")
+    check("门禁要求 f_what + f_hook + f_pain 三字段",
+          "COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>''" in cap)
+
+    # ── 7. 2026-12-14 审查修复 ───────────────────────────
+    print()
+    print("[7] domain_search 不再崩 + 不对口职能剔除")
+    # WRONG_WORDS 曾被引用却从未定义 → 某域返回邮箱就 NameError，
+    # fill / repick / domain 三条命令全崩，py_compile 查不出来。
+    _orig_fetch = hunter._fetch
+    try:
+        def _fake(dom, **kw):
+            if kw.get("decision_maker"):
+                return [person("james@x.com", "Supply Chain Manager"),
+                        person("hr@x.com", "HR Manager")]
+            if kw.get("department") == "procurement":
+                return [person("buyer@x.com", "Purchasing Manager")]
+            return []
+        hunter._fetch = _fake
+        _people, _gen, _used = hunter.domain_search("example.com")
+        check("返回邮箱时不再 NameError", True)
+        check("不对口职能(HR)被剔除",
+              all("HR" not in (x.get("position") or "") for x in _people))
+        check("真实查询次数被计数(应为2)", _used == 2, "used=%d" % _used)
+    except Exception as _e:
+        check("返回邮箱时不再 NameError", False, "%s: %s" % (type(_e).__name__, _e))
+    finally:
+        hunter._fetch = _orig_fetch
+
+    print()
+    print("[8] 出卡配比：渠道配额必须留得住 + 渠道单日硬上限 4")
+    _r, _pt, _pc = dc.apply_ratio(list(range(8)), list(range(8)))
+    check("终端8+渠道8 -> 6:4（渠道安全垫不被挤掉）",
+          len(_pt) == 6 and len(_pc) == 4, "%d:%d" % (len(_pt), len(_pc)))
+    _r, _pt, _pc = dc.apply_ratio(list(range(12)), list(range(8)))
+    check("终端12+渠道8 -> 渠道仍留 4 个配额",
+          len(_pc) == 4, "%d:%d" % (len(_pt), len(_pc)))
+    # 2026-12-16 收口：渠道单日硬上限 = 4，终端不足时不再用渠道超额补满（宁缺毋滥）
+    for _nt, _nc, _exp in [(3, 4, 7), (0, 8, 4), (2, 8, 6), (1, 1, 2)]:
+        _r, _pt, _pc = dc.apply_ratio(list(range(_nt)), list(range(_nc)))
+        check("终端%d+渠道%d 出 %d 条（渠道硬上限4）" % (_nt, _nc, _exp),
+              len(_r) == _exp and len(_pc) <= 4,
+              "实际 %d（终端%d+渠道%d）" % (len(_r), len(_pt), len(_pc)))
+
+    _r, _pt, _pc = dc.apply_ratio(list(range(2)), list(range(8)))
+    check("终端不足时渠道仍 ≤4（不超额补满）",
+          len(_pc) == 4 and len(_pt) == 2 and len(_r) == 6,
+          "%d:%d" % (len(_pt), len(_pc)))
+    _r, _pt, _pc = dc.apply_ratio(list(range(12)), list(range(2)))
+    check("渠道不足时终端补满 10（终端不被限额）",
+          len(_r) == 10 and len(_pt) == 8 and len(_pc) == 2,
+          "%d:%d" % (len(_pt), len(_pc)))
+
+
+    # ── 9. 主域归一化 + 多树标签（2026-12-14）───────────────
+    print()
+    print("[9] 主域归一化 / 多树标签 / 唯一索引")
+    import doms as _doms
+    import sqlite3 as _sq
+
+    check("www.therobotstudio.com -> therobotstudio.com",
+          _doms.root_domain("www.therobotstudio.com") == "therobotstudio.com")
+    check("shop.barnabasrobotics.com -> barnabasrobotics.com",
+          _doms.root_domain("shop.barnabasrobotics.com") == "barnabasrobotics.com")
+    check("en. + 查询串一起归一",
+          _doms.root_domain("en.dh-robotics.com?p=13549") == "dh-robotics.com")
+    check("公共托管保留 (alice.github.io)",
+          _doms.root_domain("alice.github.io") == "alice.github.io")
+    check("空值返回空串", _doms.root_domain("") == "" and _doms.root_domain(None) == "")
+
+    _db = Path(__file__).resolve().parent.parent / "02-线索" / "leads.db"
+    if _db.exists():
+        _c = _sq.connect(str(_db), timeout=30)
+        _tbl = _c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                          "AND name='candidate_nodes'").fetchone()[0]
+        check("candidate_nodes 表存在", _tbl == 1)
+        _idx = _c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                          "AND name='idx_candidates_root_domain'").fetchone()[0]
+        check("root_domain 唯一索引存在", _idx == 1)
+        _n = _c.execute("SELECT COUNT(*) FROM candidates "
+                        "WHERE COALESCE(domain,'')<>'' AND COALESCE(root_domain,'')=''").fetchone()[0]
+        check("有 domain 的行都回填了 root_domain", _n == 0, "缺 %d 行" % _n)
+        _c.close()
+    else:
+        check("leads.db 可读", False, "文件不存在")
+
+    for _f in ("harvest_tavily.py", "harvest_daily.py", "harvest_pdf.py"):
+        _src = (Path(__file__).resolve().parent / _f).read_text(encoding="utf-8")
+        check("%s 走主域归一" % _f, "root_domain" in _src)
+        check("%s 写 candidate_nodes 标签" % _f, "candidate_nodes" in _src)
+        check("%s 用 INSERT OR IGNORE 防唯一索引报错" % _f,
+              "INSERT OR IGNORE INTO candidates" in _src)
+
+
+    # ── 10. 二阶段：开发信路由与质检门禁（2026-12-15 修订：10/10 全出信）──
+    print("[10] 二阶段：开发信路由与质检门禁")
+    import outreach_route as otr
+    import outreach_push as oph
+    from datetime import date as _date
+
+    check("channel_parked → 渠道商（不看职位）",
+          otr.route_one("channel_parked", "Purchasing Manager", "51-200")[0] == "channel")
+    check("terminal + Director of Engineering → mfr_eng",
+          otr.route_one("terminal", "Director of Engineering", "1-10")[0] == "mfr_eng")
+    check("terminal + Purchasing Manager → mfr_buy",
+          otr.route_one("terminal", "Purchasing Manager", "11-50")[0] == "mfr_buy")
+    check("terminal + CEO + 51-200 → mfr_ceo_large",
+          otr.route_one("terminal", "CEO", "51-200")[0] == "mfr_ceo_large")
+    check("terminal + CEO + 1-10 → mfr_pragmatic（规模不足 51）",
+          otr.route_one("terminal", "CEO", "1-10")[0] == "mfr_pragmatic")
+    check("terminal + 无职位 + 1-10 → mfr_pragmatic",
+          otr.route_one("terminal", "", "1-10")[0] == "mfr_pragmatic")
+    check("terminal + HR Manager → mfr_pragmatic（不再拦截）",
+          otr.route_one("terminal", "HR Manager", "11-50")[0] == "mfr_pragmatic")
+    check("terminal + 无职位 + 无规模 → mfr_pragmatic",
+          otr.route_one("terminal", "", "")[0] == "mfr_pragmatic")
+    try:
+        otr.route_one("unknown", "Engineer", "1-10")
+        _unk_raised = False
+    except ValueError:
+        _unk_raised = True
+    check("unknown 桶 → 路由报错（必须先定性）", _unk_raised)
+    check("is_generic_email: info@ → True", otr.is_generic_email("info@x.com"))
+    check("is_generic_email: 人名邮箱 → False", not otr.is_generic_email("brian@x.com"))
+    check("is_generic_email: gmail → True", otr.is_generic_email("someone@gmail.com"))
+
+    _today = _date(2026, 12, 15)
+    _good = ("Hi Brian,\n\n"
+             "Tight cavities are usually where animatronic joints strip gears first.\n\n"
+             "I'm Suzhi Ou at Shenzhen BianJie Robotics. We supply compact metal-gear servos, "
+             "and a sample dispatches within 7 days.\n\n"
+             "Can I send a 1-page spec sheet?\n"
+             "Best,\nSuzhi Ou\n"
+             "Shenzhen BianJie Robotics Technology Co., Ltd. | robotreal.cn\n\n"
+             'Not relevant? Reply "no" and I won\'t follow up.')
+    _errs_good = oph.qa_check("Servo options", _good, "mfr_eng", _today, "美国")
+    check("合规样例质检通过", _errs_good == [], str(_errs_good))
+    check("主题白名单 HV 通过",
+          oph.qa_check("Entry-tier HV servos", _good, "mfr_eng", _today, "德国") == [])
+    _chan = _good.replace("and a sample dispatches within 7 days",
+                          "and a sample dispatches within 7 days; reorders run as mixed-model restocks. "
+                          "The 20 kg-class unit is 22 kgf-cm at 6.0V and 24 kgf-cm at 7.4V, private label available")
+    check("渠道商写 mixed-model restocks 通过（含规格+贴牌）",
+          oph.qa_check("RC servos", _chan, "channel", _today, "美国") == [])
+    check("渠道商缺规格/贴牌被拦",
+          len(oph.qa_check("RC servos", _good, "channel", _today, "美国")) > 0)
+    _chan_it = _chan.replace("private label available",
+                             "private label available; we ship DAP under your EORI and you reclaim the 22% VAT")
+    check("意大利渠道 22% VAT + DAP + EORI 通过",
+          oph.qa_check("RC servos", _chan_it, "channel", _today, "意大利") == [])
+    check("意大利渠道写 19% VAT 被拦",
+          len(oph.qa_check("RC servos", _chan_it.replace("22% VAT", "19% VAT"), "channel", _today, "意大利")) > 0)
+    check("欧盟渠道缺 DAP/EORI 被拦",
+          len(oph.qa_check("RC servos", _chan, "channel", _today, "意大利")) > 0)
+    _chan_ttl = _chan.replace(
+        "The 20 kg-class unit is 22 kgf-cm at 6.0V and 24 kgf-cm at 7.4V, private label available",
+        "A TTL bus servo rated 15 kgf-cm at 7.4V, private label available")
+    check("渠道商非 20kg 规格（任意 kgf-cm + V）通过",
+          oph.qa_check("RC servos", _chan_ttl, "channel", _today, "美国") == [])
+    _chan_ttl_no_label = (_chan_ttl.replace(", private label available", ""))
+    _chan_nospec = _chan.replace(
+        "The 20 kg-class unit is 22 kgf-cm at 6.0V and 24 kgf-cm at 7.4V, private label available",
+        "private label available")
+    check("渠道商缺任一 kgf-cm+V 规格被拦",
+          len(oph.qa_check("RC servos", _chan_nospec, "channel", _today, "美国")) > 0)
+
+    _cases = [
+        ("HTML 标签", "x", _good.replace("Hi Brian,\n", "<p>x</p>\n"), "mfr_eng", "美国"),
+        ("http 链接", "x", _good.replace("servos", "servos https://x.com"), "mfr_eng", "美国"),
+        ("主题 rfq", "RFQ servos", _good, "mfr_eng", "美国"),
+        ("主题 quote", "best quote", _good, "mfr_eng", "美国"),
+        ("主题感叹号", "Servo options!", _good, "mfr_eng", "美国"),
+        ("主题含 $", "Save $ on servos", _good, "mfr_eng", "美国"),
+        ("主题含 %", "50% off servos", _good, "mfr_eng", "美国"),
+        ("主题 Re: 前缀", "Re: servo options", _good, "mfr_eng", "美国"),
+        ("主题全大写词", "SERVO options", _good, "mfr_eng", "美国"),
+        ("正文 factory", "x", _good.replace("metal-gear", "factory metal-gear"), "mfr_eng", "美国"),
+        ("正文 cheap", "x", _good.replace("compact", "cheap compact"), "mfr_eng", "美国"),
+        ("正文 we make", "x", _good.replace("We supply", "We make"), "mfr_eng", "美国"),
+        ("正文 we manufacture", "x", _good.replace("We supply", "We manufacture"), "mfr_eng", "美国"),
+        ("正文 we produce", "x", _good.replace("We supply", "We produce"), "mfr_eng", "美国"),
+        ("正文 whatsapp", "x", _good.replace("compact", "compact whatsapp"), "mfr_eng", "美国"),
+        ("正文 free", "x", _good.replace("compact", "free compact"), "mfr_eng", "美国"),
+        ("正文 discount", "x", _good.replace("compact", "discount compact"), "mfr_eng", "美国"),
+        ("正文 unsubscribe", "x", _good.replace("compact", "unsubscribe compact"), "mfr_eng", "美国"),
+        ("正文 click here", "x", _good.replace("compact", "compact click here"), "mfr_eng", "美国"),
+        ("大货 500 pcs", "x", _good.replace("compact", "compact 500 pcs"), "mfr_eng", "美国"),
+        ("10% cheaper", "x", _good.replace("compact", "compact 10% cheaper"), "mfr_eng", "美国"),
+        ("± 公差", "x", _good.replace("compact", "compact ±0.5"), "mfr_eng", "美国"),
+        ("1000 kgf 未确认", "x", _good.replace("compact", "1000 kgf compact"), "mfr_eng", "美国"),
+        ("arrive in 7 days", "x", _good.replace("dispatches within 7 days", "arrives in 7 days"),
+         "mfr_eng", "美国"),
+        ("词频 250 times", "x", _good.replace("compact", "compact 250 times"), "mfr_eng", "美国"),
+        ("单独的 Hi,", "x", _good.replace("Hi Brian,", "Hi,"), "mfr_eng", "美国"),
+        ("问号 0 个", "x", _good.replace("Can I send a 1-page spec sheet?", "A spec sheet exists."),
+         "mfr_eng", "美国"),
+        ("问号 2 个", "x", _good.replace("Can I send a 1-page spec sheet?", "Can I send? ok?"),
+         "mfr_eng", "美国"),
+        ("I can send 两次", "x", _good.replace("Can I send a 1-page spec sheet?",
+                                               "I can send now. I can send a spec sheet?"),
+         "mfr_eng", "美国"),
+        ("kgf 同句无 V", "x", _good.replace("compact metal-gear servos", "300 kgf-cm gear"),
+         "mfr_eng", "美国"),
+        ("正文出现 2026", "x", _good.replace("Tight cavities", "Tight 2026 cavities"),
+         "mfr_eng", "美国"),
+        ("缺退订句", "x", _good.replace('Not relevant? Reply "no" and I won\'t follow up.', "bye"),
+         "mfr_eng", "美国"),
+        ("缺 CTA", "x", _good.replace("Can I send a 1-page spec sheet?", "A spec sheet exists."),
+         "mfr_eng", "美国"),
+        ("缺落款域名", "x", _good.replace(" | robotreal.cn", ""), "mfr_eng", "美国"),
+        ("域名出现 2 次", "x", _good.replace("Shenzhen BianJie Robotics.",
+                                             "Shenzhen BianJie Robotics (robotreal.cn)."),
+         "mfr_eng", "美国"),
+        ("非 ASCII（kgf·cm）", "x", _good.replace("metal-gear", "kgf·cm metal-gear"),
+         "mfr_eng", "美国"),
+        ("缺发货时效", "x", _good.replace("and a sample dispatches within 7 days", ""),
+         "mfr_eng", "美国"),
+        ("ship 措辞不统一", "x", _good.replace("dispatches within 7 days", "ships within 7 days"),
+         "mfr_eng", "美国"),
+        ("渠道商写 small-batch repeat runs", "x",
+         _good.replace("and a sample dispatches within 7 days",
+                       "and a sample dispatches within 7 days, reorders run as small-batch repeat runs"),
+         "channel", "美国"),
+        ("终端写 mixed-model restocks", "x",
+         _good.replace("and a sample dispatches within 7 days",
+                       "and a sample dispatches within 7 days, reorders run as mixed-model restocks"),
+         "mfr_eng", "美国"),
+        ("非德国写 19% VAT", "x", _good.replace("servos,", "servos, 19% VAT,"), "mfr_eng", "法国"),
+        ("非法国写 20% VAT", "x", _good.replace("servos,", "servos, 20% VAT,"), "mfr_eng", "德国"),
+        ("超词数 (>105)", "x", _good.replace("Can I send a 1-page spec sheet?",
+                                             " ".join(["filler"] * 120) + " Can I send a 1-page spec sheet?"),
+         "mfr_eng", "美国"),
+    ]
+    for _tag, _subj, _body, _persona, _country in _cases:
+        _e = oph.qa_check(_subj, _body, _persona, _today, _country)
+        check("拦截：%s" % _tag, len(_e) > 0, "未拦截" if not _e else "")
+
+    for _f in ("deep_probe.py", "email_hunt.py", "enrich_candidates.py", "harvest_pdf.py"):
+        _src = (Path(__file__).resolve().parent / _f).read_text(encoding="utf-8")
+        check("%s 过滤德国律所模板域" % _f,
+              "it-recht-kanzlei" in _src and "haendlerbund" in _src)
+
+    _e20 = oph.qa_check("x", _good.replace("compact", "20 kg-class 24 kgf-cm at 6.0V, 28 kgf-cm at 7.4V"),
+                        "mfr_eng", _today, "美国")
+    check("拦截：20kg 级写 24/28（站上 specs 是 22/24）", len(_e20) > 0, "" if _e20 else "未拦截")
+    _ok20 = oph.qa_check("x", _good.replace("compact", "20 kg-class 22 kgf-cm at 6.0V, 24 kgf-cm at 7.4V"),
+                         "mfr_eng", _today, "美国")
+    check("20kg 级写 22/24 通过", _ok20 == [], str(_ok20))
+
+    # 2026-12-16 晚：结尾问号焊死 —— "I can send" 不能绕过结尾问号门禁（单测断言）
+    _bypass = _good.replace("Can I send a 1-page spec sheet?",
+                            "Could this fit your line? I can send a 1-page spec sheet.")
+    _e_bypass = oph.qa_check("Servo options", _bypass, "mfr_eng", _today, "美国")
+    check("拦截：I can send 不能绕过结尾问号",
+          any("CTA" in e or "结尾" in e for e in _e_bypass), str(_e_bypass))
+
+    _dj = Path(__file__).resolve().parent.parent / "02-线索" / "_outreach_drafts_20261215.json"
+    if _dj.exists():
+        import json as _json
+        import difflib as _dl
+        _dd = _json.loads(_dj.read_text(encoding="utf-8"))
+        check("当日草稿 10 封全出信", len(_dd) == 10, "实际 %d" % len(_dd))
+        _mx = (0.0, 0, 0)
+        for _i in range(len(_dd)):
+            for _k in range(_i + 1, len(_dd)):
+                _r = _dl.SequenceMatcher(
+                    None, _dd[_i]["body"].split("\nBest,")[0].lower(),
+                    _dd[_k]["body"].split("\nBest,")[0].lower()).ratio()
+                if _r > _mx[0]:
+                    _mx = (_r, _dd[_i]["candidate_id"], _dd[_k]["candidate_id"])
+        check("当日草稿两两相似度 < 40%", _mx[0] < 0.40,
+              "%.0f%% (%s~%s)" % (_mx[0] * 100, _mx[1], _mx[2]))
+        check("当日草稿纯 ASCII", all(d["body"].isascii() and d["subject"].isascii() for d in _dd))
+
+    _db2 = Path(__file__).resolve().parent.parent / "02-线索" / "leads.db"
+    if _db2.exists():
+        import sqlite3 as _sq2
+        _c2 = _sq2.connect(str(_db2), timeout=30)
+        _names = {r[0] for r in _c2.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        check("outreach_drafts 表存在", "outreach_drafts" in _names)
+        check("unsubscribe_blacklist 表存在", "unsubscribe_blacklist" in _names)
+        _sql = _c2.execute("SELECT sql FROM sqlite_master WHERE name='outreach_drafts'"
+                           ).fetchone()[0]
+        check("outreach_drafts 有 UNIQUE(candidate_id, recipient_email)",
+              "UNIQUE(candidate_id, recipient_email)" in _sql)
+        _dup = _c2.execute("""SELECT COUNT(*) FROM (
+             SELECT candidate_id, recipient_email, COUNT(*) c FROM outreach_drafts
+             GROUP BY candidate_id, recipient_email HAVING c > 1)""").fetchone()[0]
+        check("outreach_drafts 无重复联系人", _dup == 0, "重复 %d" % _dup)
+        _n8 = _c2.execute("SELECT COUNT(*) FROM outreach_drafts WHERE card_date='2026-12-15'").fetchone()[0]
+        check("2026-12-15 outreach_drafts 有 10 条", _n8 == 10, "实际 %d" % _n8)
+        _c2.close()
+
+    # ── 11. 2026-12-16 解冻：公关邮箱防线 / Hunter 准入 / pr_redirect / email_context ──
+    print("[11] 公关邮箱防线（WRONG_WORDS / pick_candidates / pr_redirect / email_context）")
+    import hunter as _h
+    import deep_probe as _dp
+
+    for _t in ("Press Contact", "Media Contact", "Press Officer", "Media Relations Manager",
+               "Public Relations Lead"):
+        check("WRONG_WORDS 拦「%s」" % _t, bool(_h.WRONG_WORDS.search(_t)))
+    check("WRONG_WORDS 不误伤 Director of Engineering",
+          not _h.WRONG_WORDS.search("Director of Engineering"))
+    check("WRONG_WORDS 不误伤 Production Manager",
+          not _h.WRONG_WORDS.search("Production Manager"))
+
+    check("route: Press Contact → pr_redirect",
+          otr.route_one("terminal", "Press Contact", "11-50")[0] == "pr_redirect")
+    check("route: Head of Communications → pr_redirect",
+          otr.route_one("terminal", "Head of Communications", "51-200")[0] == "pr_redirect")
+    check("route: PR Manager → pr_redirect",
+          otr.route_one("terminal", "PR Manager", "1-10")[0] == "pr_redirect")
+    check("pr_redirect 字数上限 78", otr.PERSONA["pr_redirect"][2] == 78)
+
+    _sn = _dp.email_context("Press Contact: DIXIE BINKLEY +1(909) 799-3030 dbinkley@garnerholt.com Press release",
+                            "dbinkley@garnerholt.com")
+    check("email_context 带出 Press Contact", "Press Contact" in _sn and len(_sn) <= 200, _sn[:60])
+    check("email_context 邮箱不存在返回空串",
+          _dp.email_context("abc c@d.com", "x@y.com") == "")
+    check("email_context 折行空白归一",
+          "  " not in _dp.email_context("a\n\n  b c@d.com  x\ty", "c@d.com"))
+
+    import sqlite3 as _sq3
+    _m = _sq3.connect(":memory:")
+    _m.row_factory = _sq3.Row
+    _m.execute("""CREATE TABLE candidates (id INTEGER, name TEXT, domain TEXT, verified_email TEXT,
+        verify_status TEXT, bucket TEXT, status TEXT, f_what TEXT, hunter_personal INTEGER,
+        hunter_email TEXT, hunter_position TEXT, f_contact_title TEXT, root_domain TEXT,
+        servo_hits INTEGER)""")
+    _rows = [
+        (1, "n1", "a.com", "info@a.com", "role_account", "terminal", "new", "x", 5, "", "CTO", "", "a.com", 1),
+        (2, "n2", "b.com", "x@b.com", "safe", "terminal", "new", "x", 3, "", "", "", "b.com", 1),
+        (3, "n3", "c.com", "j@c.com", "safe", "terminal", "delivered", "x", 2, "", "CTO", "", "c-corp.org", 1),
+        (4, "n4", "d.com", "info@d.com", "safe", "terminal", "new", "x", 4, "", "CTO", "", "d.com", 1),
+        (5, "n5", "e.com", "info@e.com", "role_account", "terminal", "new", "x", 0, "", "", "", "e.com", 1),
+        (6, "n6", "f.com", "someone@gmail.com", "safe", "terminal", "new", "x", 6, "", "CTO", "", "f-co.com", 1),
+        (7, "n7", "g.com", "info@g.com", "role_account", "channel_parked", "new", "x", 5, "", "", "", "g.com", 1),
+        (8, "n8", "h.com", "info@h.com", "role_account", "terminal", "new", "", 5, "", "", "", "h.com", 1),
+    ]
+    for _r in _rows:
+        _m.execute("INSERT INTO candidates (id,name,domain,verified_email,verify_status,bucket,status,"
+                   "f_what,hunter_personal,hunter_email,hunter_position,f_contact_title,root_domain,"
+                   "servo_hits) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", _r)
+    _ids = [r["id"] for r in _h.pick_candidates(_m, 100)]
+    check("pick: role_account 终端放行", 1 in _ids, str(_ids))
+    check("pick: 无职位终端放行", 2 in _ids)
+    check("pick: 跨域名终端放行（含 delivered）", 3 in _ids)
+    check("pick: 同域+有职位 不放行", 4 not in _ids)
+    check("pick: hunter_personal=0 不放行", 5 not in _ids)
+    check("pick: 免费邮箱不算跨域名", 6 not in _ids)
+    check("pick: 渠道默认不放行", 7 not in _ids)
+    check("pick: f_what 为空不放行（先背调门禁仍在）", 8 not in _ids)
+    _m.close()
+
+    # ── [11] 追加：2026-12-16 OCR 审查修复的边界断言 ──
+    check("route: Internal Communications 不算公关",
+          otr.route_one("terminal", "Internal Communications Manager", "11-50")[0] != "pr_redirect")
+    check("route: Telecommunications Manager 不算公关",
+          otr.route_one("terminal", "Telecommunications Manager", "51-200")[0] != "pr_redirect")
+    check("route: Market Research Analyst 不算工程",
+          otr.route_one("terminal", "Market Research Analyst", "11-50")[0] != "mfr_eng")
+    check("route: Graphic Designer 不算工程",
+          otr.route_one("terminal", "Graphic Designer", "11-50")[0] != "mfr_eng")
+    check("route: CEO + 1-100 不算中大（按下限判）",
+          otr.route_one("terminal", "CEO", "1-100")[0] == "mfr_pragmatic")
+    check("route: CEO + 51-200 仍是中大",
+          otr.route_one("terminal", "CEO", "51-200")[0] == "mfr_ceo_large")
+    check("deep_probe BAD 不误杀 companydomain.com",
+          not _dp.BAD.search("info@companydomain.com"))
+    check("deep_probe BAD 仍拦占位域",
+          bool(_dp.BAD.search("info@domain.com")) and bool(_dp.BAD.search("x@email.com")))
+
+    from datetime import date as _d
+    today_iso = _d.today().isoformat()
+    # ── [11] 追加：daily_card 跨天去重（delivered_on 非今天 → 不再出卡；同日重跑可见）──
+    import sqlite3 as _sq
+    _mem = _sq.connect(":memory:")
+    _mem.row_factory = _sq.Row
+    _mem.execute("""CREATE TABLE candidates (id INTEGER PRIMARY KEY, fetched INT, status TEXT,
+        domain TEXT, f_what TEXT, f_hook TEXT, f_pain TEXT, verified_email TEXT, verify_status TEXT,
+        bucket TEXT, score INT, stars INT, sent_on TEXT, delivered_on TEXT, location TEXT,
+        hunter_name TEXT, hunter_position TEXT, f_contact TEXT, f_contact_title TEXT, f_timing TEXT)""")
+    _base = dict(fetched=1, status="new", f_what="x", f_hook="x", f_pain="x",
+                 verified_email="a@b.com", verify_status="valid", bucket="terminal",
+                 location="波兰",
+                 score=5, stars=3, sent_on=None, hunter_name=None, hunter_position=None,
+                 f_contact=None, f_contact_title=None, f_timing=None)
+    for _id, _dom, _don, _bk, _loc in ((1, "yesterday.com", "2020-01-01", "terminal", "波兰"),
+                                       (2, "today.com", "date_today", "terminal", "波兰"),
+                                       (3, "never.com", None, "terminal", "波兰"),
+                                       (4, "unknownbucket.com", None, "unknown", "波兰"),
+                                       (5, "noloc.com", None, "terminal", "")):
+        _row = dict(_base, id=_id, domain=_dom, bucket=_bk, location=_loc,
+                    delivered_on=(today_iso if _don == "date_today" else _don))
+        _mem.execute("INSERT INTO candidates (%s) VALUES (%s)" % (",".join(_row), ",".join("?" * len(_row))), list(_row.values()))
+    _got = [r["domain"] for r in dc.select(_mem, 0)]
+    check("daily_card: 昨天已出过卡的域名不再出卡", "yesterday.com" not in _got)
+    check("daily_card: 同日重跑仍可见", "today.com" in _got)
+    check("daily_card: 从没出过卡的照常选中", "never.com" in _got)
+    check("daily_card: bucket=unknown 不进主表（须先判定）", "unknownbucket.com" not in _got)
+    check("daily_card: location 为空不进主表", "noloc.com" not in _got)
+    _gate = [r["domain"] for r in dc.gate_unqualified(_mem, 0)]
+    check("daily_card 门禁: unknown 被拦出卡", "unknownbucket.com" in _gate)
+    check("daily_card 门禁: location 空被拦出卡", "noloc.com" in _gate)
+    check("daily_card 门禁: 正常 terminal 不误报", "never.com" not in _gate)
+    _mem.close()
+
+    # 2026-12-17 修：delivered_on 过滤必须用本地日期 —— SQLite date('now') 是 UTC，
+    # 早 00:00–08:00（CST）会被当成「昨天」→ 昨天已出的卡被重新放回池子（12-17 真实复发）
+    _dc_src = (Path(__file__).resolve().parent / "daily_card.py").read_text(encoding="utf-8")
+    check("daily_card 日期过滤参数化（默认今天，--date 可跨日；无 UTC date('now')）",
+          "date('now')" not in _dc_src and "delivered_on=?" in _dc_src
+          and _dc_src.count("card_date") >= 8,
+          "card_date=%d" % _dc_src.count("card_date"))
+
+    print("\n" + ("❌ 有断言失败：" + ", ".join(FAILED) if FAILED else "✅ 全部通过"))
+    # ── [12] 2026-12-17 数据清洗：国家归一化 + 验前硬门禁 ──
+    print()
+    print("[12] 国家归一化 / 验前硬门禁（verify_api）")
+    import country_norm as _cn
+    check("country_norm: United States of America → 美国", _cn.normalize_country("United States of America") == "美国")
+    check("country_norm: USA (Las Vegas, NV) → 美国", _cn.normalize_country("USA (Las Vegas, NV)") == "美国")
+    check("country_norm: Germany → 德国", _cn.normalize_country("Germany") == "德国")
+    check("country_norm: Shenzhen, China → 中国", _cn.normalize_country("Shenzhen, China") == "中国")
+    check("country_norm: 台湾 → 中国台湾", _cn.normalize_country("台湾") == "中国台湾")
+    check("country_norm: 已有中文带城市保留", _cn.normalize_country("美国 (明尼苏达)") == "美国 (明尼苏达)")
+    check("country_norm: India / USA 拆开归一", _cn.normalize_country("India / USA") == "印度 / 美国")
+    import verify_api as _va
+    check("verify_api: 硬拦截国判定 中国/伊朗/俄罗斯/朝鲜", all(_va.is_banned_location(x) for x in ("中国", "伊朗", "俄罗斯", "朝鲜")))
+    check("verify_api: 美国/印度不进硬拦截", not _va.is_banned_location("美国") and not _va.is_banned_location("印度"))
+    check("verify_api: 区域优先 德国(0) < 泰国(2)", _va.region_rank("德国") == 0 and _va.region_rank("泰国") == 2)
+    check("verify_api: 垃圾前缀被过滤 press/hr/careers", _va.rank_emails(["press@x.com", "hr@x.com", "careers@x.com"]) == [])
+    check("verify_api: 具名个人邮排最前", _va.rank_emails(["sales@x.com", "bob.smith@x.com", "info@x.com"])[0] == "bob.smith@x.com")
+    check("verify_api: 采购/工程职能优先于 sales@", _va.rank_emails(["sales@x.com", "purchasing@x.com"])[0] == "purchasing@x.com")
+    check("verify_api: support@ 仅唯一时保留",
+          _va.rank_emails(["support@x.com"]) == ["support@x.com"] and _va.rank_emails(["support@x.com", "info@x.com"]) == ["info@x.com"])
+    _va_src = (Path(__file__).resolve().parent / "verify_api.py").read_text(encoding="utf-8")
+    check("verify_api phase_a 门禁只收 terminal/channel_parked",
+          "COALESCE(bucket,'') IN ('terminal','channel_parked')" in _va_src)
+    check("verify_api 排除了 parked_qdd", "parked_qdd" in _va_src)
+    _cl_src = (Path(__file__).resolve().parent / "classify.py").read_text(encoding="utf-8")
+    check("classify hard_reject 强制同步 rejected",
+          'if bucket == "hard_reject":' in _cl_src and 'new_status = "rejected"' in _cl_src)
+    check("classify 跳过 parked_qdd 隔离区", 'parked_qdd' in _cl_src)
+
+    # ── [13] OCR 修复回归（2026-12-17）──
+    print()
+    print("[13] OCR 修复回归")
+    check("country_norm: 白俄罗斯不误中俄罗斯", not _cn.is_banned_location("白俄罗斯"))
+    check("country_norm: 裸 Russia 也拦", _cn.is_banned_location("Russia"))
+    import classify as _cl
+    class _R(dict):
+        def keys(self):
+            return super().keys()
+    _base = dict(domain="", name="", company="", title="", summary="", bio="", f_what="",
+                 f_supplier="", note="", suppliers="", emails="", verified_email="")
+    def _mk(**kw):
+        d = dict(_base)
+        d.update(kw)
+        return _R(d)
+    check("classify: Find a Distributor 不误判渠道",
+          _cl.classify(_mk(summary="Find a Distributor for our servo motors", domain="x.com"))[0] != "channel_parked")
+    check("classify: Authorized distributor 判渠道",
+          _cl.classify(_mk(summary="Authorized distributor of servo motors", domain="y.com"))[0] == "channel_parked")
+    check("classify: press kit/education 不误判教育套件",
+          _cl.classify(_mk(summary="press kit and media kit for our education program", domain="w.com"))[0] != "terminal")
+    _af_src = (Path(__file__).resolve().parent / "apply_daily_fill.py").read_text(encoding="utf-8")
+    check("apply_daily_fill: channel 分支 continue（不被 enriched 覆盖）",
+          "status='channel_parked', bucket='channel_parked'" in _af_src and "WHERE id=?\", (cid,))" in _af_src)
+    check("apply_daily_fill: exclude 设 bucket=hard_reject", "bucket='hard_reject'" in _af_src)
+    _ht_src = (Path(__file__).resolve().parent / "harvest_tavily.py").read_text(encoding="utf-8")
+    check("harvest_tavily: known 合并用 root_domain", "known |= {root_domain(d) for d in found}" in _ht_src)
+    check("harvest_tavily: 每个任务套 exclude_extra", 't.get("exclude_extra")' in _ht_src)
+    _va_src2 = (Path(__file__).resolve().parent / "verify_api.py").read_text(encoding="utf-8")
+    check("verify_api: 瞬时错误不写 verified_on", "verified=not _transient" in _va_src2)
+    check("verify_api: catch_all 用标准词", '"catch_all_domain"' not in _va_src2)
+    import inspect as _inspect
+    import hunter as _h2
+    check("hunter.domain_search 支持 max_searches 熔断",
+          "max_searches" in _inspect.signature(_h2.domain_search).parameters)
+    _dc_src2 = Path(dc.__file__).read_text(encoding="utf-8")
+    check("daily_card email_type 兼容 personal",
+          'typ in ("person", "personal")' in _dc_src2)
+    check("daily_card 用 sys.exit(main()) 传回拦截码", "sys.exit(main())" in _dc_src2)
+    _oc_src = Path(oc.__file__).read_text(encoding="utf-8")
+    check("ownership_check 建 prio_override 列", '"prio_override"' in _oc_src)
+    _so = _oc_src.split("STATE_OWNED = re.compile(")[1][:500]
+    check("ownership_check STATE_OWNED 全量忽略大小写", ", re.I)" in _so)
+
+    # ── [14] 2026-12-17 下午：风险词/ccTLD/多格式/插队/配额/dispatch ──
+    print()
+    print("[14] 2026-12-17 下午硬门禁与新能力")
+    import risk_guard as _rg
+    check("风险词：未证实命中", _rg.risk_hits({"f_caution": "舵机用量未证实"}) == ["未证实"])
+    check("风险词：整机分销/不单采命中", "整机分销" in _rg.risk_hits({"note": "整机分销不单采舵机"}))
+    check("风险词：正常公司无误报", _rg.risk_hits({"f_caution": "英国网店", "note": "channel_parked"}) == [])
+    check("daily_card 三个选池都挂 risk_hits", _dc_src2.count("risk_hits(r)") >= 3)
+    _or_src = (Path(__file__).resolve().parent / "outreach_route.py").read_text(encoding="utf-8")
+    check("outreach_route 风险词阻断", "risk_hits(r)" in _or_src and "风险词拦截" in _or_src)
+    import enrich_candidates as _ec
+    check("ccTLD .de→德国 / .co.uk→英国 / .com→空",
+          _ec.cctld_country("x.de") == "德国" and _ec.cctld_country("x.co.uk") == "英国"
+          and _ec.cctld_country("x.com") == "")
+    import sqlite3 as _sq14
+    _m14 = _sq14.connect(":memory:"); _m14.row_factory = _sq14.Row
+    _m14.execute("CREATE TABLE candidates (id INTEGER, domain TEXT, location TEXT)")
+    _m14.executemany("INSERT INTO candidates VALUES (?,?,?)",
+                     [(1, "a.de", ""), (2, "b.com", ""), (3, "c.fr", "加拿大"), (4, "d.jp", "")])
+    _ncc = _ec.fill_cc_tld(_m14)
+    check("ccTLD 只补空 location（已有值不动）",
+          _ncc == 2 and _m14.execute("SELECT location FROM candidates WHERE id=1").fetchone()[0] == "德国"
+          and _m14.execute("SELECT location FROM candidates WHERE id=3").fetchone()[0] == "加拿大"
+          and _m14.execute("SELECT location FROM candidates WHERE id=4").fetchone()[0] == "日本")
+    _m14.close()
+    import email_hunt as _eh
+    check("姓名转写 Paweł→pawel", _eh.translit_parts("Paweł Kowalski") == ["pawel", "kowalski"])
+    check("姓名转写 François→francois / O'Brien→obrien",
+          _eh.translit_parts("François O'Brien") == ["francois", "obrien"])
+    check("姓名转写 Müller→mueller / Weiß→weiss",
+          _eh.translit_parts("Jürgen Müller") == ["juergen", "mueller"]
+          and _eh.translit_parts("Anna Weiß") == ["anna", "weiss"])
+    _ge = _eh.guess_emails("Paweł Kowalski", "x.com", [], "51-200", None, allow_multi=True)
+    check("无样本 4 种格式首=first.last / 含 f.last+flast",
+          _ge[0] == "pawel.kowalski@x.com" and len(_ge) == 4
+          and "pawel@x.com" in _ge and "p.kowalski@x.com" in _ge
+          and "pkowalski@x.com" in _ge, str(_ge))
+    _ge_small = _eh.guess_emails("Paweł Kowalski", "x.com", [], "1-10", None, allow_multi=True)
+    check("无样本 <20 人首=first@", _ge_small[0] == "pawel@x.com", str(_ge_small))
+    _ge_sample = _eh.guess_emails("Paweł Kowalski", "x.com", ["john.smith@x.com"], "51-200", None, allow_multi=True)
+    check("有样本只推 1 个按样本格式", _ge_sample == ["pawel.kowalski@x.com"], str(_ge_sample))
+    check("多格式默认关闭（allow_multi=False 只 1 个）",
+          len(_eh.guess_emails("Paweł Kowalski", "x.com", [], "51-200", None)) == 1)
+
+    def _ka(**kw):
+        d = dict(bucket="terminal", location="美国", f_contact="", hunter_name="",
+                 inferred_dm="", f_timing="")
+        d.update(kw)
+        return d
+    check("插队：具名+明确时机 第一梯队", _va.phase_a_key(_ka(f_contact="John", f_timing="新机型发布"))[0] == 0)
+    _k_named = _va.phase_a_key(_ka(inferred_dm='{"email":"a@b.com"}'))
+    _k_plain = _va.phase_a_key(_ka())
+    check("插队：欧美 terminal 第二梯队（具名优先于公开业务邮）",
+          _k_named[0] == 1 and _k_named[1] == 0 and _k_plain[1] == 1)
+    check("插队：印度 terminal 第三梯队 / 渠道沉底第四",
+          _va.phase_a_key(_ka(bucket="channel_parked"))[0] == 4
+          and _va.phase_a_key(_ka(location="印度"))[0] == 2)
+
+    _m14b = _sq14.connect(":memory:"); _m14b.row_factory = _sq14.Row
+    _m14b.execute("CREATE TABLE candidates (id INTEGER, inferred_dm TEXT, f_contact TEXT, f_contact_title TEXT)")
+    _m14b.execute("INSERT INTO candidates VALUES (1, ?, NULL, NULL)",
+                  ('{"email":"a.b@x.com","emails":["a.b@x.com","ab@x.com"],"name":"Anna Bell","title":"Purchasing Manager"}',))
+    _ok_p = _va.promote_inferred_dm(_m14b, 1, "a.b@x.com", "valid")
+    _fc = _m14b.execute("SELECT f_contact, f_contact_title FROM candidates WHERE id=1").fetchone()
+    check("inferred_dm 命中 valid → 写 f_contact/title",
+          _ok_p and _fc[0] == "Anna Bell" and _fc[1] == "Purchasing Manager")
+    _m14b.execute("UPDATE candidates SET f_contact=NULL, f_contact_title=NULL WHERE id=1")
+    _ok_p2 = _va.promote_inferred_dm(_m14b, 1, "sales@x.com", "valid")
+    _ok_p3 = _va.promote_inferred_dm(_m14b, 1, "ab@x.com", "invalid")
+    check("inferred_dm 回退公共邮/invalid 不写姓名",
+          (not _ok_p2) and (not _ok_p3)
+          and _m14b.execute("SELECT f_contact FROM candidates WHERE id=1").fetchone()[0] is None)
+    _m14b.close()
+
+    import outreach_push as _op2
+    _drs = [{"candidate_id": i, "hook_type": "fact_inference"} for i in range(4)] + [{"candidate_id": 9, "hook_type": "gap"}]
+    check("hook_type 配额：同批 4 封即拦", len(_op2.hook_quota_errors(_drs)) == 4)
+    _drs2 = [{"candidate_id": i, "hook_type": "fact_inference"} for i in range(3)] + [{"candidate_id": 9, "hook_type": "gap"}]
+    check("hook_type 配额：3 封通过", _op2.hook_quota_errors(_drs2) == {})
+    _drs3 = [{"candidate_id": i, "hook_type": "fact_inference"} for i in range(11)]
+    check("hook_type 配额：>10 封批次不触发", _op2.hook_quota_errors(_drs3) == {})
+    _sd = [{"candidate_id": i, "sku_price_tag": "DS-S015M|$7"} for i in range(5)] + [
+        {"candidate_id": 9, "sku_price_tag": "DS-S020|$12"}]
+    check("SKU 配额：同批 5 封同型号即拦", len(_op2.sku_quota_errors(_sd)) == 5)
+    _sd2 = [{"candidate_id": i, "sku_price_tag": "DS-S015M|$7"} for i in range(4)] + [
+        {"candidate_id": 9, "sku_price_tag": "DS-S020|$12"}]
+    check("SKU 配额：4 封通过（| 前半段比对）", _op2.sku_quota_errors(_sd2) == {})
+    _sd3 = [{"candidate_id": i, "sku_price_tag": "DS-S015M|$7"} for i in range(11)]
+    check("SKU 配额：>10 封批次不触发", _op2.sku_quota_errors(_sd3) == {})
+    _kunk_b = _good.replace("and a sample dispatches within 7 days", "and a sample dispatches within 7 days")
+    check("require_private_label=False 允许渠道不写贴牌",
+          oph.qa_check("RC servos", _chan_ttl_no_label, "channel", _today, "美国",
+                       require_private_label=False) == [])
+    check("dispatch 统一：dispatches within 7 days 通过",
+          oph.qa_check("Servo options", _good, "mfr_eng", _today, "美国") == [])
+
+    # ── [15] 2026-12-17 晚：渠道出卡区域优先排序 ──
+    import daily_card as _dc
+    _m15 = _sq14.connect(":memory:"); _m15.row_factory = _sq14.Row
+    _m15.execute("""CREATE TABLE candidates (id INTEGER, domain TEXT, title TEXT, summary TEXT, bio TEXT,
+        bucket TEXT, status TEXT, verified_email TEXT, verify_status TEXT, location TEXT,
+        f_what TEXT, f_hook TEXT, f_pain TEXT, sent_on TEXT, delivered_on TEXT,
+        servo_hits INTEGER, stars INTEGER, f_caution TEXT, note TEXT)""")
+    _base = dict(title="", summary="", bio="", bucket="channel_parked", status="enriched",
+                 verified_email="sales@x.com", verify_status="role_account", f_what="distributor",
+                 f_hook="hook", f_pain="pain", sent_on="", delivered_on="", servo_hits=1, stars=0,
+                 f_caution="", note="")
+    _rows = [
+        dict(_base, id=1, domain="rf-distrib.fr", location="法国", servo_hits=5),
+        dict(_base, id=2, domain="de-distrib.de", location="德国", servo_hits=6),
+        dict(_base, id=3, domain="robosap.in", location="印度", servo_hits=30),
+        dict(_base, id=4, domain="deceler.in", location="印度", servo_hits=25),
+    ]
+    _m15.executemany(f"INSERT INTO candidates ({','.join(_rows[0])}) VALUES ({','.join('?' * len(_rows[0]))})",
+                     [list(r.values()) for r in _rows])
+    _ord = [r["location"] for r in _dc.select_channel_main(_m15)]
+    check("渠道出卡区域优先：德/法排在印度低价渠道之前", _ord == ["德国", "法国", "印度", "印度"], str(_ord))
+    _m15.close()
+
+    # ── [16] 2026-12-18 harvest_daily 403+Remaining:0 快速退出（不 sleep 60s）与等值重试 ──
+    import harvest_daily as _hd16
+    import urllib.error as _ue16
+    import io as _io16
+    import time as _tm16
+    _gh_calls16 = {"n": 0}
+    def _fake_urlopen16(req, timeout=0, context=None):
+        _gh_calls16["n"] += 1
+        raise _ue16.HTTPError(req.full_url, 403, "Forbidden",
+                              {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1790000000"},
+                              _io16.BytesIO(b'{"message":"API rate limit exceeded"}'))
+    _orig16 = _hd16.urllib.request.urlopen
+    _hd16.urllib.request.urlopen = _fake_urlopen16
+    _t0_16 = _tm16.time(); _rl16 = False; _reset16 = ""
+    try:
+        try:
+            _hd16.gh("https://api.github.com/users/x", retries=3)
+        except _hd16.RateLimited as _e16:
+            _rl16 = True; _reset16 = _e16.reset
+        _dt16 = _tm16.time() - _t0_16
+    finally:
+        _hd16.urllib.request.urlopen = _orig16
+    check("harvest_daily 403+Remaining:0 立即抛 RateLimited（只 1 次请求、不 sleep 60s）",
+          _rl16 and _dt16 < 1.0 and _gh_calls16["n"] == 1 and _reset16 == "1790000000",
+          f"rl={_rl16} calls={_gh_calls16['n']} dt={_dt16:.2f}s reset={_reset16}")
+
+    # ── [17] 2026-12-18：rank_emails 分层 / status_map 角色词 / suggest_skus / 4 道硬门禁 ──
+    print()
+    print("[17] 2026-12-18 代码固化：选邮分层 / SKU 缩圈 / QA 硬交叉校验")
+    _camp17 = ["-smith@campustore.it", "formazione@campustore.it", "info@campustore.it",
+               "john@campustore.it", "lisa@campustore.it", "sales@campustore.it"]
+    _r17 = _va.rank_emails(_camp17)
+    check("rank_emails: 过滤 -smith@ 非法地址", "-smith@campustore.it" not in _r17, str(_r17))
+    check("rank_emails: 有 sales@ 时剔除 formazione@", "formazione@campustore.it" not in _r17, str(_r17))
+    check("rank_emails: sales@ 排到最前（inform/john/lisa 之后）",
+          _r17[0] == "sales@campustore.it" and _r17.index("sales@campustore.it") < _r17.index("john@campustore.it"), str(_r17))
+    check("rank_emails: formazione@ 唯一时保留（供转介）",
+          _va.rank_emails(["formazione@x.it"]) == ["formazione@x.it"])
+    check("rank_emails: marketing@ 唯一时保留",
+          _va.rank_emails(["marketing@x.com"]) == ["marketing@x.com"])
+    check("rank_emails: named 实名排第 0",
+          _va.rank_emails(["sales@x.com", "bob@x.com"], named=["bob@x.com"])[0] == "bob@x.com")
+    check("rank_emails: procurement@ 不被 pr 误杀",
+          _va.rank_emails(["procurement@x.com"]) == ["procurement@x.com"])
+    check("rank_emails: 点/下划线个人邮仍排 sales@ 前",
+          _va.rank_emails(["sales@x.com", "bob.smith@x.com", "info@x.com"])[0] == "bob.smith@x.com")
+
+    import status_map as _sm17
+    check("status_map: safe + formazione@ → role",
+          _sm17.map_status("safe", "formazione@x.it") == ("valid", "role"))
+    check("status_map: safe + marketing@ → role",
+          _sm17.map_status("safe", "marketing@x.com") == ("valid", "role"))
+    check("status_map: safe + 普通个人名 → personal",
+          _sm17.map_status("safe", "james@fashionstar.com.hk") == ("valid", "personal"))
+
+    import outreach_route as _or17
+    _prods17 = _or17.load_products()
+    check("load_products: 读到站点产品目录", len(_prods17) > 100, str(len(_prods17)))
+    _so17 = _or17.suggest_skus({"f_what": "SO-101 kit servos"}, "channel", _prods17)
+    _so_ids17 = [x["id"] for x in _so17]
+    check("suggest_skus: SO-101 → DS-R065A / ST-3250-C001（不含 8.4V DS-R003E）",
+          _so_ids17[:2] == ["DS-R065A", "ST-3250-C001"] and "DS-R003E" not in _so_ids17, str(_so_ids17))
+    check("suggest_skus: >$5 取整（DS-R065A|$15）", _so17 and _so17[0]["price_tag"] == "DS-R065A|$15", str(_so17[:1]))
+    _mic17 = _or17.suggest_skus({"f_what": "SG90 / MG996 standard education kits"}, "mfr_pragmatic", _prods17)
+    _mic_ids17 = [x["id"] for x in _mic17]
+    check("suggest_skus: 微舵 + 标准两档配对（DS-S006L + DS-S014M）",
+          _mic_ids17[:2] == ["DS-S006L", "DS-S014M"], str(_mic_ids17))
+    check("suggest_skus: <=$5 保留两位小数（DS-S006L|$2.35）",
+          _mic17 and _mic17[0]["price_tag"] == "DS-S006L|$2.35", str(_mic17[:1]))
+    _micro17 = _or17.suggest_skus({"f_what": "micro:bit 9g robot kits"}, "mfr_pragmatic", _prods17)
+    check("suggest_skus: 微舵 weight<=15（排除 19g DS-S009K）",
+          _micro17 and all((x["weight_g"] or 99) <= 15 for x in _micro17)
+          and "DS-S009K" not in [x["id"] for x in _micro17], str([x["id"] for x in _micro17]))
+    _wp17 = _or17.suggest_skus({"f_what": "outdoor payload rain"}, "mfr_pragmatic", _prods17)
+    check("suggest_skus: 户外/载荷/雨 → 防水优先 DS-S020A-C",
+          _wp17 and _wp17[0]["id"] == "DS-S020A-C" and _wp17[0]["waterproof"], str(_wp17[:1]))
+    check("suggest_skus: mfr_ceo_large / pr_redirect → allowed_skus=[]",
+          _or17.suggest_skus({"f_what": "SO-101"}, "mfr_ceo_large", _prods17) == []
+          and _or17.suggest_skus({"f_what": "SO-101"}, "pr_redirect", _prods17) == [])
+    check("todo 字段：sku_source_ok / allowed_skus / needs_referral_cta",
+          all(k in (Path(__file__).resolve().parent / "outreach_route.py").read_text(encoding="utf-8")
+              for k in ('"sku_source_ok"', '"allowed_skus"', '"needs_referral_cta"')))
+    check("needs_referral_cta: marketing@ true / procurement@ false",
+          _or17.is_referral_email("marketing@studica.com") and not _or17.is_referral_email("procurement@x.com"))
+
+    _err_so17 = oph.qa_check("RC servos", _good, "mfr_eng", _today, "美国",
+                             sku_price_tag="DS-R003E|$15", context_text="SO-101 kit")
+    check("qa_check: SO-101 上下文 + 8.4V DS-R003E 被拦",
+          any("SO-101 12V/TTL" in e for e in _err_so17), str(_err_so17))
+    _ok_so17 = oph.qa_check("RC servos", _good, "mfr_eng", _today, "美国",
+                            sku_price_tag="DS-R065A|$15", context_text="SO-101 kit")
+    check("qa_check: SO-101 上下文 + 12V DS-R065A 放行", _ok_so17 == [], str(_ok_so17))
+    _err_ceo17 = oph.qa_check("x", _good.replace("metal-gear servos", "metal-gear DS-S009K servos"),
+                              "mfr_ceo_large", _today, "美国")
+    check("qa_check: mfr_ceo_large 正文推 DS-S009K 被拦",
+          any("禁推具体型号" in e for e in _err_ceo17), str(_err_ceo17))
+    _err_ceo_tag17 = oph.qa_check("x", _good, "pr_redirect", _today, "美国",
+                                  sku_price_tag="DS-S009K|$16")
+    check("qa_check: pr_redirect 带 sku_price_tag 被拦",
+          any("禁推具体型号" in e for e in _err_ceo_tag17), str(_err_ceo_tag17))
+    _err_ref17 = oph.qa_check("x", _good, "mfr_eng", _today, "美国", needs_referral_cta=True)
+    check("qa_check: 非采购邮缺转介 CTA 被拦",
+          any("转介 CTA" in e for e in _err_ref17), str(_err_ref17))
+    _fwd17 = _good.replace("Can I send a 1-page spec sheet?",
+                           "Could you forward this to the right person?")
+    _ok_ref17 = oph.qa_check("x", _fwd17, "mfr_eng", _today, "美国", needs_referral_cta=True)
+    check("qa_check: 非采购邮带 forward/right person 通过", _ok_ref17 == [], str(_ok_ref17))
+    _err_self17a = oph.qa_check("x", _good.replace("I'm Suzhi Ou at", "Suzhi Ou at"),
+                                "mfr_eng", _today, "美国")
+    _err_self17b = oph.qa_check("x", _good.replace("I'm Suzhi Ou at", "Suzhi Ou with"),
+                                "mfr_eng", _today, "美国")
+    check("qa_check: 自述 Suzhi Ou at/with 被拦",
+          any("自述语病" in e for e in _err_self17a) and any("自述语病" in e for e in _err_self17b),
+          str(_err_self17a) + str(_err_self17b))
+    _ok_self17 = oph.qa_check("x", _good.replace("I'm Suzhi Ou at", "Suzhi Ou here at"),
+                              "mfr_eng", _today, "美国")
+    check("qa_check: 自述 Suzhi Ou here at 通过", _ok_self17 == [], str(_ok_self17))
+
+    # ── [18] 2026-12-18 审查收口：unknown 冷却复验 / phase_b 瞬时防护 / 坏 key 切换 / 推箱失败退出码 ──
+    print()
+    print("[18] 2026-12-18 审查收口：unknown 3天重验 / 坏 key 切换 / 推箱失败退出码")
+    import sqlite3 as _sq18
+    import io as _io18
+    import urllib.error as _ue18
+    import tempfile as _tf18
+    from datetime import date as _date18
+
+    _mem18 = _sq18.connect(":memory:")
+    _mem18.row_factory = _sq18.Row
+    _mem18.execute("""CREATE TABLE candidates (
+        id INTEGER PRIMARY KEY, emails TEXT, f_what TEXT, verified_on TEXT,
+        verify_status TEXT, verify_note TEXT, bucket TEXT, location TEXT,
+        status TEXT, servo_hits INTEGER, verified_email TEXT, email_status TEXT,
+        email_type TEXT, name TEXT, domain TEXT, inferred_dm TEXT)""")
+    def _put18(i, vo, st, note, status="new", loc="德国"):
+        _mem18.execute("""INSERT INTO candidates
+            (id,emails,f_what,verified_on,verify_status,verify_note,bucket,location,status,servo_hits)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""", (i, "a@x.com", "x", vo, st, note, "terminal", loc, status, 1))
+    _put18(1, "2026-12-14", "unknown", "a@x.com=unknown")          # 满 3 天 → 可复验
+    _put18(2, "2026-12-16", "unknown", "a@x.com=unknown")          # 未满 3 天 → 不选
+    _put18(3, "2026-12-10", "unknown", "a@x.com=unknown [recheck]") # 已复验 → 不选
+    _put18(4, "", "", "")                                          # 未验 → 选
+    _put18(5, "", "error", "a@x.com=error")                        # 瞬时错误 → 选
+    _put18(6, "2026-12-01", "unknown", "a@x.com=unknown", status="rejected")  # rejected 不选
+    _put18(7, "2026-12-01", "unknown", "a@x.com=unknown", status="parked_qdd")  # parked 不选
+    _pool18 = _va._phase_a_pool(_mem18, today=_date18(2026, 12, 18))
+    _ids18 = {r["id"] for r in _pool18}
+    check("phase_a: unknown 满 3 天且未 [recheck] 才进池",
+          _ids18 == {1, 4, 5}, str(sorted(_ids18)))
+    _va.rec(_mem18, 1, "unknown", "", "a@x.com=unknown")
+    _row1 = _mem18.execute("SELECT verify_note, verified_on FROM candidates WHERE id=1").fetchone()
+    check("rec: unknown 复验落库追加 [recheck] 且保留 verified_on",
+          "[recheck]" in (_row1["verify_note"] or "") and bool(_row1["verified_on"]), str(tuple(_row1)))
+    _pool18b = _va._phase_a_pool(_mem18, today=_date18(2026, 12, 25))
+    check("unknown 只复验 1 次（带 [recheck] 永不再进池）",
+          1 not in {r["id"] for r in _pool18b}, str(sorted(r["id"] for r in _pool18b)))
+    _va.rec(_mem18, 4, "unknown", "", "b@x.com=unknown")
+    _row4 = _mem18.execute("SELECT verify_note, verified_on FROM candidates WHERE id=4").fetchone()
+    check("rec: 首次 unknown 不追加 [recheck] 且写当日 verified_on",
+          "[recheck]" not in (_row4["verify_note"] or "") and _row4["verified_on"] == _date18.today().isoformat(),
+          str(tuple(_row4)))
+    _va.rec(_mem18, 5, "error", "", "a@x.com=error", verified=False)
+    _row5 = _mem18.execute("SELECT verified_on FROM candidates WHERE id=5").fetchone()
+    check("rec: error 瞬时失败不写 verified_on", _row5["verified_on"] is None, str(tuple(_row5)))
+
+    # phase_b：猜前缀全部瞬时 unknown → 不落 no_guess_hit / 不写 verified_on
+    _pb18 = _sq18.connect(":memory:")
+    _pb18.row_factory = _sq18.Row
+    _pb18.execute("""CREATE TABLE candidates (
+        id INTEGER PRIMARY KEY, name TEXT, domain TEXT, emails TEXT, f_what TEXT,
+        verified_on TEXT, verify_status TEXT, verify_note TEXT, bucket TEXT,
+        location TEXT, status TEXT, servo_hits INTEGER, verified_email TEXT,
+        email_status TEXT, email_type TEXT)""")
+    _pb18.execute("""INSERT INTO candidates
+        (id,name,domain,emails,f_what,verified_on,bucket,location,status,servo_hits)
+        VALUES (1,'Testy','testy.com','','x','','terminal','美国','new',1)""")
+    _orig_verify18 = _va.verify
+    _calls18 = {"n": 0}
+    def _stub_verify18(addr, budget):
+        _calls18["n"] += 1
+        return ("invalid", {}) if _calls18["n"] == 1 else ("unknown", {})
+    _va.verify = _stub_verify18
+    try:
+        _va.phase_b(_pb18, 99)
+    finally:
+        _va.verify = _orig_verify18
+    _r18 = _pb18.execute("SELECT verify_status, verified_on FROM candidates WHERE id=1").fetchone()
+    check("phase_b: 猜测全 unknown 不落 no_guess_hit / 不写 verified_on",
+          (_r18["verify_status"] is None or _r18["verify_status"] == "") and not _r18["verified_on"],
+          str(tuple(_r18)))
+
+    # 坏 key 切换：k1 401 耗尽 → DAILY_LEFT[k1]=0，自动切 k2 成功
+    _orig_keys18, _orig_dl18 = _va.KEYS, dict(_va.DAILY_LEFT)
+    _orig_il18, _orig_open18, _orig_used18, _orig_db18 = dict(_va.INSTANT_LEFT), _va._open, _va.used, _va.DB
+    _tmpd18 = _tf18.mkdtemp()
+    _tmpdb18 = Path(_tmpd18) / "v.db"
+    _tcon18 = _sq18.connect(str(_tmpdb18))
+    _tcon18.execute("CREATE TABLE usage_log (email TEXT, domain TEXT, key_idx INTEGER, status TEXT)")
+    _tcon18.commit(); _tcon18.close()
+    try:
+        _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT, _va.used, _va.DB = ["k1", "k2"], {}, {}, 0, _tmpdb18
+        class _BoomOpen18:
+            def __init__(self, *a, **k): pass
+            def __enter__(self): raise TimeoutError("balance down")
+            def __exit__(self, *a): return False
+        _va._open = lambda *a, **k: _BoomOpen18()
+        _d18, _i18, _ok18 = _va.quota()
+        check("quota: 余额查询失败的 key 置 0（不塞 20）",
+              _d18 == 0 and _ok18 is False and _va.DAILY_LEFT == {"k1": 0, "k2": 0}, str(_va.DAILY_LEFT))
+        _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT, _va.used = ["k1", "k2"], {"k1": 1, "k2": 1}, {}, 0
+        _seq18 = []
+        class _Resp18:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"status": "safe"}'
+        def _fake_open18(url, timeout=45):
+            if "key=k1" in url:
+                _seq18.append("k1")
+                raise _ue18.HTTPError(url, 401, "Unauthorized", {}, _io18.BytesIO(b"{}"))
+            _seq18.append("k2")
+            return _Resp18()
+        _va._open = _fake_open18
+        _st18, _d18r = _va.verify("a@b.com", 10)
+        check("verify: 坏 key 耗尽重试置 0 并自动切下一个健康 key",
+              _st18 == "safe" and _seq18 == ["k1", "k2"] and _va.DAILY_LEFT.get("k1") == 0,
+              f"st={_st18} seq={_seq18} dl={_va.DAILY_LEFT}")
+    finally:
+        _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT = _orig_keys18, _orig_dl18, _orig_il18
+        _va._open, _va.used, _va.DB = _orig_open18, _orig_used18, _orig_db18
+
+    # 推箱失败 / 质检失败 → main 返回非零
+    import outreach_push as _op18
+    _orig_argv18 = sys.argv
+    _orig_connect18 = _op18.sqlite3.connect
+    _orig_push18, _orig_ens18, _orig_env18 = _op18.push_all, _op18.ensure_schema, _op18.load_env
+    try:
+        _op18.sqlite3.connect = lambda *a, **k: _orig_connect18(":memory:")
+        _op18.ensure_schema = lambda con: None
+        _op18.load_env = lambda: {}
+        _base_row = {"company": "X", "email": "a@b.com", "persona_label": "x",
+                     "subject": "s", "body": "b", "qa_status": "ok", "attr_tags": ""}
+        _op18.push_all = lambda *a, **k: [dict(_base_row, draft_status="推送失败 typ=NO")]
+        sys.argv = ["outreach_push.py", "--date", "2026-12-18"]
+        _rc18 = _op18.main()
+        check("outreach_push: 推送失败返回非零退出码", _rc18 == 1, str(_rc18))
+        _op18.push_all = lambda *a, **k: [dict(_base_row, draft_status="已推草稿箱")]
+        _rc18b = _op18.main()
+        check("outreach_push: 全部成功返回 0", _rc18b == 0, str(_rc18b))
+        # content_of 退订句在 Best 之前也能剔除
+        _co18 = _op18.content_of('Hi team,\nBody line?\n\nNot relevant? Reply "no" and I won\'t follow up.\n\nBest,\nSuzhi Ou')
+        check("content_of: 退订句在 Best 前也能剔除（问号不计）",
+              "Not relevant" not in _co18 and _co18.count("?") == 1, repr(_co18))
+    finally:
+        sys.argv = _orig_argv18
+        _op18.sqlite3.connect = _orig_connect18
+        _op18.push_all, _op18.ensure_schema, _op18.load_env = _orig_push18, _orig_ens18, _orig_env18
+
+    # ── [19] 2026-12-18：mode.json 切档 / plan.py 早班不归零 / 捞邮池放行 servo_hits=0 ──
+    print()
+    print("[19] mode.json 切档 / plan.py 早班边界 / 捞邮池 servo_hits=0 放行")
+    import json as _j19
+    import plan as _pl19
+    import daily_card as _dc19
+    import harvest_tavily as _ht19
+    import deep_probe as _dp19
+    import email_hunt as _eh19
+    _mode19 = _j19.loads((Path(__file__).resolve().parent / "mode.json").read_text(encoding="utf-8"))
+    check("mode.json: active_mode=fill 且 3 档齐全",
+          _mode19.get("active_mode") == "fill"
+          and set(_mode19.get("modes", {})) == {"fill", "steady", "scale"})
+    _fname19, _fcfg19 = _pl19.load_mode(active="fill")
+    _sname19, _scfg19 = _pl19.load_mode(active="scale")
+    _stname19, _stcfg19 = _pl19.load_mode(active="steady")
+    check("mode.json 切档：fill 6/4/1/10/anim1｜scale cap15 catch_all2｜steady raw 50–80 + harvest 5/1",
+          _fcfg19["card"] == {"terminal": 6, "channel_cap": 4, "catch_all_cap": 1,
+                              "cap": 10, "animatronics_cap": 1}
+          and _scfg19["card"]["cap"] == 15 and _scfg19["card"]["catch_all_cap"] == 2
+          and _stcfg19["watermarks"]["raw_low"] == 50 and _stcfg19["watermarks"]["raw_high"] == 80
+          and _stcfg19["harvest"]["term"] == 5 and _stcfg19["harvest"]["chan"] == 1,
+          str(_scfg19["card"]))
+    check("daily_card / harvest_tavily 读同一份 mode.json",
+          _dc19.load_mode(active="fill")[1]["card"]["terminal"] == 6
+          and _ht19.load_mode(active="fill")[1]["harvest"]["term"] == 10)
+    _src19 = _j19.loads((Path(__file__).resolve().parent / "sources.json").read_text(encoding="utf-8"))
+    check("sources.json 已移除 ratio（唯一真相在 mode.json）", "ratio" not in _src19)
+
+    _p0_19 = _pl19.build_plan("fill", _fcfg19, raw=88, verify_n=0, inv_t=9, inv_c=19,
+                              ca_term=10, daily=0, instant=100, ok=True, key_count=3)
+    check("plan.py: daily_left=0 时待验目标仍按理论日容 42–60（不归零）",
+          any("待验池" in x and "42–60" in x for x in _p0_19), str(_p0_19))
+    check("plan.py: daily_left=0 → 不追验（早班只备货）",
+          any("Reoon 实时" in x and "不追验" in x for x in _p0_19), str(_p0_19))
+    _p40_19 = _pl19.build_plan("fill", _fcfg19, raw=88, verify_n=0, inv_t=9, inv_c=19,
+                               ca_term=10, daily=40, instant=100, ok=True, key_count=3)
+    check("plan.py: daily_left=40 ≥ min_loop_trigger 10 → 继续补筛/捞邮/再验",
+          any("daily_left=40" in x and "继续补筛" in x for x in _p40_19), str(_p40_19))
+    _pbad_19 = _pl19.build_plan("fill", _fcfg19, raw=20, verify_n=0, inv_t=9, inv_c=19,
+                                ca_term=10, daily=0, instant=100, ok=False, key_count=3)
+    check("plan.py: 余额查询失败不当成 0 额度 → 仍备货不追验",
+          any("待验池" in x and "42–60" in x for x in _pbad_19)
+          and any("余额查询失败" in x for x in _pbad_19), str(_pbad_19))
+    check("plan.py: 输出 5–6 行", len(_p0_19) == 6, str(len(_p0_19)))
+
+    _m19 = _sq18.connect(":memory:")
+    _m19.row_factory = _sq18.Row
+    _m19.execute("""CREATE TABLE candidates (
+        id INTEGER PRIMARY KEY, domain TEXT, company TEXT, name TEXT, status TEXT,
+        emails TEXT, f_what TEXT, bucket TEXT, verified_on TEXT, servo_hits INTEGER,
+        verify_status TEXT)""")
+    for _i in range(101, 127):
+        _m19.execute("""INSERT INTO candidates VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                     (_i, f"term{_i}.com", "", f"T{_i}", "new", "", "x", "terminal", "", 0, ""))
+    _m19.execute("""INSERT INTO candidates VALUES (200,'chan.com','','C','new','','x','channel_parked','',0,'')""")
+    _m19.execute("""INSERT INTO candidates VALUES (201,'hasmail.com','','H','new','a@x.com','x','terminal','',0,'')""")
+    _m19.execute("""INSERT INTO candidates VALUES (202,'verified.com','','V','new','','x','terminal','2026-12-17',0,'')""")
+    _m19.execute("""INSERT INTO candidates VALUES (203,'unknownb.com','','U','new','','x','unknown','',0,'')""")
+    _m19.execute("""INSERT INTO candidates VALUES (204,'nofwhat.com','','N','new','','','terminal','',0,'')""")
+    _m19.execute("""INSERT INTO candidates VALUES (205,'rej.com','','R','rejected','','x','terminal','',0,'')""")
+    _dp_pool19 = _dp19.select_pool(_m19)
+    _eh_pool19 = _eh19.select_pool(_m19)
+    check("deep_probe 选池：LIMIT 25 + 放行 servo_hits=0 终端 + 排除有邮箱/已验/未定性/已拒",
+          len(_dp_pool19) == 25 and all(d.startswith("term") for d in _dp_pool19)
+          and "chan.com" not in _dp_pool19 and "hasmail.com" not in _dp_pool19
+          and "verified.com" not in _dp_pool19 and "unknownb.com" not in _dp_pool19
+          and "nofwhat.com" not in _dp_pool19 and "rej.com" not in _dp_pool19,
+          f"len={len(_dp_pool19)} first={_dp_pool19[:2]}")
+    check("email_hunt 选池：LIMIT 20 + 放行 servo_hits=0 终端 + 排除不该捞的",
+          len(_eh_pool19) == 20 and all((r["domain"] or "").startswith("term") for r in _eh_pool19),
+          f"len={len(_eh_pool19)}")
+    _dp40_19 = _dp19.select_pool(_m19, limit=40)
+    check("deep_probe 选池：terminal 排在 channel 前", _dp40_19.index("chan.com") == 26, str(_dp40_19[-3:]))
+
+    # ── [20] 2026-12-18 终版收口：OCR 18 条修补的回归 ──
+    print()
+    print("[20] 2026-12-18 终版收口：score=NULL / 域匹配 / SSRF / 超时熔断 / 版本号邮箱")
+    import deep_probe as _dp20
+    import email_hunt as _eh20
+    import daily_card as _dc20
+
+    # P1-1: score=NULL 不崩
+    _cz20 = _dc20.caution_of({"emails": "", "location": "", "score": None})
+    check("caution_of: score=None 不崩且仍提示官网信息少",
+          "官网信息较少" in _cz20, repr(_cz20))
+    # daily_card 姓名/职位按主邮箱来源统一
+    _base20 = {"email_type": "personal", "hunter_email2": "", "hunter_name2": "",
+               "hunter_position2": "", "hunter_verify2": "", "emails": ""}
+    _mail_h20 = _dc20.email_cell(dict(_base20, verified_email="mike@x.com",
+        hunter_email="MIKE@x.com", hunter_name="Mike Bailey", hunter_position="CTO",
+        f_contact="Mike", f_contact_title="Founder"))
+    _mail_b20 = _dc20.email_cell(dict(_base20, verified_email="mike@x.com",
+        hunter_email="other@x.com", hunter_name="Other Person", hunter_position="CEO",
+        f_contact="Mike Smith", f_contact_title="Founder"))
+    check("email_cell: 主邮箱=hunter_email → Hunter 姓名+职位",
+          "Mike Bailey" in _mail_h20 and "CTO" in _mail_h20 and "Founder" not in _mail_h20,
+          repr(_mail_h20))
+    check("email_cell: 主邮箱≠hunter_email → 背调姓名+职位",
+          "Mike Smith" in _mail_b20 and "Founder" in _mail_b20
+          and "Other Person" not in _mail_b20 and "CEO" not in _mail_b20, repr(_mail_b20))
+
+    # P1-2: alpha.com 不收 alphabet.com
+    _orig_sleep20 = _eh20.time.sleep
+    _orig_tv20 = getattr(_eh20, "tv_rot", None)
+    try:
+        _eh20.time.sleep = lambda *a: None
+        _eh20.tv_rot = lambda q, keys: "john@alphabet.com sales@alpha.com"
+        _found20, _fmt20 = _eh20.hunt("alpha.com", "Alpha", ["k1"])
+    finally:
+        _eh20.time.sleep = _orig_sleep20
+        if _orig_tv20 is not None:
+            _eh20.tv_rot = _orig_tv20
+    check("hunt: 域后缀精确匹配，alpha.com 不收 alphabet.com",
+          "sales@alpha.com" in _found20 and "john@alphabet.com" not in _found20, str(_found20))
+    check("company_core: J-Systems GmbH → Systems",
+          _eh20.company_core("J-Systems GmbH") == "Systems", _eh20.company_core("J-Systems GmbH"))
+    check("guess_emails: 单字名不生成 first.first@",
+          _eh20.guess_emails("Alice", "example.com",
+                             sample_emails=["alice.last@example.com"]) == ["alice@example.com"],
+          str(_eh20.guess_emails("Alice", "example.com", sample_emails=["alice.last@example.com"])))
+
+    # P1-3: sitemap <loc> SSRF 过滤 + 表单 action + JSON-LD mailto 清洗 + 版本号邮箱
+    _orig_get20 = _dp20.get
+    try:
+        _dp20.get = lambda url, timeout=10: (
+            '<urlset><url><loc>http://127.0.0.1/contact</loc></url>'
+            '<url><loc>https://169.254.169.254/contact</loc></url>'
+            '<url><loc>https://evil.com/contact</loc></url>'
+            '<url><loc>https://target.com/contact</loc></url></urlset>')
+        _pl20 = _dp20.pagelist("target.com")
+        check("deep_probe pagelist: 只留同域 http/https sitemap URL（拦 SSRF）",
+              "https://target.com/contact" in _pl20
+              and not any(x in _pl20 for x in ("127.0.0.1", "169.254.169.254", "evil.com")),
+              str(_pl20[:5]))
+        _calls20 = []
+        def _stub_get20(url, timeout=10):
+            _calls20.append(url)
+            if "sitemap.xml" in url:
+                return ""
+            if url.endswith("/contact"):
+                return ('<form action="/send"><input name="email"></form>'
+                        '<script>{"email":"mailto:User@Acme.com?subject=hi#x"}</script>'
+                        'rspack@1.6.8 contact@yourstore.com real@target.com')
+            return ""
+        _dp20.get = _stub_get20
+        _pr20 = _dp20.probe("target.com")
+        check("deep_probe probe: form action 从开标签抓到 /send",
+              _pr20["form"] and _pr20["form"]["action"].endswith("/send"), str(_pr20["form"]))
+        check("deep_probe probe: JSON-LD mailto 去 ?/# 后续串",
+              "user@acme.com" in _pr20["emails"], str(_pr20["emails"]))
+        check("deep_probe EMAIL/BAD: 拦 rspack@1.6.8 与 yourstore",
+              not _dp20.EMAIL.findall("rspack@1.6.8")
+              and bool(_dp20.BAD.search("contact@yourstore.com")), ",".join(_pr20["emails"]))
+        # 连续 2 次网络/TLS 失败熔断（不发 0.5s 睡眠）
+        _orig_sleep_dp20 = _dp20.time.sleep
+        _calls20.clear()
+        try:
+            _dp20.time.sleep = lambda *a: None
+            _dp20.get = lambda url, timeout=10: (_calls20.append(url) or None)
+            _pr_fail20 = _dp20.probe("slow.com")
+        finally:
+            _dp20.time.sleep = _orig_sleep_dp20
+        check("deep_probe: 单域连续 2 次网络/TLS 失败熔断（不跑完所有路径）",
+              len(_calls20) <= 3 and _pr_fail20["pages"] == 0, f"calls={_calls20}")
+        check("deep_probe get 默认超时 10s", _orig_get20.__defaults__ and _orig_get20.__defaults__[0] == 10)
+    finally:
+        _dp20.get = _orig_get20
+
+    check("harvest_tavily: 新插入同步写 root2id",
+          "root2id[root_domain(d)] = cur.lastrowid" in
+          (Path(__file__).resolve().parent / "harvest_tavily.py").read_text(encoding="utf-8"))
+
+    # ── [21] 2026-12-21 新终端开挖 + 鬼屋降级 + 决策人升级闭环 ──
+    print()
+    print("[21] 2026-12-21：animatronics_cap / 新赛道路由 / f.last 推导 / 欧陆头衔 / upgrade-role")
+    import outreach_route as _or21
+    import verify_api as _va21
+    _prods21 = _or21.load_products()
+    check("mode.json: fill/steady/scale 均 animatronics_cap=1",
+          all(_dc20.load_mode(active=m)[1].get("card", {}).get("animatronics_cap") == 1
+              for m in ("fill", "steady", "scale")))
+    check("daily_card.is_animatronics: 鬼屋/特效识别与非鬼屋区分",
+          _dc20.is_animatronics({"tree_node_id": "industry/animatronics", "name": "x"})
+          and _dc20.is_animatronics({"tree_node_id": "", "name": "y", "f_what": "haunted attraction props"})
+          and not _dc20.is_animatronics({"tree_node_id": "ecosystem/kit-shop", "name": "Trossen", "f_what": "robot arm kits"}))
+    check("daily_card: --date 2026-12-22 参数存在",
+          "--date" in (Path(__file__).resolve().parent / "daily_card.py").read_text(encoding="utf-8"))
+    # 新终端选型缩圈
+    _r21 = lambda what: {"f_what": what, "route_label": "", "recipient_title": ""}
+    _w21 = _or21.suggest_skus(_r21("德国 WEISS ROBOTICS：智能伺服电动夹爪/抓取系统制造商"), "mfr_pragmatic", _prods21)
+    check("suggest_skus: 工业夹爪/EoAT → DS-R014（不再默认 $6）",
+          _w21 and _w21[0]["id"] == "DS-R014", str([x["id"] for x in _w21]))
+    _c21 = _or21.suggest_skus(_r21("桌面 AI 陪伴机器人 / 情感交互机器人"), "mfr_pragmatic", _prods21)
+    check("suggest_skus: 陪伴/桌面机器人 → DS-S009K(TTL) + DS-R047A/DS-S006L",
+          _c21 and _c21[0]["id"] == "DS-S009K" and "DS-R047A" in [x["id"] for x in _c21],
+          str([x["id"] for x in _c21]))
+    _a21 = _or21.suggest_skus(_r21("温室通风阀门 / 实验室自动进样设备"), "mfr_pragmatic", _prods21)
+    check("suggest_skus: 温室/农业/实验室进样 → DS-S020A-C / DS-S015M / DS-R014",
+          _a21 and _a21[0]["id"] == "DS-S020A-C" and "DS-R014" in [x["id"] for x in _a21],
+          str([x["id"] for x in _a21]))
+    # verify_api phase_a_key：鬼屋排普通终端后、渠道前
+    _named21 = {"bucket": "terminal", "location": "德国", "f_contact": "X", "hunter_name": "",
+                "inferred_dm": "", "f_timing": "有采购", "tree_node_id": "industry/animatronics",
+                "name": "animatronic", "f_what": "animatronic", "f_hook": "", "f_pain": "", "industry_tags": ""}
+    _normal21 = dict(_named21, tree_node_id="industry/hands-grippers", name="Weiss", f_what="gripper")
+    _chan21 = dict(_named21, bucket="channel_parked", tree_node_id="geo/de", name="shop", f_what="shop")
+    k_n, k_a, k_c = _va21.phase_a_key(_normal21), _va21.phase_a_key(_named21), _va21.phase_a_key(_chan21)
+    check("verify phase_a_key: 普通终端 < 鬼屋终端 < 渠道", k_n < k_a < k_c, f"{k_n} {k_a} {k_c}")
+    # email_hunt f.last / flast + 单字名
+    _eh21 = _eh20
+    _g21 = _eh21.guess_emails("Karsten Weiss", "weiss-robotics.com",
+                              sample_emails=["c.weiss@weiss-robotics.com"], allow_multi=True)
+    check("guess_emails: 样本 c.weiss@ 推 k.weiss@（f.last）",
+          "k.weiss@weiss-robotics.com" in _g21, str(_g21))
+    _g21b = _eh21.guess_emails("Karsten Weiss", "weiss-robotics.com", allow_multi=True)
+    check("guess_emails: 无样本 allow_multi 最多 4 个含 f.last/flast",
+          len(_g21b) == 4 and "k.weiss@weiss-robotics.com" in _g21b
+          and "kweiss@weiss-robotics.com" in _g21b, str(_g21b))
+    check("ROLE_RE/NAME_RE: 欧陆变音与法定头衔",
+          bool(_eh21.ROLE_RE.search("Geschäftsführer"))
+          and bool(_eh21.ROLE_RE.search("Président"))
+          and bool(_eh21.ROLE_RE.search("Amministratore Delegato"))
+          and bool(_eh21.NAME_RE.search("François Müller")))
+    _orig_fetch21 = _eh21.fetch
+    try:
+        _eh21.fetch = lambda url, timeout=15: ('{"results":[{"nom":"LOXAM",'
+            '"dirigeants":[{"nom":"DEPREZ","prenoms":"GERARD","qualite":"Président de SAS"}]}]}')
+        _fdm21 = _eh21.french_company_dm("", "Loxam")
+    finally:
+        _eh21.fetch = _orig_fetch21
+    check("法国政府 API: 公司名匹配后提取 dirigeants",
+          _fdm21 and "DEPREZ" in _fdm21["name"] and "Président" in _fdm21["title"], str(_fdm21))
+    # upgrade 选池：只收非鬼屋 role_account；排除已 [upgrade]
+    _m21 = _sq18.connect(":memory:")
+    _m21.row_factory = _sq18.Row
+    _m21.execute("""CREATE TABLE candidates (id INTEGER PRIMARY KEY, bucket TEXT, status TEXT,
+        verify_status TEXT, sent_on TEXT, delivered_on TEXT, verify_note TEXT, inferred_dm TEXT,
+        emails TEXT, f_what TEXT, location TEXT, tree_node_id TEXT, name TEXT, company TEXT,
+        f_hook TEXT, f_pain TEXT, industry_tags TEXT, servo_hits INTEGER)""")
+    _m21.executemany("INSERT INTO candidates VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+        (1, "terminal", "enriched", "role_account", "", "", "", '{"emails":["a@x.com"]}',
+         "info@x.com", "robot arm kits", "德国", "ecosystem/kit-shop", "Trossen", "", "", "", "", 5),
+        (2, "terminal", "enriched", "role_account", "", "", "", '{"emails":["b@x.com"]}',
+         "info@y.com", "animatronic figure", "法国", "industry/animatronics", "Animate", "", "", "", "", 5),
+        (3, "terminal", "enriched", "role_account", "", "", "old [upgrade]", '{"emails":["c@x.com"]}',
+         "info@z.com", "kit", "德国", "ecosystem/kit-shop", "Done", "", "", "", "", 5),
+    ])
+    _up21 = _va21._upgrade_pool(_m21)
+    check("verify _upgrade_pool: 只收非鬼屋 role_account 且未 [upgrade]",
+          [r["id"] for r in _up21] == [1], str([r["id"] for r in _up21]))
+    check("classify.py: 有 f_what 的行不被覆盖（锁定条件）",
+          'bool((cur["f_what"] or "").strip())' in
+          (Path(__file__).resolve().parent / "classify.py").read_text(encoding="utf-8"))
+    check("seed_queue.py: 默认不 DELETE，仅 --reset 清空",
+          "if a.reset:" in (Path(__file__).resolve().parent / "seed_queue.py").read_text(encoding="utf-8")
+          and "DELETE FROM query_queue" in
+          (Path(__file__).resolve().parent / "seed_queue.py").read_text(encoding="utf-8"))
+    _q21 = _sq18.connect("file:" + str(Path(__file__).resolve().parent.parent / "02-线索" / "leads.db") + "?mode=ro", uri=True)
+    _qcnt = {r[0]: r[1] for r in _q21.execute(
+        "SELECT tree_node_id, COUNT(*) FROM query_queue WHERE tree_node_id IN "
+        "('industry/companion-robots','industry/agri-automation','industry/lab-automation') "
+        "GROUP BY 1")}
+    _qkit = _q21.execute(
+        "SELECT COUNT(*) FROM query_queue WHERE tree_node_id='ecosystem/kit-shop' "
+        "AND query LIKE '%desktop robotic arm%'").fetchone()[0]
+    _q21.close()
+    check("query_queue: 25 条新终端词已入库（P1-P4 节点/样本词）",
+          _qcnt.get("industry/companion-robots", 0) >= 6
+          and _qcnt.get("industry/agri-automation", 0) >= 6
+          and _qcnt.get("industry/lab-automation", 0) >= 6 and _qkit >= 1,
+          str(_qcnt) + f" kit={_qkit}")
+    _rtxt21 = (Path(__file__).resolve().parent / "outreach_route.py").read_text(encoding="utf-8")
+    check("outreach_route: 工业夹爪/陪伴/农业/实验室规则已入码",
+          all(tok in _rtxt21 for tok in ("DS-R014", "DS-S009K", "DS-S020A-C", "伺服电动夹爪")))
+    import classify as _cl21
+    _cr21 = {"domain": "weiss-robotics.com", "name": "Weiss Robotics",
+             "f_what": "servo-electric gripper with IO-Link and ball screw",
+             "location": "德国"}
+    check("classify: 工业夹爪/IO-Link/EtherCAT/ball screw 防撞词 → hard_reject",
+          _cl21.classify(_cr21)[0] == "hard_reject", str(_cl21.classify(_cr21)))
+
+    # ── [22] 2026-12-21 审查收口：P1 + 低成本 P2 ──
+    print()
+    print("[22] 2026-12-21 审查收口：io-link 边界 / 瞬时失败 [recheck] / 邮箱截断 / 区域词边界")
+    check("classify: RadioLink 不被 io-link 词边界误杀",
+          _cl21.classify({"domain": "radiolink.com", "name": "RadioLink",
+                          "f_what": "RadioLink RC receiver servo", "location": "美国"})[0] != "hard_reject")
+    check("classify: robot kit shop 走渠道而非终端",
+          _cl21.classify({"domain": "shop.co.uk", "name": "Robot Kit Shop",
+                          "f_what": "robot kit shop for STEM education", "location": "英国"})[0] == "channel_parked")
+    check("classify: text_of 剥离自写「分流:」标记",
+          "分流:" not in _cl21.text_of({"note": "hello | 分流:仿生展具"}))
+    check("verify region_rank: Indiana, USA=0 / India=2",
+          _va21.region_rank("Indiana, USA") == 0 and _va21.region_rank("India") == 2,
+          f"{_va21.region_rank('Indiana, USA')}/{_va21.region_rank('India')}")
+    _m22 = _sq18.connect(":memory:")
+    _m22.execute("CREATE TABLE candidates (id INTEGER PRIMARY KEY, verify_status TEXT, verified_on TEXT, "
+                 "verify_note TEXT, verified_email TEXT, email_status TEXT, email_type TEXT)")
+    _m22.execute("INSERT INTO candidates VALUES (1,'unknown','2026-12-18','old','x@x.com',NULL,NULL)")
+    _va21.rec(_m22, 1, "error", "", "transient", verified=False)
+    _r22 = _m22.execute("SELECT verify_status,verified_on,verify_note FROM candidates WHERE id=1").fetchone()
+    check("verify rec: 瞬时失败不写 [recheck] 也不写 verified_on",
+          _r22[1] is None and "[recheck]" not in (_r22[2] or ""), str(tuple(_r22)))
+    _m22.execute("UPDATE candidates SET verify_status='unknown', verified_on='2026-12-18', verify_note='old' WHERE id=1")
+    _va21.rec(_m22, 1, "safe", "x@x.com", "ok", verified=True)
+    _r22b = _m22.execute("SELECT verify_status,verify_note FROM candidates WHERE id=1").fetchone()
+    check("verify rec: 确证结果仍写 [recheck] 封顶",
+          "[recheck]" in (_r22b[1] or ""), str(tuple(_r22b)))
+    _long22 = ["a" * 120 + "@x.com", "b" * 120 + "@x.com", "c@x.com"]
+    _j22 = _eh21.join_emails_fit(_long22, 250)
+    check("email_hunt join_emails_fit: 只留完整地址，不截断半个邮箱",
+          len(_j22) <= 250 and all(p in _long22 for p in _j22.split(",") if p),
+          f"len={len(_j22)} {_j22[:40]}")
+    check("outreach_route RE_EXEC: Vice President / Product Owner 不误判为高管",
+          not _or21.RE_EXEC.search("Vice President of Sales")
+          and not _or21.RE_EXEC.search("Product Owner")
+          and bool(_or21.RE_EXEC.search("President"))
+          and bool(_or21.RE_EXEC.search("CEO")))
+    check("seed_queue 输出区分现有/本次新增",
+          "本次新增" in (Path(__file__).resolve().parent / "seed_queue.py").read_text(encoding="utf-8"))
+
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

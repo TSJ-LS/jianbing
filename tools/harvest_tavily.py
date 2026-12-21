@@ -1,0 +1,300 @@
+"""
+源扩引擎 v2：从 query_queue 消费查询（防重复、防断流）
+
+每次默认取 6 条 pending：3 条终端垂类 + 3 条渠道（按 bucket_hint）。
+跑完立刻标 done + used_on + found_cnt，**老词绝不重复跑**。
+pending 剩不到 12 条时日志告警，提醒补词（`python tools/seed_queue.py` 重置，
+或手工 INSERT 新词）。
+
+用法：
+    python tools/harvest_tavily.py                 # 消费 6 条（3 终端 + 3 渠道）
+    python tools/harvest_tavily.py --dry-run       # 只跑不记账（自测用）
+    python tools/harvest_tavily.py --term 5 --chan 1
+    python tools/harvest_tavily.py --queue-status  # 只看队列状态
+    python tools/harvest_tavily.py --source kit_shop   # 旧接口（不走队列）
+"""
+import argparse
+import json
+import re
+import sqlite3
+import sys
+import time
+import urllib.request
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DB = ROOT / "02-线索" / "leads.db"
+CFG = ROOT / "tools" / "sources.json"
+MODE_FILE = ROOT / "tools" / "mode.json"
+LOW_WATERMARK = 12
+
+
+def load_mode(path=None, active=None):
+    """读 mode.json 的 active_mode；harvest 参数从 mode.json 取（命令行传参仍覆盖）。"""
+    p = Path(path) if path else MODE_FILE
+    d = json.loads(p.read_text(encoding="utf-8"))
+    name = active or d.get("active_mode") or "fill"
+    modes = d.get("modes") or {}
+    if name not in modes:
+        raise SystemExit(f"❌ mode.json 没有 active_mode={name!r}")
+    return name, modes[name]
+
+
+_HARVEST0 = load_mode()[1].get("harvest", {})
+LOW_WATERMARK = int(_HARVEST0.get("low_watermark", LOW_WATERMARK))
+
+
+def keys():
+    """Tavily keys：config.yaml 的 tavily 主 key + .env 里 TAVILY_API_KEY / _2 / _3 …
+    （2026-12-16 晚：新增两把 Researcher 1000 credits/月 的 key，撞额度自动换下一把）"""
+    out = []
+    cfg = Path.home() / "AppData/Local/hermes/config.yaml"
+    if cfg.exists():
+        m = re.search(r"tavily:\s*(tvly-\S+)",
+                      cfg.read_text(encoding="utf-8", errors="ignore"))
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    env = ROOT / ".env"
+    if env.exists():
+        for line in env.read_text(encoding="utf-8").splitlines():
+            if line.startswith("TAVILY_API_KEY"):
+                k = line.split("=", 1)[1].strip()
+                if k and k not in out:
+                    out.append(k)
+    return out
+
+
+def tv(q, k, n=15):
+    body = json.dumps({"query": q, "max_results": n,
+                       "search_depth": "advanced"}).encode()
+    req = urllib.request.Request("https://api.tavily.com/search", data=body,
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer " + k}, method="POST")
+    with urllib.request.urlopen(req, timeout=45) as r:
+        return json.loads(r.read()).get("results", [])
+
+
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from doms import root_domain
+
+
+def dom_of(u):
+    d = re.sub(r"^https?://", "", u or "").split("/")[0].lower()
+    d = d.split("?")[0].split("#")[0]
+    return d[4:] if d.startswith("www.") else d
+
+
+def make_blocker(global_ex, extra):
+    pats = list(global_ex) + list(extra)
+
+    def blocked(d):
+        if not d or "." not in d:
+            return True
+        if re.search(r"\.(gov|edu|mil)$", d):
+            return True
+        if re.search(r"(myshopify|wixsite|squarespace|webflow\.io|godaddysites)", d):
+            return True
+        if re.search(r"(wiki|directory|market|research|report|insight|statista|"
+                     r"limbmatch|dataintelo|verif)", d):
+            return True
+        if re.search(r"(cnet|bbc\.|cnn\.|forbes|makezine|baike\.|backerkit|backerrock|"
+                     r"forum|mikekalil|iijiij|bluebird-electric|3dprint|all3dp|"
+                     r"robohub|thingiverse|open-electronics|massrobotics|hackster)", d):
+            return True
+        parts = d.split(".")
+        base = parts[-2] if len(parts) >= 2 else d
+        return any(x in d or x == base for x in pats)
+    return blocked
+
+
+def queue_status(con):
+    for r in con.execute("SELECT bucket_hint,status,COUNT(*) FROM query_queue "
+                         "GROUP BY bucket_hint,status ORDER BY 1,2"):
+        print(f"  {r[0]:<10}{r[1]:<10}{r[2]}")
+    n = con.execute("SELECT COUNT(*) FROM query_queue WHERE status='pending'").fetchone()[0]
+    days = n / 12
+    tail = ("  ⚠ 低于水位 " + str(LOW_WATERMARK) + "，请补词" if n < LOW_WATERMARK else "")
+    print(f"  pending 合计：{n} 条 → 约 {days:.1f} 天（每天 12 条）{tail}")
+
+
+def take(con, n_term, n_chan):
+    term = list(con.execute(
+        "SELECT * FROM query_queue WHERE status='pending' AND bucket_hint='terminal' "
+        "ORDER BY id LIMIT ?", (n_term,)))
+    chan = list(con.execute(
+        "SELECT * FROM query_queue WHERE status='pending' AND bucket_hint='channel' "
+        "ORDER BY id LIMIT ?", (n_chan,)))
+    return term + chan
+
+
+def main():
+    global LOW_WATERMARK
+    _mode_name, _mode = load_mode()
+    _harvest = _mode.get("harvest", {})
+    LOW_WATERMARK = int(_harvest.get("low_watermark", 12))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--term", type=int, default=int(_harvest.get("term", 3)), help="本次消费的终端查询数")
+    ap.add_argument("--chan", type=int, default=int(_harvest.get("chan", 3)), help="本次消费的渠道查询数")
+    ap.add_argument("--dry-run", action="store_true", help="不写库、不标记队列")
+    ap.add_argument("--queue-status", action="store_true")
+    ap.add_argument("--source", default="", help="旧接口：直接跑 sources.json 里的源")
+    a = ap.parse_args()
+
+    cfg = json.loads(CFG.read_text(encoding="utf-8"))
+    con = sqlite3.connect(DB, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("""CREATE TABLE IF NOT EXISTS query_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tree_node_id TEXT NOT NULL, bucket_hint TEXT NOT NULL,
+        query TEXT NOT NULL UNIQUE, status TEXT DEFAULT 'pending',
+        used_on TEXT, found_cnt INTEGER DEFAULT 0,
+        created_on TEXT DEFAULT (date('now')))""")
+
+    if a.queue_status:
+        print("query_queue 状态：")
+        queue_status(con)
+        con.close()
+        return 0
+
+    ks = keys()
+    if not ks:
+        print("❌ 缺 Tavily key")
+        return 2
+    ki = 0
+
+    # 取查询：队列模式 或 旧 --source 模式
+    if a.source:
+        src = next((s for s in cfg["sources"] if s["id"] == a.source), None)
+        if not src:
+            print(f"❌ 未知 source：{a.source}")
+            con.close()
+            return 1
+        tasks = [{"id": None, "query": q,
+                  "tree_node_id": f"{src['tree']}/{src['node']}",
+                  "bucket_hint": "channel" if src["tree"] == "geo" else "terminal",
+                  "exclude_extra": src.get("exclude_extra", [])}
+                 for q in src["queries"]]
+    else:
+        tasks = [{"id": r["id"], "query": r["query"],
+                  "tree_node_id": r["tree_node_id"],
+                  "bucket_hint": r["bucket_hint"], "exclude_extra": []}
+                 for r in take(con, a.term, a.chan)]
+
+    if not tasks:
+        print("⛔ 队列里没有 pending 查询，请补词（python tools/seed_queue.py 重置）")
+        con.close()
+        return 1
+
+    # 2026-12-14：改为**主域归一**查重（原来按原始字符串比，www./shop./en. 变体漏网）
+    known = set()
+    root2id = {}
+    for cid, rd, dom in con.execute(
+            "SELECT id, COALESCE(root_domain,''), COALESCE(domain,'') FROM candidates"):
+        r = rd or root_domain(dom)
+        if r:
+            known.add(r)
+            root2id.setdefault(r, cid)
+    for (d,) in con.execute("SELECT LOWER(COALESCE(domain,'')) FROM leads"):
+        if d:
+            known.add(root_domain(d))
+
+    print(f"本次消费 {len(tasks)} 条查询（终端 {sum(t['bucket_hint']=='terminal' for t in tasks)}"
+          f" + 渠道 {sum(t['bucket_hint']=='channel' for t in tasks)}）\n")
+
+    total_new = 0
+    cross = 0            # 跨树双命中（补打标签）计数
+    for t in tasks:
+        blocked = make_blocker(cfg["global_exclude"], t.get("exclude_extra") or [])
+        tag = f"[{t['bucket_hint'][:4]}]{t['tree_node_id']}"
+        res = None
+        for _try in range(len(ks)):
+            try:
+                res = tv(t["query"], ks[ki])
+                break
+            except Exception as e:
+                if getattr(e, "code", None) in (401, 403, 429, 432, 433) and _try + 1 < len(ks):
+                    ki = (ki + 1) % len(ks)
+                    print(f"  ⚠ key 受限（HTTP {e.code}），换下一把重试")
+                    continue
+                print(f"  ✗ {tag} {t['query'][:44]} → {type(e).__name__}")
+                break
+        if res is None:
+            continue
+        found = {}
+        hit = blk = kn = 0
+        for r in res:
+            d = dom_of(r.get("url"))
+            hit += 1
+            if blocked(d):
+                blk += 1
+                continue
+            rd = root_domain(d)
+            if rd in known:
+                # 不再直接丢弃：同一家公司被另一棵树搜到，是「双命中」强信号，
+                # 记进 candidate_nodes，避免后跑的树枝在剪枝统计里被冤枉成 0 贡献。
+                kn += 1
+                cid = root2id.get(rd)
+                if cid and not a.dry_run:
+                    con.execute("""INSERT OR IGNORE INTO candidate_nodes
+                        (candidate_id, tree_node_id, query_id, hit_on)
+                        VALUES (?,?,?,?)""",
+                                (cid, t["tree_node_id"], t["id"], date.today().isoformat()))
+                    cross += 1
+                continue
+            rec = found.setdefault(d, {"urls": [], "title": ""})
+            rec["urls"].append(r.get("url"))
+            if not rec["title"]:
+                rec["title"] = (r.get("title") or "")[:70]
+        print(f"  {tag:<28}命中{hit:<3}拦{blk:<3}旧{kn:<3}→ 新域名 {len(found)}"
+              f"（跨树补标 {cross}）"
+              f"   {t['query'][:34]}")
+        for d, v in list(found.items())[:5]:
+            print(f"      {d:<34}{v['title'][:44]}")
+
+        total_new += len(found)
+
+        if not a.dry_run:
+            for d, v in found.items():
+                cur = con.execute("""INSERT OR IGNORE INTO candidates
+                    (source,handle,repo,name,domain,website,company,location,gh_email,
+                     bio,stars,status,found_on,fetched,emails,servo_hits,
+                     contact_url,tree_node_id,bucket,root_domain)
+                    VALUES ('tavily',?,'',?,?,?,'','','',?,0,'new',?,0,'',0,?,?, 'unknown',?)""",
+                            (d, d.split(".")[0].capitalize(), d, "https://" + d,
+                             f"queue:{t['tree_node_id']}", date.today().isoformat(),
+                             v["urls"][0], t["tree_node_id"], root_domain(d)))
+                if cur.rowcount and cur.lastrowid:
+                    root2id[root_domain(d)] = cur.lastrowid
+                    con.execute("""INSERT OR IGNORE INTO candidate_nodes
+                        (candidate_id, tree_node_id, query_id, hit_on)
+                        VALUES (?,?,?,?)""",
+                                (cur.lastrowid, t["tree_node_id"], t["id"],
+                                 date.today().isoformat()))
+            if t["id"]:
+                con.execute("UPDATE query_queue SET status='done', used_on=?, found_cnt=? "
+                            "WHERE id=?", (date.today().isoformat(), len(found), t["id"]))
+            con.commit()
+            known |= {root_domain(d) for d in found}
+        time.sleep(1.2)
+
+    print(f"\n合计新域名 {total_new}" + ("（dry-run，未写库）" if a.dry_run else "，已入库"))
+
+    if not a.dry_run:
+        left = con.execute("SELECT COUNT(*) FROM query_queue WHERE status='pending'").fetchone()[0]
+        print(f"队列剩余 pending：{left}")
+        days = left / 12
+        if left < LOW_WATERMARK:
+            print(f"⚠ 队列水位告警：pending 仅剩 {left} 条（约 {days:.1f} 天）"
+                  f" < 水位线 {LOW_WATERMARK}，请补词！")
+            print("   补词方式：python tools/seed_queue.py（重置 60 条）或手工 INSERT 新查询")
+        else:
+            print(f"   续航估算：约 {days:.1f} 天（按每天 12 条）")
+    con.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

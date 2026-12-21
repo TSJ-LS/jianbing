@@ -1,0 +1,30 @@
+# 密钥与本地配置
+.env
+.env.*
+!.env.example
+config.yaml
+
+# 整个数据、背调、反馈与报告目录整体不进 Git
+02-线索/
+03-反馈/
+01-市场情报/
+04-报告/
+04-竞品/
+05-复盘/
+
+# 早期线索名单含联系人邮箱 → 不进 Git
+00-方案/01-线索名单-P0-v1.csv
+
+# 其他敏感与生成物
+*客户卡*.xlsx
+*_outreach_*.json
+_activity.jsonl
+*.db
+*.db-*
+*.bak*
+*.pdf
+*.lock
+__pycache__/
+*.pyc
+.workbuddy/
+scratch/

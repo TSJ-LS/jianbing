@@ -1,0 +1,447 @@
+"""
+
+三桶分流器：把候选分成「终端高潜 / 渠道挂起 / 硬剔除」
+
+
+
+设计原则（2026-12-11 两轮评审后定）：
+
+  - 禁止裸词匹配。`closed` 会误杀 "closed-loop servo"、`distributor` 会误杀
+
+    "Find a Distributor" 页面上的真实制造厂。一律用短语级规则。
+
+  - 三桶而不是两桶：真分销商有价值（渠道池），不能和「中国同行」「已停业」混一起删掉。
+
+  - 影视租赁棚 / 二手器材经纪**不进渠道池**：它们买成品拍片子，不采购舵机零部件。
+
+
+
+用法：
+
+    python tools/classify.py                # 全库重算，只打印统计
+
+    python tools/classify.py --write        # 落库（bucket / status）
+
+    python tools/classify.py --show channel_parked
+
+"""
+
+import argparse
+
+import re
+
+import sqlite3
+
+import sys
+
+from pathlib import Path
+
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+DB = ROOT / "02-线索" / "leads.db"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from country_norm import is_banned_location  # noqa: E402  2026-12-17
+
+
+
+# ── 硬剔除：不会成为客户，且永远不该回到池子 ─────────────────────────
+
+HARD = [
+
+    (r"officially\s+closed|ceased\s+operations|shut(?:ting)?\s+down|"
+
+     r"no\s+longer\s+in\s+operation|out\s+of\s+business|closed\s+as\s+of|"
+
+     r"company\s+(?:has\s+)?dissolved", "已停业"),
+
+    # 只拦「舵机原厂」。卖舵机的分销/零售属于渠道池 —— 2026-12-11 评估修正：
+
+    # 原规则会把 geo/* 37 家欧洲真分销商全部误杀成同行
+
+    (r"servo\s+(?:manufacturer|factory|maker)|(?:manufacturer|factory)\s+of\s+servos?|"
+
+     r"we\s+(?:manufacture|produce|make)\s+servos?", "舵机原厂（同行）"),
+
+    # ITAR / 军警执法敏感（合规风险）+ 产品原理常不匹配（大型陀螺稳定云台=直驱力矩电机，不是舵机）—— 2026-12-16
+    (r"\bitar\b|gyro[\s-]?stabiliz|law\s+enforcement", "ITAR/军警执法敏感（合规风险）"),
+
+    # 2026-12-21：工业电动夹爪/工业总线/丝杠方案 — 裸 BLDC+导轨或 IO-Link/EtherCAT 不是舵机终端
+    (r"servo[-\s]?electric\s+gripper|cobot\s+gripper|\bio[-\s]?link\b|profinet|"
+     r"ethercat|ball\s*screw", "工业夹爪/工业总线方案（非舵机）"),
+
+    (r"(?:alibaba|alibaba\.com|1688\.com|made-in-china)", "中国 B2B 平台"),
+
+    (r"(?:magazine|newsletter|publication|media\s+outlet)", "媒体/杂志"),
+
+    # .com 绕过 cn/hk 后缀过滤的中国厂商：城市名（拼音与中文都抓）
+
+    (r"(shijiazhuang|shenzhen|dongguan|guangzhou|ningbo|suzhou|hangzhou|"
+
+     r"changzhou|wenzhou|yiwu|xiamen|qingdao|tianjin|kunshan|zigong|foshan|"
+
+     r"石家庄|深圳|东莞|广州|宁波|苏州|杭州|常州|温州|义乌|厦门|青岛|天津|昆山|自贡|佛山)",
+
+     "中国厂商（城市名）"),
+
+    (r"china[\s\S]{0,60}?(?:manufacturer|factory|supplier|exporter|co\.,?\s*ltd)",
+
+     "中国原厂（自述 China Manufacturer）"),
+
+    (r"(xiaoman\.cn|@sen\.xiaoman|chinainfo|topeasychina|trade-?manager|"
+
+     r"@qq\.com|@163\.com|@126\.com|@sina\.com)", "中国外贸 CRM 线索池"),
+
+    # 展会/论坛/专利库/加工服务商：都不是买家（实测 engineeringdesignshow / patsnap / yijin）
+    (r"(trade\s*show|exhibition|design\s*show|expo(?![a-z])|conference\s+and\s+exhibition|"
+     r"patent\s+(?:data|database|search)|intellectual\s+property\s+platform)",
+     "展会/专利库"),
+    (r"(cnc\s+machining|machining\s+service|sheet\s+metal\s+fabrication|"
+     r"injection\s+molding\s+service|rapid\s+prototyping\s+service|contract\s+manufactur)",
+     "加工服务商"),
+    # 影视租赁棚 / 二手器材经纪：买成品拍片子，不采购舵机零部件
+
+    (r"camera\s+rental|motion\s+control\s+(?:hire|rental)|rent\s+a\s+motion\s+control|"
+
+     r"used\s+broadcast|buying\s+and\s+selling\s+new\s+and\s+used|"
+
+     r"equipment\s+broker|studio\s+rental", "影视租赁/二手器材经纪"),
+
+]
+
+
+
+# 中国大陆/香港：按域名后缀
+
+CN_TLD = re.compile(r"\.(cn|hk|tw|com\.cn|net\.cn)$", re.I)
+
+# 2026-12-17：硬拦截国（中国含港澳台同行 / 伊朗 / 朝鲜 / 俄罗斯）—— 域名后缀
+
+BANNED_TLD = re.compile(r"\.(ir|kp|ru|su)$", re.I)
+
+
+
+# ── 渠道挂起：可做，但不是终端买家（真分销商才进这里）────────────────
+
+CHANNEL = [
+
+    # 工业机器人整机/备件电商（实测 inRobots：ABB/FANUC 备件 4.5 万件）
+    (r"(robot\s+(?:spare\s*)?parts|spare\s+parts\s+for|teach\s+pendant|"
+     r"industrial\s+robot\s+parts)", "工业机器人备件渠道"),
+    # 卖舵机/机器人件的分销与零售 —— 渠道池成员，不硬剔
+
+    (r"(?:retailer|reseller|distributor)\s+of\s+servos?|"
+
+     r"we\s+(?:sell|stock|distribute)\s+servos?|servo\s+(?:category|shop|store)|"
+
+     r"servomoteurs?|servi\s+savox", "舵机/件分销零售"),
+
+    # 分销身份（多语言）。不含 "find a distributor" / "become a dealer"：
+
+    # 那是制造厂招代理的话术，会把真终端误划进渠道
+
+    (r"distributor|dealer|reseller|retail|distributeur|distributore|"
+
+     r"händler|haendler|rivenditore|concessionnaire|分销|零售|代理|模型店|概念店", "分销/零售"),
+
+    # 本地模型/创客店（德法意本地词，实测 geo/* 抓到的就是这类）
+
+    (r"modellbau|bausatz|modellismo|modélisme|modellismo dinamico|"
+
+     r"hobby shop|rc shop|robot kit shop", "本地模型/创客店"),
+
+    (r"consultanc|consulting|integrator", "咨询/集成商"),
+
+]
+
+# 强渠道信号（2026-12-17）：先于 TERMINAL 判 —— 否则「distributor of servo motors」
+# 会命中 TERMINAL 的 servo motor/drive 而被误放进终端池。
+CHANNEL_STRONG = re.compile(
+    r"(?:authorized|official|licensed|exclusive)\s+(?:distributor|dealer|reseller|partner)|"
+    r"(?:distributor|dealer|reseller|retailer)\s+of\s+(?:servos?|robots?|r/?c|hobby)|"
+    r"we\s+(?:are|sell|stock|distribute)\s+(?:an?\s+)?(?:distributor|dealer|servos?)\b|"
+    r"servo\s+(?:category|shop|store)|"
+    r"hobby\s+shop|rc\s+shop|robot\s+kit\s+(?:shop|store)", re.I)
+
+# 招代理话术（"Find a Distributor" / "Become a Dealer"）不是分销身份 —— 匹配 CHANNEL 前先剥掉
+RECRUIT_RE = re.compile(
+    r"\b(?:find|locate|become|search\s+for|looking\s+for|join|apply)\s+"
+    r"(?:an?\s+|your\s+|our\s+)?(?:nearest\s+|local\s+|new\s+|official\s+)?"
+    r"(?:distributor|dealer|reseller)s?\b", re.I)
+
+
+
+# ── 终端高潜：真的在造带舵机的东西 ────────────────────────────────
+
+TERMINAL = [
+
+    (r"robot\s+arm|robotic\s+arm|manipulator", "机械臂"),
+
+    (r"humanoid", "人形机器人"),
+
+    (r"quadruped|hexapod|legged|biped", "足式机器人"),
+
+    (r"gimbal|pan[\s-]?tilt|ptz", "云台/PTZ"),
+
+    (r"prosthetic|bionic|exoskeleton|orthosis", "假肢/外骨骼"),
+
+    (r"animatronic", "仿生展具"),
+
+    (r"(?:robot|rc|stem|steam|arduino|maker|diy|electronics)\s+kit|steam\s+education", "教育套件"),
+
+    (r"servo\s+(?:motor|drive)", "伺服电机"),
+    (r"制造商|仿生|套件商|自研", "终端（中文背调词）"),
+
+]
+
+
+
+
+
+def text_of(r):
+
+    parts = []
+
+    for k in ("name", "company", "title", "summary", "bio", "f_what",
+
+              "f_supplier", "note", "suppliers", "emails", "verified_email"):
+
+        v = r[k] if k in r.keys() else None
+
+        if v:
+            if k == "note":
+                v = re.sub(r"\s*\|\s*分流:[^|]*", "", str(v))
+            parts.append(str(v))
+
+    return " ".join(parts)
+
+
+
+
+
+def classify(r):
+
+    """返回 (bucket, status, reason)"""
+
+    dom = (r["domain"] or "").lower()
+
+    txt = text_of(r)
+
+    loc = (r["location"] if "location" in r.keys() else "") or ""
+
+    if is_banned_location(loc):
+
+        return "hard_reject", "rejected", f"硬拦截国（{loc}）"
+
+    if BANNED_TLD.search(dom):
+
+        return "hard_reject", "rejected", "硬拦截国域名（国家后缀）"
+
+    if re.search(r"伊朗|朝鲜|俄罗斯", txt):
+
+        return "hard_reject", "rejected", "硬拦截国（正文自述）"
+
+    if re.search(r"\b(?:based in|located in|headquarter(?:ed)? in)\s+"
+
+                 r"(?:iran|russia|north korea|china)\b", txt, re.I):
+
+        return "hard_reject", "rejected", "硬拦截国（正文自述）"
+
+
+
+    for pat, why in HARD:
+
+        if re.search(pat, txt, re.I):
+
+            return "hard_reject", "rejected", why
+
+    if CN_TLD.search(dom):
+
+        return "hard_reject", "rejected", "中国大陆/香港域名"
+
+    # 标题/正文里大写 CHINA 自报（区分大小写，避免误伤普通提及）：
+
+    # 实测 "Animatronic dinosaur AMODINO CHINA" 靠这条才拦得住
+
+    if re.search(r"(?<![A-Za-z])CHINA(?![A-Za-z])", txt):
+
+        return "hard_reject", "rejected", "中国厂商（大写 CHINA 自报）"
+
+
+
+    txt_ch = RECRUIT_RE.sub(" ", txt)
+
+    if CHANNEL_STRONG.search(txt_ch):
+
+        return "channel_parked", "channel_parked", "强渠道信号（授权经销/分销）"
+
+    for pat, why in TERMINAL:
+
+        if re.search(pat, txt, re.I):
+
+            return "terminal", "new", why
+
+    for pat, why in CHANNEL:
+
+        if re.search(pat, txt_ch, re.I):
+
+            return "channel_parked", "channel_parked", why
+
+    return "unknown", "new", ""
+
+
+
+
+
+def main():
+
+    ap = argparse.ArgumentParser()
+
+    ap.add_argument("--write", action="store_true")
+
+    ap.add_argument("--show", default="")
+
+    a = ap.parse_args()
+
+
+
+    con = sqlite3.connect(DB, timeout=30)
+
+    con.row_factory = sqlite3.Row
+
+
+
+    if a.show:
+
+        rows = list(con.execute(
+
+            "SELECT name,domain,bucket,tree_node_id,servo_hits,emails "
+
+            "FROM candidates WHERE bucket=? ORDER BY servo_hits DESC", (a.show,)))
+
+        print(f"bucket={a.show} 共 {len(rows)} 条\n")
+
+        for r in rows:
+
+            print(f"  {(r['domain'] or '')[:30]:<32}{(r['tree_node_id'] or '')[:22]:<24}"
+
+                  f"词{r['servo_hits']:<3}{(r['emails'] or '—')[:28]}")
+
+        con.close()
+
+        return 0
+
+
+
+    stats, updates = {}, []
+
+    for r in con.execute("SELECT * FROM candidates"):
+
+        if (r["status"] or "") == "parked_qdd":
+
+            continue          # 2026-12-17：手动隔离区（待关节电机）不参与硬拦截 / 不刷 bucket
+
+        bucket, status, why = classify(r)
+
+        stats[bucket] = stats.get(bucket, 0) + 1
+
+        need = (r["bucket"] or "") != bucket
+
+        # 2026-12-17：hard_reject 必须强制同步 status='rejected'，不留漏网行
+
+        if bucket == "hard_reject" and (r["status"] or "") != "rejected":
+
+            need = True
+
+        if need:
+
+            updates.append((bucket, status, why, r["id"]))
+
+
+
+    print("三桶分布：")
+
+    for k, v in sorted(stats.items(), key=lambda x: -x[1]):
+
+        print(f"  {k:<16}{v}")
+
+
+
+    if a.write:
+
+        n = 0
+
+        LOCKED = ("delivered", "rejected", "channel_parked")
+
+        for bucket, status, why, rid in updates:
+
+            cur = con.execute("SELECT status,bucket,note,f_what FROM candidates WHERE id=?",
+
+                              (rid,)).fetchone()
+
+            if not cur:
+
+                continue
+
+            locked = (cur["status"] in LOCKED
+                      or bool((cur["f_what"] or "").strip()))  # 已有手工背调/快筛结果的 f_what 行，不覆盖 bucket
+
+            if bucket == "hard_reject":
+
+                # 2026-12-17：硬剔除强制 rejected（含 locked 行），不留漏网行
+
+                new_status = "rejected"
+
+            else:
+
+                new_status = cur["status"] if locked else status
+
+            # 人工锁定的行，bucket 也不许被重跑刷掉（硬剔除外，它必须覆盖）
+
+            new_bucket = (cur["bucket"] or bucket) if (locked and bucket != "hard_reject") else bucket
+
+            if new_bucket == (cur["bucket"] or "") and new_status == (cur["status"] or ""):
+
+                continue      # 锁住的行写不进去 → 不刷 note、不计数（否则每次 --write note 无限变长）
+
+            con.execute("UPDATE candidates SET bucket=?, status=? WHERE id=?", 
+
+                        (new_bucket, new_status, rid))
+
+            suffix = f"分流:{why}" if why else ""
+
+            if suffix and suffix not in (cur["note"] or ""):
+
+                con.execute("UPDATE candidates SET note=COALESCE(note,'')||? WHERE id=?", 
+
+                            (f" | {suffix}", rid))
+
+            n += 1
+
+        con.commit()
+
+        print(f"\n落库 {n} 条")
+
+        for r in con.execute("SELECT bucket,COUNT(*) c FROM candidates GROUP BY bucket"):
+
+            print(f"  {r[0]:<16}{r[1]}")
+
+    else:
+
+        print("\n（未写库，加 --write 落库）")
+
+    con.close()
+
+    return 0
+
+
+
+
+
+if __name__ == "__main__":
+
+    sys.exit(main())
+

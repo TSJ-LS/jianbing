@@ -1,0 +1,653 @@
+"""
+邮箱搜寻器：用搜索引擎旁证补「官网只留表单」的洞 + 免费定人推导（--infer-dm）
+
+三条实测有效的免费路径（2026-12-11 验证，从 11 家卡死公司里救回 5 家）：
+
+  ① 深度子页      /contact /impressum /support /privacy —— 见 tools/deep_probe.py
+  ② 搜索引擎旁证  公司名/域名 + email → 命中 PDF 尾页、新闻稿、公司卡、展会名录
+                 实例：j-systems 的 kyle@j-systems.com 来自新闻稿 PDF 尾页（safe）
+  ③ 邮箱格式库    LeadIQ/Hunter 的公开格式页（"most common format is FLast@"）
+                 有了格式 + 官网团队页的真名，可推出个人邮箱（仍需 Reoon 验）
+    —— BAD 仍过滤德国律所模板域 it-recht-kanzlei / haendlerbund
+
+2026-12-17 升级：
+  · Tavily 三把 key 自动轮换（复用 harvest_tavily.keys()）
+  · 旁证检索追加 "@domain" (purchasing OR procurement OR engineering OR hardware OR founder)
+  · 新增 --infer-dm：0 Hunter 积分定决策人（Tavily site:linkedin.com/in + 官网 /about /team
+    /leadership /impressum；source='github' 先看公开 commit 作者同域邮箱）
+    Step B 欧洲姓名转写 + 只推 1 邮（有同域员工邮箱样本 → 反推格式；无样本 → <20 人 first@，其余 first.last@）
+    Step C 写 inferred_dm JSON 并把该邮置顶进 emails（保留原 sales@/info@ 在第 2 位；暂不写 f_contact）
+    —— 联动 verify_api：只有该邮最终 verified==valid/safe 才升级写 f_contact/f_contact_title
+
+用法：
+    python tools/email_hunt.py                    # 所有缺邮箱的高信号候选
+    python tools/email_hunt.py --domains a.com,b.com
+    python tools/email_hunt.py --list             # 只看已挖到的
+    python tools/email_hunt.py --infer-dm [--dry-run] [--domains ...]
+"""
+import argparse
+import json
+import re
+import sqlite3
+import sys
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DB = ROOT / "02-线索" / "leads.db"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harvest_tavily as ht          # noqa: E402  （keys() 三把 key 轮换）
+from country_norm import is_banned_location  # noqa: E402
+
+EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
+BAD = re.compile(r"(\.png|\.jpg|\.jpeg|\.gif|\.webp|\.svg|example\.|sentry|wixpress|"
+                 r"@2x|@domain\.com|yourdomain|noreply|no-reply|\.js$|\.css$|"
+                 r"@sentry|@wix|godaddy|cloudflare|it-recht-kanzlei\.de|haendlerbund\.de|e-recht24\.de|trustedshops\.de)", re.I)
+FORMAT = re.compile(r"(?:most common (?:email )?format is|email format)[^.]{0,60}?"
+                    r"([A-Za-z\[\]{}]{2,10}@[A-Za-z0-9\-]+\.[a-z]{2,})", re.I)
+
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
+GENERIC_LOCAL = {"info", "sales", "contact", "hello", "admin", "office", "mail", "support",
+                 "enquiries", "enquiry", "service", "services", "team", "marketing", "hr",
+                 "press", "media", "billing", "accounts", "export", "orders", "jobs", "careers",
+                 "noreply", "no-reply", "postmaster", "webmaster", "processing", "usa", "uk",
+                 "us", "eu", "reception", "frontdesk", "legal", "privacy", "dpo", "compliance",
+                 "news", "events", "partners", "partnership", "distributors", "dealer", "warranty",
+                 "returns", "technical", "engineering", "purchasing", "procurement", "sales.team"}
+
+
+def load_keys():
+    """Tavily keys（复用 harvest_tavily.keys() 的 config.yaml + .env 轮换源）"""
+    return ht.keys()
+
+
+def tv(q, key, n=6):
+    body = json.dumps({"query": q, "max_results": n, "search_depth": "basic",
+                       "include_answer": False}).encode()
+    req = urllib.request.Request("https://api.tavily.com/search", data=body,
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer " + key}, method="POST")
+    with urllib.request.urlopen(req, timeout=45) as r:
+        d = json.loads(r.read())
+    chunks = []
+    for x in d.get("results", []):
+        chunks.append(x.get("content", "") or "")
+        chunks.append(x.get("title", "") or "")
+        chunks.append(x.get("url", "") or "")
+    return "\n".join(chunks)
+
+
+def tv_rot(q, keys, n=6):
+    """多把 key 依次尝试，前一把抛错就换下一把"""
+    last = None
+    for k in keys or []:
+        try:
+            return tv(q, k, n)
+        except Exception as e:          # noqa: BLE001
+            last = e
+            time.sleep(0.5)
+            continue
+    raise last if last else RuntimeError("no tavily key")
+
+
+def fetch(url, timeout=15):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "ignore")
+
+
+def text_of(html):
+    t = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
+    t = re.sub(r"<[^>]+>", "\n", t)
+    t = t.replace("&nbsp;", " ").replace("&amp;", "&")
+    return "\n".join(x.strip() for x in t.splitlines() if x.strip())
+
+
+def hunt(dom, name, keys):
+    base = dom.replace("www.", "")
+    queries = [
+        f'"@{base}" email contact',
+        f'"{name}" contact email {base}',
+        f'"@{base}" (purchasing OR procurement OR engineering OR hardware OR founder)',
+    ]
+    found, fmt = set(), ""
+    for q in queries:
+        try:
+            txt = tv_rot(q, keys)
+        except Exception as e:          # noqa: BLE001
+            print(f"     查询失败 {type(e).__name__}")
+            continue
+        for e in EMAIL.findall(txt):
+            e = e.strip(".,;:()[]<>'\"")
+            if BAD.search(e):
+                continue
+            # 必须是该域自己的邮箱，不能靠前缀撞（实测 hauntbuy.com 撞出 hauntpay.com）
+            el = e.lower()
+            if el.endswith("@" + base) or el.endswith("." + base):
+                found.add(el)
+        m = FORMAT.search(txt)
+        if m and not fmt:
+            fmt = m.group(1)
+        time.sleep(1.0)
+    return sorted(found)[:6], fmt
+
+
+# ─────────────────────── 免费定人（--infer-dm）───────────────────────
+_GERMAN = {"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue"}
+_SPECIAL = {"ł": "l", "Ł": "l", "ø": "o", "Ø": "o", "đ": "d", "Đ": "d",
+            "æ": "ae", "Æ": "ae", "œ": "oe", "Œ": "oe", "þ": "th", "ð": "d"}
+
+
+def translit_parts(name):
+    """姓名转写：Paweł→pawel、François→francois、O'Brien→obrien、Müller→mueller"""
+    s = (name or "").strip()
+    for a, b in {**_GERMAN, **_SPECIAL}.items():
+        s = s.replace(a, b)
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.replace("’", "").replace("'", "")
+    s = re.sub(r"[^A-Za-z\s\-]", " ", s)
+    return [p.lower() for p in re.split(r"[\s\-]+", s) if p.strip(" -")]
+
+
+def pattern_from_sample(sample_emails):
+    """从同域员工邮箱样本反推格式（看两段式分隔符；单段 alpha = first；f.last = 首字母.姓）"""
+    for se in sample_emails or []:
+        if "@" not in se:
+            continue
+        loc = se.split("@")[0].strip().lower()
+        if not loc or loc in GENERIC_LOCAL:
+            continue
+        if re.fullmatch(r"[a-z]\.[a-z]+", loc):
+            return "{f}.{last}"
+        if re.fullmatch(r"[a-z]+\.[a-z]+", loc):
+            return "{first}.{last}"
+        if re.fullmatch(r"[a-z]+_[a-z]+", loc):
+            return "{first}_{last}"
+        if re.fullmatch(r"[a-z]+-[a-z]+", loc):
+            return "{first}-{last}"
+        if re.fullmatch(r"[a-z]+", loc) and len(loc) >= 3:
+            return "{first}"
+    return None
+
+
+def under_20(company_size, employees_count=None):
+    """是否 20 人以下（未知按否 → 默认 first.last@）"""
+    try:
+        if employees_count not in (None, ""):
+            return int(str(employees_count).strip()) < 20
+    except Exception:                   # noqa: BLE001
+        pass
+    s = str(company_size or "").strip().lower().replace("人", "")
+    m = re.fullmatch(r"(\d+)\s*[-~–—]\s*(\d+)", s)
+    if m:
+        return int(m.group(2)) < 20
+    m = re.fullmatch(r"(\d+)\s*\+", s)
+    if m:
+        return int(m.group(1)) < 20
+    m = re.fullmatch(r"(\d+)", s)
+    if m:
+        return int(m.group(1)) < 20
+    return False
+
+
+def guess_emails(name, domain, sample_emails=None, company_size=None, employees_count=None,
+                 allow_multi=False):
+    """推邮箱候选（有序、去重）。
+
+    · 有同域样本 → 反推格式，只推 1 个；
+    · 无样本 + allow_multi=True（key3 专撬具名决策人）→ 最多 3 种常见格式，
+      顺序：<20 人 first@ 先行，其余 first.last@ 先行，再 first@ / firstlast@；
+    · 无样本 + allow_multi=False → 只推 1 个（老口径）。
+    """
+    parts = translit_parts(name)
+    if not parts:
+        return []
+    first, last = parts[0], (parts[-1] if len(parts) > 1 else "")
+    fmt = pattern_from_sample(sample_emails)
+    fmts = []
+    if not last:
+        fmts = ["{first}"]          # 单字名：只出 first@，绝不拼 first.first@
+    elif fmt:
+        fmts = [fmt]
+    else:
+        if under_20(company_size, employees_count):
+            fmts = ["{first}", "{first}.{last}", "{f}.{last}", "{f}{last}"]
+        else:
+            fmts = ["{first}.{last}", "{first}", "{f}.{last}", "{f}{last}"]
+        if not allow_multi:
+            fmts = fmts[:1]
+    out = []
+    for f in fmts:
+        loc = f.format(first=first, last=last, f=first[:1])
+        addr = f"{loc}@{domain}" if loc else ""
+        if addr and addr not in out:
+            out.append(addr)
+    return out[:4]
+
+
+ROLE_RE = re.compile(
+    r"(purchasing|procurement|supply[\s-]?chain|hardware|mechatronic|founder|co-founder|"
+    r"chief technology|\bcto\b|chief executive|\bceo\b|owner|\bvp\b|head of engineering|"
+    r"engineering manager|technical director|operations director|\bdirector\b|\bhead of\b|"
+    # 欧陆法定公示头衔（2026-12-21）
+    r"gesch(?:ä|ae)ftsf(?:ü|ue)hrer|inhaber|vorstand|prokurist|"
+    r"pr(?:é|e)sident(?:e)?|g(?:é|e)rant(?:e)?|directeur\s+g(?:é|e)n(?:é|e)ral|"
+    r"amministratore(?:\s+delegato)?|titolare|legale\s+rappresentante|"
+    r"prezes|w(?:ł|l)a(?:ś|s)ciciel|cz(?:ł|l)onek\s+zarz(?:ą|a)du|"
+    r"dyrektor\s+zarz(?:ą|a)dzaj(?:ą|a)cy|representant\s+l(?:é|e)gal|gerente)", re.I)
+NAME_PART = r"[A-ZÀ-ÖØ-ÞĀ-ſ][^\W\d_’'.\-]+"
+NAME_RE = re.compile(r"%s(?:[\s\-]+%s){1,3}" % (NAME_PART, NAME_PART))
+BAD_NAME = re.compile(r"\b(privacy|policy|cookie|terms|contact|about|team|company|"
+                      r"linkedin|log in|sign up|learn more|read more|recent|activity|shared|"
+                      r"likes|comments|repost|posts|follow|followers|notifications|direct|definition|"
+                      r"procurement|purchasing|goods|materials|services|glossary|guide|tips|"
+                      r"examples|best|top|how|what|why|headline|profile|connections|message|send|view|meet|our|directors|board|management|leadership|executives|staff|senior|founder|co|cto|ceo|owner|seniority|liked|promoted|excited|share|software|developer|designer|partner|sales|marketing|operations|head|lead|leader|people|jobs|articles|experience|education|skills|engineer|engineers)\b", re.I)
+BAD_TITLE = re.compile(r"(recent|activity|shared|→|\U0001F4A1|\bvs\b|@|http|<|>)", re.I)
+
+
+def company_core(co):
+    """公司名核心词（去掉 Inc/LLC/Ltd/Co/Company 等法律后缀后取最长 token）"""
+    legal = {"inc", "llc", "ltd", "co", "company", "gmbh", "srl", "sas", "bv", "plc",
+             "corp", "corporation", "limited", "the"}
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", co or "") if w and w.lower() not in legal]
+    return max(words, key=len) if words else ""
+
+
+def _clean_title(t, company=""):
+    t = re.split(r"\s+[|–—]\s+|\s+-\s+", t.strip())[0].strip(" -–—|,")
+    if company and company.lower() in t.lower():
+        t = re.sub(re.escape(company), "", t, flags=re.I).strip(" -–—|,")
+    return t[:80]
+
+
+def extract_dm_from_text(text, company="", strict_company=False):
+    """从网页/LinkedIn 摘要文本提取 1 位决策人（name, title）；提不到返回 None
+
+    strict_company=True（Tavily 搜索结果用）：命中姓名/职位附近的窗口里必须出现公司核心词，
+    避免把无关公司的 LinkedIn 人物（如 Frencken）拼到目标公司头上。
+    """
+    if not text:
+        return None
+    core = company_core(company) if strict_company else ""
+
+    def _win_ok(start, end):
+        if not core:
+            return True
+        w = text[max(0, start - 100): end + 120].lower()
+        return core.lower() in w
+
+    cands = []
+    # ① Name - Title（同行）
+    for m in re.finditer(r"(%s)\s*[|–—\-:]\s*([^\n|]{3,90})" % NAME_RE.pattern, text):
+        nm = re.sub(r"\s+", " ", m.group(1)).strip()
+        title = m.group(2).strip()
+        if ROLE_RE.search(title) and not BAD_NAME.search(nm) and not BAD_TITLE.search(title) \
+                and _win_ok(m.start(), m.end()):
+            cands.append((nm, _clean_title(title, company)))
+    # ② Title - Name（同行，如 LinkedIn 标题 "Purchasing Manager - Jane Doe"）
+    for m in re.finditer(r"([A-Za-z/& ]{4,45})\s*[|–—\-]\s*(%s)(?:\s*[-–—|]|$|\n)" % NAME_RE.pattern, text):
+        title = m.group(1).strip()
+        nm = re.sub(r"\s+", " ", m.group(2)).strip()
+        if ROLE_RE.search(title) and not BAD_NAME.search(nm) and not BAD_TITLE.search(title) \
+                and _win_ok(m.start(), m.end()):
+            cands.append((nm, _clean_title(title, company)))
+    # ③ 相邻两行：Name \n Title
+    lines = [re.sub(r"\s+", " ", x).strip() for x in text.splitlines() if x.strip()]
+    for idx, (a, b) in enumerate(zip(lines, lines[1:])):
+        if NAME_RE.fullmatch(a) and ROLE_RE.search(b) and len(b) <= 90 and not BAD_NAME.search(a) and not BAD_TITLE.search(b):
+            if core:
+                blk = " ".join(lines[max(0, idx - 2): idx + 3]).lower()
+                if core.lower() not in blk:
+                    continue
+            cands.append((a, _clean_title(b, company)))
+        # ④ Title \n Name（官网团队页常见：「Managing Director」「Stephen Mckay」）
+        if ROLE_RE.search(a) and len(a) <= 90 and NAME_RE.fullmatch(b) \
+                and not BAD_NAME.search(b) and not BAD_TITLE.search(a):
+            if core:
+                blk = " ".join(lines[max(0, idx - 2): idx + 3]).lower()
+                if core.lower() not in blk:
+                    continue
+            cands.append((b, _clean_title(a, company)))
+    if not cands:
+        return None
+    # 去重 + 优先级：purchasing/procurement/supply chain/hardware/mechatronics/founder/cto 优先
+    seen, pick = set(), None
+    for nm, title in cands:
+        key = nm.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        cur = {"name": nm, "title": title}
+        if pick is None:
+            pick = cur
+        if re.search(r"(purchasing|procurement|supply[\s-]?chain|hardware|mechatronic|"
+                     r"founder|chief technology|\bcto\b)", title, re.I):
+            pick = cur
+            break
+    return pick
+
+
+def github_dm(row):
+    """source='github'：看公开 commit 作者里有没有同域邮箱"""
+    repo = (row["repo"] or "").strip()
+    dom = (row["domain"] or "").strip().lower()
+    if not repo or not dom:
+        return None
+    url = f"https://api.github.com/repos/{repo}/commits?per_page=50"
+    try:
+        req = urllib.request.Request(url, headers={**UA, "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            arr = json.loads(r.read())
+    except Exception:                   # noqa: BLE001
+        return None
+    for c in arr if isinstance(arr, list) else []:
+        au = ((c.get("commit") or {}).get("author") or {})
+        em = (au.get("email") or "").strip().lower()
+        nm = (au.get("name") or "").strip()
+        local = em.split("@")[0]
+        if em.endswith("@" + dom) and nm and not BAD.search(em) \
+                and local not in GENERIC_LOCAL \
+                and not re.search(r"(project|committee|team|bot|github|postmaster)", nm + " " + local, re.I):
+            return {"email": em, "name": nm, "title": "Contributor"}
+    return None
+
+
+def join_emails_fit(emails, limit):
+    """按完整地址拼接 CSV，保证不超过 limit 字符（绝不截断半个邮箱）。"""
+    kept = []
+    joined = ""
+    for raw in emails or []:
+        m = (raw or "").strip()
+        if not m:
+            continue
+        cand = (joined + "," + m) if joined else m
+        if len(cand) > limit:
+            break
+        kept.append(m)
+        joined = cand
+    return joined
+
+
+def _norm_company(s):
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
+    for x in ("gmbh", "sas", "sarl", "srl", "ltd", "inc", "llc", "co", "company", "limited"):
+        s = re.sub(r"\b%s\b" % re.escape(x), " ", s)
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def french_company_dm(dom, company):
+    """法国政府免 Key 开放 API（2026-12-21）：按公司名查 dirigeants。
+    只做确认匹配的 fallback；超时/无结果/公司名不匹配一律返回 None（不抛错）。"""
+    co = (company or "").strip()
+    if not co or len(co) < 3:
+        return None
+    try:
+        url = "https://recherche-entreprises.api.gouv.fr/search?" + urllib.parse.urlencode(
+            {"q": co, "page": 1, "per_page": 5})
+        raw = fetch(url, timeout=12)
+        data = json.loads(raw)
+    except Exception as e:               # noqa: BLE001
+        print(f"  · 法国 API 查询失败：{type(e).__name__}", file=sys.stderr)
+        return None
+    target = _norm_company(co)
+    for res in (data.get("results") or [])[:5]:
+        nm = _norm_company(res.get("nom") or res.get("nom_complet")
+                           or res.get("nom_raison_sociale") or "")
+        if not nm or (target and target not in nm and nm not in target):
+            continue
+        for p in (res.get("dirigeants") or []):
+            nom = (p.get("nom") or "").strip()
+            pre = (p.get("prenoms") or "").strip()
+            if not nom and not pre:
+                continue
+            name = ("%s %s" % (pre, nom)).strip()
+            title = (p.get("qualite") or "").strip() or "Dirigeant"
+            return {"name": name, "title": title}
+    return None
+
+
+def infer_dm_one(row, keys):
+    """Step A：0 Hunter 积分找 1 位决策人（返回 dict{name,title,email?} 或 None）"""
+    dom = (row["domain"] or "").strip().lower().replace("www.", "")
+    co = (row["name"] or row["company"] or dom.split(".")[0]).strip()
+    if dom.endswith(".fr") or "法国" in (row["location"] if "location" in row.keys() else ""):
+        dm = french_company_dm(dom, co)
+        if dm:
+            return dm
+    if (row["source"] or "") == "github":
+        dm = github_dm(row)
+        if dm:
+            return dm
+    best = None
+    for path in ("/about", "/about-us", "/team", "/leadership", "/impressum",
+                 "/company", "/ueber-uns", "/kontakt", "/mentions-legales",
+                 "/qui-sommes-nous", "/chi-siamo", "/o-nas"):
+        try:
+            html = fetch("https://" + dom.rstrip("/") + path, timeout=12)
+        except Exception:               # noqa: BLE001
+            continue
+        dm = extract_dm_from_text(text_of(html), co)
+        if dm:
+            best = dm
+            if re.search(r"(purchasing|procurement|supply[\s-]?chain|founder|cto)", dm["title"], re.I):
+                break
+    if best:
+        return best
+    # Tavily 定向 LinkedIn
+    q = (f'site:linkedin.com/in "{co}" (purchasing OR procurement OR "supply chain" '
+         f'OR hardware OR mechatronics OR founder OR CTO)')
+    try:
+        txt = tv_rot(q, keys)
+    except Exception:                   # noqa: BLE001
+        return None
+    dm = extract_dm_from_text(txt, co, strict_company=True)
+    if dm:
+        return dm
+    return None
+
+
+def select_pool(con, limit=20):
+    """email_hunt 默认候选池（2026-12-18）：bucket + f_what + 无邮箱 + 未验证为准入，
+    terminal 优先；不再用 servo_hits>=1 挡已过筛终端。"""
+    return con.execute("""
+        SELECT domain,company,name,verify_status FROM candidates
+        WHERE status NOT IN ('rejected','parked_qdd') AND domain<>''
+          AND COALESCE(bucket,'') IN ('terminal','channel_parked')
+          AND COALESCE(f_what,'')<>''           -- 先背调后挖邮箱
+          AND COALESCE(emails,'')=''
+          AND COALESCE(verified_on,'')=''
+        ORDER BY CASE COALESCE(bucket,'') WHEN 'terminal' THEN 0 ELSE 1 END,
+                 COALESCE(servo_hits,0) DESC, id
+        LIMIT ?""", (limit,)).fetchall()
+
+
+def ensure_inferred_col(con):
+    cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    if "inferred_dm" not in cols:
+        con.execute("ALTER TABLE candidates ADD COLUMN inferred_dm TEXT")
+        con.commit()
+
+
+def _is_animatronics_row(r):
+    tree = ""
+    try:
+        tree = r["tree_node_id"] or ""
+    except Exception:
+        pass
+    if tree == "industry/animatronics":
+        return True
+    txt = " ".join(str(r[k] or "") for k in
+                   ("name", "company", "f_what", "f_hook", "f_pain", "industry_tags")
+                   if k in r.keys())
+    return bool(re.search(
+        r"animatronic|\bhaunt(?:ed|s)?\b|鬼屋|人偶|creature|\bpuppet(?:s)?\b|"
+        r"dark\s*ride|暗黑骑乘|橱窗|特效|道具|\bprop(?:s)?\b", txt, re.I))
+
+
+def select_infer_targets(con, upgrade=False):
+    if upgrade:
+        rows = con.execute("""
+            SELECT * FROM candidates
+            WHERE bucket='terminal' AND status NOT IN ('rejected','parked_qdd')
+              AND COALESCE(f_what,'')<>'' AND TRIM(COALESCE(location,''))<>''
+              AND COALESCE(domain,'')<>''
+              AND COALESCE(verify_status,'')='role_account'
+              AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
+              AND COALESCE(verify_note,'') NOT LIKE '%[upgrade]%'
+              AND COALESCE(f_contact,'')='' AND COALESCE(hunter_name,'')=''
+            ORDER BY COALESCE(servo_hits,0) DESC, id""").fetchall()
+    else:
+        rows = con.execute("""
+            SELECT * FROM candidates
+            WHERE bucket='terminal' AND status NOT IN ('rejected','parked_qdd')
+              AND COALESCE(f_what,'')<>'' AND TRIM(COALESCE(location,''))<>''
+              AND COALESCE(f_contact,'')='' AND COALESCE(hunter_name,'')=''
+              AND COALESCE(verify_status,'') NOT IN ('catch_all','catch_all_domain')
+              AND COALESCE(verified_on,'')=''
+              AND COALESCE(domain,'')<>''
+            ORDER BY COALESCE(servo_hits,0) DESC, id""").fetchall()
+    out = []
+    for r in rows:
+        loc = r["location"] or ""
+        if "加拿大" in loc or is_banned_location(loc):
+            continue
+        if upgrade and _is_animatronics_row(r):
+            continue
+        out.append(r)
+    return out
+
+
+def run_infer_dm(domains=None, dry_run=False, limit=0, upgrade=False):
+    con = sqlite3.connect(DB, timeout=30)
+    con.row_factory = sqlite3.Row
+    ensure_inferred_col(con)
+    keys = load_keys()
+    if not keys:
+        print("❌ 没有 Tavily key")
+        con.close()
+        return 2
+    rows = select_infer_targets(con, upgrade=upgrade)
+    if domains:
+        ds = {d.lower().replace("www.", "") for d in domains}
+        rows = [r for r in rows if (r["domain"] or "").lower().replace("www.", "") in ds]
+    if limit:
+        rows = rows[:limit]
+    print(f"【--{'upgrade-role' if upgrade else 'infer-dm'}】目标 {len(rows)} 家（dry-run={dry_run}）\n")
+    hit = 0
+    for r in rows:
+        dm = infer_dm_one(r, keys)
+        if not dm:
+            print(f"  · {r['name'][:24]:<26}{(r['domain'] or '')[:26]:<28}未找到决策人")
+            continue
+        name, title = (dm.get("name") or "").strip(), (dm.get("title") or "").strip()
+        dom = (r["domain"] or "").strip().lower()
+        email = (dm.get("email") or "").strip().lower()
+        cand_list = [email] if email else []
+        if not cand_list:
+            sample = [x.strip() for x in (r["emails"] or "").split(",") if x.strip()]
+            # 已拿到真名 + 非 catch_all 优质终端（trigger 已保证）→ 允许最多 4 种常见格式
+            cand_list = guess_emails(name, dom, sample, r["company_size"],
+                                     r["employees_count"], allow_multi=True)
+        if not name or not cand_list:
+            print(f"  · {r['name'][:24]:<26}{dom:<28}信息不全（name={name!r}）")
+            continue
+        hit += 1
+        email = cand_list[0]
+        payload = {"email": email, "emails": cand_list, "name": name, "title": title}
+        old_mails = [x.strip() for x in (r["emails"] or "").split(",") if x.strip()]
+        new_mails = list(cand_list) + [m for m in old_mails if m.lower() not in {c.lower() for c in cand_list}]
+        print(f"  ✅ {r['name'][:24]:<26}{dom:<28}{name} / {title or '—'} → {' | '.join(cand_list)}")
+        if not dry_run:
+            con.execute("UPDATE candidates SET inferred_dm=?, emails=? WHERE id=?",
+                        (json.dumps(payload, ensure_ascii=False),
+                         join_emails_fit(new_mails, 250), r["id"]))
+    if not dry_run:
+        con.commit()
+    print(f"\n命中 {hit}/{len(rows)} 家{'（dry-run 未写库）' if dry_run else ''}")
+    con.close()
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--domains", default="")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--infer-dm", action="store_true", help="免费定人（0 Hunter 积分）")
+    ap.add_argument("--upgrade-role", action="store_true",
+                    help="2026-12-21：对 role_account 的优质终端二次定人（写 inferred_dm，交给 verify_api --upgrade-role）")
+    ap.add_argument("--dry-run", action="store_true", help="配合 --infer-dm/--upgrade-role：只打印不写库")
+    ap.add_argument("--limit", type=int, default=0)
+    a = ap.parse_args()
+
+    if a.infer_dm or a.upgrade_role:
+        doms = [d.strip() for d in a.domains.split(",") if d.strip()] if a.domains else None
+        return run_infer_dm(domains=doms, dry_run=a.dry_run, limit=a.limit,
+                            upgrade=a.upgrade_role)
+
+    con = sqlite3.connect(DB, timeout=30)
+    con.row_factory = sqlite3.Row
+
+    if a.list:
+        rows = list(con.execute("""SELECT domain,company,emails
+                                   FROM candidates WHERE COALESCE(emails,'')<>''"""))
+        print(f"已挖到地址 {len(rows)} 家\n")
+        for r in rows:
+            print(f"  {r['domain']:<26}{(r['company'] or '')[:22]:<24}{r['emails']}")
+        con.close()
+        return 0
+
+    cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    if "email_format" not in cols:
+        con.execute("ALTER TABLE candidates ADD COLUMN email_format TEXT")
+        con.commit()
+
+    keys = load_keys()
+    if not keys:
+        print("❌ 没有 Tavily key")
+        con.close()
+        return 2
+
+    if a.domains:
+        doms = [(d.strip().lower(), "") for d in a.domains.split(",") if d.strip()]
+    else:
+        # 按需触发（2026-12-11 加）：只有 L1 首页 + L2 子页都没拿回
+        # 主表级邮箱（safe/valid/role_account）的高分域，才值得花 Tavily 配额。
+        # 否则每域 2 次查询 × 20+ 家/天 = 40+ 次/天，免费额度很快打穿。
+        doms = [(r["domain"], r["company"] or r["name"] or "")
+                for r in select_pool(con, limit=20)]
+
+    hit = 0
+    for dom, name in doms:
+        em, fmt = hunt(dom, name or dom.split(".")[0], keys)
+        if em:
+            hit += 1
+            # 格式库只在「非 catch_all 域」才有推断价值：通配域上按格式拼出来的
+            # 个人邮箱 Reoon 验不了真，盲发退信率高于官方公开的通用地址。
+            row = con.execute("SELECT COALESCE(verify_status,'') FROM candidates "
+                              "WHERE domain=?", (dom,)).fetchone()
+            vs = row[0] if row else ""
+            fmt_use = "" if vs == "catch_all" else fmt[:40]
+            if vs == "catch_all" and fmt:
+                print(f"     ⚠ {dom} 是 catch_all 域，格式「{fmt}」不作推断依据")
+            con.execute("UPDATE candidates SET emails=?, email_format=?, "
+                        "note=COALESCE(note,'')||' | email_hunt' WHERE domain=?",
+                        (join_emails_fit(em, 200), fmt_use, dom))
+            print(f"  ✅ {dom:<26}{','.join(em)[:60]}")
+            if fmt:
+                print(f"     {'':26}格式: {fmt}")
+        else:
+            print(f"  · {dom:<26}未找到")
+    con.commit()
+    print(f"\n{hit}/{len(doms)} 个域挖到地址（需再走 verify_api 验证）")
+    con.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

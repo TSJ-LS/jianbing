@@ -1,0 +1,3018 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BJ · 尖兵（Jianbing）自动化获客系统蓝图 · v2.6 全链路稳态封板版</title>
+  <style>
+    /* ==========================================================================
+       1. Design Tokens — Swiss Industrial Precision Light Theme (robotreal.cn)
+       ========================================================================== */
+    :root {
+      --bg-page: #F8F9FA;
+      --bg-card: #FFFFFF;
+      --bg-subtle: #F1F4F8;
+      --bg-dark: #14181F;
+
+      --border: #E2E6EC;
+      --border-strong: #CBD3DF;
+
+      --ink: #14181F;
+      --ink-secondary: #374151;
+      --muted: #5A6577;
+      --muted-light: #8490A3;
+
+      --blue: #1A56DB;
+      --blue-bg: #EFF6FF;
+      --blue-border: #BFDBFE;
+
+      --green: #15803D;
+      --green-bg: #F0FDF4;
+      --green-border: #BBF7D0;
+
+      --amber: #B45309;
+      --amber-bg: #FFFBEB;
+      --amber-border: #FDE68A;
+
+      --red: #B91C1C;
+      --red-bg: #FEF2F2;
+      --red-border: #FECACA;
+
+      --purple: #6D28D9;
+      --purple-bg: #F5F3FF;
+      --purple-border: #DDD6FE;
+
+      --slate: #475569;
+      --slate-bg: #F1F5F9;
+      --slate-border: #CBD5E1;
+
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+
+      --shadow-sm: 0 1px 2px rgba(20, 24, 31, 0.04);
+      --shadow-md: 0 10px 24px -10px rgba(20, 24, 31, 0.08);
+      --shadow-focus: 0 0 0 2px rgba(26, 86, 219, 0.24);
+
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background: var(--bg-page);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      min-height: 100vh;
+    }
+
+    .mono, code {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .num { font-variant-numeric: tabular-nums; }
+
+    code {
+      font-size: 0.85em;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--ink);
+    }
+
+    /* ==========================================================================
+       2. Sticky Topbar & 4-Tab Navigation
+       ========================================================================== */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: rgba(255, 255, 255, 0.96);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .container {
+      max-width: 1460px;
+      margin: 0 auto;
+      padding: 0 22px;
+    }
+
+    .topbar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 0;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-svg {
+      width: 40px;
+      height: 40px;
+      flex-shrink: 0;
+      display: block;
+    }
+
+    .brand-title {
+      font-size: 16.5px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .ver-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--blue-bg);
+      color: var(--blue);
+      border: 1px solid var(--blue-border);
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .btn-outline, .btn-solid {
+      appearance: none;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 13px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+    }
+
+    .btn-outline {
+      border: 1px solid var(--border-strong);
+      background: #FFFFFF;
+      color: var(--ink);
+    }
+
+    .btn-outline:hover {
+      border-color: var(--blue);
+      color: var(--blue);
+      background: var(--blue-bg);
+    }
+
+    .btn-solid {
+      border: 1px solid var(--bg-dark);
+      background: var(--bg-dark);
+      color: #FFFFFF;
+    }
+
+    .btn-solid:hover {
+      background: var(--blue);
+      border-color: var(--blue);
+    }
+
+    .nav-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      border-top: 1px solid var(--border);
+      padding-top: 4px;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .nav-tab {
+      appearance: none;
+      border: none;
+      background: transparent;
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 10px 16px;
+      cursor: pointer;
+      position: relative;
+      white-space: nowrap;
+      border-radius: 8px 8px 0 0;
+      transition: color 0.15s ease, background 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .nav-tab:hover {
+      color: var(--ink);
+      background: var(--bg-page);
+    }
+
+    .nav-tab.active {
+      color: var(--blue);
+    }
+
+    .nav-tab.active::after {
+      content: "";
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      bottom: 0;
+      height: 2.5px;
+      background: var(--blue);
+      border-radius: 2px 2px 0 0;
+    }
+
+    .tab-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      opacity: 0.78;
+    }
+
+    /* ==========================================================================
+       3. Shared Primitives & Layout Helpers
+       ========================================================================== */
+    .main-wrap {
+      padding: 22px 0 64px;
+      min-height: calc(100vh - 108px);
+    }
+
+    .view-panel {
+      display: none;
+      animation: fadeSlide 0.18s ease;
+    }
+
+    .view-panel.active {
+      display: block;
+    }
+
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .print-view-title {
+      display: none;
+      font-size: 18px;
+      font-weight: 800;
+      color: var(--ink);
+      border-bottom: 2px solid var(--ink);
+      padding-bottom: 6px;
+      margin-bottom: 16px;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+
+    .sec-title {
+      font-size: 15.5px;
+      font-weight: 700;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .sec-title .bar {
+      width: 3.5px;
+      height: 15px;
+      border-radius: 2px;
+      background: var(--blue);
+      display: inline-block;
+    }
+
+    .sec-sub {
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .pill-blue { background: var(--blue-bg); color: var(--blue); border: 1px solid var(--blue-border); }
+    .pill-green { background: var(--green-bg); color: var(--green); border: 1px solid var(--green-border); }
+    .pill-amber { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-border); }
+    .pill-red { background: var(--red-bg); color: var(--red); border: 1px solid var(--red-border); }
+    .pill-purple { background: var(--purple-bg); color: var(--purple); border: 1px solid var(--purple-border); }
+    .pill-slate { background: var(--slate-bg); color: var(--slate); border: 1px solid var(--slate-border); }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    /* ==========================================================================
+       4. VIEW 01: 系统总览与封板状态
+       ========================================================================== */
+    .freeze-banner {
+      background: var(--bg-dark);
+      color: #FFFFFF;
+      border-radius: var(--radius-lg);
+      padding: 24px 26px;
+      margin-bottom: 24px;
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 24px;
+      align-items: center;
+    }
+
+    .banner-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: #60A5FA;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .banner-title {
+      font-size: 20px;
+      font-weight: 700;
+      line-height: 1.35;
+      margin-bottom: 10px;
+    }
+
+    .banner-desc {
+      font-size: 13px;
+      color: #CBD5E1;
+      line-height: 1.65;
+    }
+
+    .banner-desc strong { color: #FFFFFF; }
+
+    .banner-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 14px;
+    }
+
+    .b-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #F1F5F9;
+    }
+
+    .banner-box {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+    }
+
+    .banner-box-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .banner-stats {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    .b-stat {
+      background: rgba(20, 24, 31, 0.65);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+
+    .b-stat-v {
+      font-family: var(--font-mono);
+      font-size: 17px;
+      font-weight: 800;
+      color: #FFFFFF;
+    }
+
+    .b-stat-l {
+      font-size: 11.5px;
+      color: #94A3B8;
+      margin-top: 2px;
+    }
+
+    /* 6 KPI Cards */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 26px;
+    }
+
+    .kpi-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .kpi-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .kpi-val {
+      font-size: 20px;
+      font-weight: 800;
+      color: var(--ink);
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .kpi-sub {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.52;
+    }
+
+    /* 5 Hardening Collapsible Cards */
+    .hardening-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 26px;
+    }
+
+    .h-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--blue);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      transition: all 0.15s ease;
+    }
+
+    .h-card.span-2 {
+      grid-column: 1 / -1;
+    }
+
+    .h-card:hover {
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .h-head {
+      width: 100%;
+      appearance: none;
+      border: none;
+      background: transparent;
+      padding: 13px 16px;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-family: inherit;
+    }
+
+    .h-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .h-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .h-arrow {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      color: var(--muted);
+      transition: transform 0.18s ease;
+    }
+
+    .h-card.open .h-arrow {
+      transform: rotate(180deg);
+      color: var(--blue);
+    }
+
+    .h-body {
+      display: none;
+      padding: 0 16px 14px;
+      border-top: 1px dashed var(--border);
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      line-height: 1.62;
+    }
+
+    .h-card.open .h-body {
+      display: block;
+    }
+
+    .h-line { margin-top: 8px; }
+    .h-line strong { color: var(--ink); }
+
+    /* Interactive 3-Item Freeze Watchlist */
+    .watch-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 18px 20px;
+      margin-bottom: 26px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .watch-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .watch-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-page);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .watch-item:hover {
+      border-color: var(--blue-border);
+      background: #FAFCFF;
+    }
+
+    .watch-item.checked {
+      background: var(--green-bg);
+      border-color: var(--green-border);
+    }
+
+    .watch-item.checked .watch-title {
+      text-decoration: line-through;
+      color: var(--green);
+    }
+
+    .watch-chk {
+      width: 18px;
+      height: 18px;
+      margin-top: 2px;
+      accent-color: var(--green);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .watch-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 3px;
+    }
+
+    .watch-desc {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    /* 5 Red Lines Matrix */
+    .redlines-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .redline-card {
+      background: var(--red-bg);
+      border: 1px solid var(--red-border);
+      border-radius: var(--radius-md);
+      padding: 13px 14px;
+    }
+
+    .rl-code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--red);
+      margin-bottom: 4px;
+    }
+
+    .rl-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 5px;
+    }
+
+    .rl-desc {
+      font-size: 11.5px;
+      color: #7F1D1D;
+      line-height: 1.5;
+    }
+
+    /* ==========================================================================
+       5. VIEW 02: 三树架构、多对多归因与螺旋扩树
+       ========================================================================== */
+    .principle-bar {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--blue);
+      border-radius: var(--radius-md);
+      padding: 14px 18px;
+      margin-bottom: 18px;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      line-height: 1.62;
+    }
+
+    .principle-bar strong { color: var(--ink); }
+
+    /* Data Model Upgrade Comparison */
+    .model-compare {
+      display: grid;
+      grid-template-columns: 1fr 1.35fr;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .mc-box {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 15px 17px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .mc-box.new {
+      border-color: var(--purple-border);
+      background: linear-gradient(180deg, #FFFFFF 0%, #FAF8FF 100%);
+    }
+
+    .mc-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .mc-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .schema-flow {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+
+    .schema-node {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 8px 11px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink);
+      line-height: 1.45;
+    }
+
+    .schema-node.purple {
+      background: var(--purple-bg);
+      border-color: var(--purple-border);
+      color: var(--purple);
+    }
+
+    .schema-arrow {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+
+    .mc-example {
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--bg-page);
+      border: 1px dashed var(--border-strong);
+      border-radius: 6px;
+      padding: 8px 10px;
+      line-height: 1.5;
+    }
+
+    /* Tree Toolbar & Workspace */
+    .tree-toolbar {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 11px 15px;
+      margin-bottom: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .chip-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+
+    .chip-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: #FFFFFF;
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+    }
+
+    .chip-btn:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-page);
+    }
+
+    .chip-btn.active {
+      background: var(--bg-dark);
+      color: #FFFFFF;
+      border-color: var(--bg-dark);
+    }
+
+    .tree-workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 65%) minmax(320px, 35%);
+      gap: 18px;
+      align-items: start;
+      margin-bottom: 24px;
+    }
+
+    .tree-canvas {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 18px 20px 22px;
+      background-image:
+        linear-gradient(to right, rgba(20, 24, 31, 0.024) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(20, 24, 31, 0.024) 1px, transparent 1px);
+      background-size: 26px 26px;
+    }
+
+    .tree-root {
+      background: var(--bg-dark);
+      color: #FFFFFF;
+      border-radius: var(--radius-md);
+      padding: 13px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+      border: 2px solid var(--bg-dark);
+      transition: border-color 0.15s ease;
+    }
+
+    .tree-root:hover, .tree-root.selected {
+      border-color: var(--blue);
+    }
+
+    .tree-trunks {
+      position: relative;
+      margin-left: 20px;
+      padding-left: 22px;
+      padding-top: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .tree-trunks::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 24px;
+      width: 2px;
+      background: var(--border-strong);
+    }
+
+    .trunk-block { position: relative; }
+
+    .trunk-block::before {
+      content: "";
+      position: absolute;
+      left: -22px;
+      top: 22px;
+      width: 22px;
+      height: 2px;
+      background: var(--border-strong);
+    }
+
+    .trunk-block.path-active::before { background: var(--blue); }
+
+    .trunk-head {
+      background: #FFFFFF;
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 11px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .trunk-head:hover { border-color: var(--border-strong); }
+    .trunk-head.selected {
+      border-color: var(--blue);
+      box-shadow: var(--shadow-focus);
+    }
+
+    .trunk-toggle {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-page);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .trunk-toggle:hover {
+      border-color: var(--blue);
+      color: var(--blue);
+    }
+
+    .trunk-children {
+      position: relative;
+      margin-left: 18px;
+      padding-left: 20px;
+      padding-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .trunk-block.collapsed .trunk-children { display: none; }
+
+    .trunk-children::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 20px;
+      width: 2px;
+      background: var(--border);
+    }
+
+    .leaf-wrap { position: relative; }
+
+    .leaf-wrap::before {
+      content: "";
+      position: absolute;
+      left: -20px;
+      top: 20px;
+      width: 20px;
+      height: 2px;
+      background: var(--border);
+    }
+
+    .leaf-wrap.path-active::before { background: var(--blue); }
+
+    .leaf-item {
+      background: #FFFFFF;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .leaf-item:hover {
+      border-color: var(--border-strong);
+      transform: translateX(2px);
+    }
+
+    .leaf-item.selected {
+      border-color: var(--blue);
+      background: var(--blue-bg);
+      box-shadow: var(--shadow-focus);
+    }
+
+    .leaf-item.dimmed {
+      opacity: 0.22;
+      filter: grayscale(0.9);
+    }
+
+    .leaf-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .leaf-code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--purple-bg);
+      border: 1px solid var(--purple-border);
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: var(--purple);
+    }
+
+    .leaf-item.selected .leaf-code {
+      background: var(--blue);
+      color: #FFFFFF;
+      border-color: var(--blue);
+    }
+
+    .leaf-name {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .leaf-stat {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .method-strip {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--blue);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+    }
+
+    /* Sticky Right Inspector */
+    .inspector-sticky {
+      position: sticky;
+      top: 116px;
+    }
+
+    .inspector-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-md);
+      overflow: hidden;
+    }
+
+    .ins-head {
+      padding: 15px 18px;
+      border-bottom: 1px solid var(--border);
+      background: #FAFBFD;
+    }
+
+    .ins-body {
+      padding: 16px 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      max-height: calc(100vh - 200px);
+      overflow-y: auto;
+    }
+
+    .ins-metrics {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .ins-metric {
+      background: var(--bg-page);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      text-align: center;
+    }
+
+    .ins-metric .v {
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .ins-metric .l {
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .ins-sec-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--muted-light);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 4px;
+    }
+
+    .ins-box {
+      background: var(--bg-page);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+    }
+
+    .ins-code {
+      background: var(--bg-dark);
+      color: #F8FAFC;
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+    }
+
+    .ins-strategy {
+      background: var(--blue-bg);
+      border: 1px solid var(--blue-border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    /* Spiral Expansion Flow */
+    .spiral-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 20px 22px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .ratio-bar {
+      display: flex;
+      height: 30px;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      margin-bottom: 14px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .ratio-80 {
+      width: 80%;
+      background: var(--bg-dark);
+      color: #FFFFFF;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .ratio-20 {
+      width: 20%;
+      background: var(--blue);
+      color: #FFFFFF;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .spiral-flow {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .sp-node {
+      background: var(--bg-page);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 13px;
+    }
+
+    .sp-node.accent {
+      background: var(--blue-bg);
+      border-color: var(--blue-border);
+    }
+
+    .sp-step {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--blue);
+      margin-bottom: 4px;
+    }
+
+    .sp-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    .sp-desc {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.48;
+    }
+
+    /* ==========================================================================
+       6. VIEW 03: 日更全链路、双轨门禁与额度调度
+       ========================================================================== */
+    .pipe-toolbar {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 12px 16px;
+      margin-bottom: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .seg-switch {
+      display: inline-flex;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px;
+    }
+
+    .seg-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .seg-btn.active {
+      background: #FFFFFF;
+      color: var(--ink);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .fate-banner {
+      display: none;
+      background: var(--blue-bg);
+      border: 1px solid var(--blue-border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    .fate-banner.visible { display: block; }
+
+    .pipe-workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 67%) minmax(310px, 33%);
+      gap: 18px;
+      align-items: start;
+      margin-bottom: 22px;
+    }
+
+    .layers-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .layer-group {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 13px 15px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .layer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+
+    .layer-tag {
+      font-family: var(--font-mono);
+      color: var(--blue);
+      margin-right: 6px;
+    }
+
+    .layer-nodes {
+      display: grid;
+      gap: 10px;
+    }
+
+    .cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+    .step-card {
+      background: var(--bg-page);
+      border: 1.5px solid var(--border);
+      border-radius: 9px;
+      padding: 11px 12px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    .step-card:hover {
+      border-color: var(--border-strong);
+      background: #FFFFFF;
+    }
+
+    .step-card.gate {
+      border-left: 4px solid var(--blue);
+      background: #FAFCFF;
+    }
+
+    .step-card.dual-channel {
+      border-left: 4px solid var(--green);
+      background: #F7FEF9;
+    }
+
+    .step-card.selected {
+      border-color: var(--blue);
+      background: var(--blue-bg);
+      box-shadow: var(--shadow-focus);
+    }
+
+    .step-card.highlighted {
+      border-color: var(--blue);
+      background: #F4F8FF;
+    }
+
+    .step-card.dimmed {
+      opacity: 0.22;
+      filter: grayscale(0.85);
+    }
+
+    .step-card.weekend-skip {
+      border-style: dashed;
+      background: var(--bg-subtle);
+      opacity: 0.55;
+    }
+
+    .step-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+
+    .step-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--blue);
+    }
+
+    .step-name {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    .step-desc {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.46;
+    }
+
+    .ops-grid {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 18px;
+    }
+
+    .cron-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .cron-item {
+      background: var(--bg-page);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 13px;
+      display: flex;
+      align-items: flex-start;
+      gap: 11px;
+    }
+
+    .cron-time {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--bg-dark);
+      color: #FFFFFF;
+      padding: 4px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .wal-note {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--green-bg);
+      border: 1px solid var(--green-border);
+      font-size: 12px;
+      color: var(--ink);
+    }
+
+    .quota-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .quota-box {
+      background: var(--bg-page);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+
+    .quota-row-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+
+    .progress-track {
+      height: 8px;
+      background: #E2E8F0;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-bottom: 6px;
+    }
+
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+    }
+
+    .quota-note {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    /* ==========================================================================
+       7. VIEW 04: 活水模块定稿与长期演进路线
+       ========================================================================== */
+    .lw-manifesto {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--blue);
+      border-radius: var(--radius-md);
+      padding: 16px 20px;
+      margin-bottom: 20px;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      line-height: 1.65;
+    }
+
+    .lw-manifesto strong { color: var(--ink); }
+
+    .goals-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    .goal-pill {
+      background: var(--bg-page);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+    }
+
+    .submodules-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+
+    .submod-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-top: 3.5px solid var(--bg-dark);
+      border-radius: var(--radius-md);
+      padding: 14px 14px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .submod-card.featured { border-top-color: var(--blue); }
+
+    .sm-code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--blue);
+    }
+
+    .sm-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .sm-desc {
+      font-size: 12px;
+      color: var(--ink-secondary);
+      line-height: 1.5;
+      flex: 1;
+    }
+
+    .sm-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      padding-top: 7px;
+      border-top: 1px dashed var(--border);
+    }
+
+    .guardrails-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+
+    .guard-card {
+      background: var(--amber-bg);
+      border: 1px solid var(--amber-border);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+    }
+
+    .guard-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--amber);
+      margin-bottom: 4px;
+    }
+
+    .guard-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    .guard-desc {
+      font-size: 11.5px;
+      color: #78350F;
+      line-height: 1.48;
+    }
+
+    .timeline-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .tl-btn {
+      appearance: none;
+      text-align: left;
+      font-family: inherit;
+      background: var(--bg-card);
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 14px 15px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    .tl-btn:hover { border-color: var(--border-strong); }
+    .tl-btn.active {
+      border-color: var(--blue);
+      background: var(--blue-bg);
+      box-shadow: var(--shadow-focus);
+    }
+
+    .tl-stage {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--blue);
+      margin-bottom: 4px;
+    }
+
+    .tl-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    .tl-time {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .tl-detail-panel {
+      background: var(--bg-dark);
+      color: #F8FAFC;
+      border-radius: var(--radius-lg);
+      padding: 20px 22px;
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 20px;
+      align-items: center;
+    }
+
+    .tl-detail-panel strong { color: #93C5FD; }
+
+    /* ==========================================================================
+       8. Responsive & Print / PDF Export Styles
+       ========================================================================== */
+    @media (max-width: 1140px) {
+      .freeze-banner, .model-compare, .tree-workspace, .pipe-workspace, .ops-grid, .tl-detail-panel {
+        grid-template-columns: 1fr;
+      }
+      .inspector-sticky { position: static; }
+      .ins-body { max-height: none; }
+      .redlines-grid, .submodules-grid, .spiral-flow {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .guardrails-grid, .timeline-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 720px) {
+      .kpi-grid, .hardening-grid, .redlines-grid, .spiral-flow, .cols-2, .cols-3, .goals-row, .submodules-grid, .guardrails-grid, .timeline-grid {
+        grid-template-columns: 1fr;
+      }
+      .h-card.span-2 { grid-column: auto; }
+      .tree-trunks { margin-left: 8px; padding-left: 14px; }
+      .trunk-children { margin-left: 8px; padding-left: 14px; }
+      .trunk-block::before, .leaf-wrap::before { left: -14px; width: 14px; }
+    }
+
+    @media print {
+      body {
+        background: #FFFFFF !important;
+        color: #000000 !important;
+      }
+      .topbar {
+        position: static !important;
+        border-bottom: 2px solid #000000;
+      }
+      .nav-tabs, .header-actions, .tree-toolbar, .pipe-toolbar {
+        display: none !important;
+      }
+      .main-wrap {
+        padding: 12px 0 !important;
+      }
+      .print-view-title {
+        display: block !important;
+      }
+      .view-panel {
+        display: block !important;
+        page-break-after: always;
+        margin-bottom: 28px;
+      }
+      .view-panel:last-child {
+        page-break-after: auto;
+      }
+      .h-body {
+        display: block !important;
+      }
+      .trunk-block.collapsed .trunk-children {
+        display: flex !important;
+      }
+      .card, .kpi-card, .h-card, .watch-card, .redline-card, .tree-canvas, .inspector-card, .layer-group, .submod-card, .guard-card {
+        box-shadow: none !important;
+        break-inside: avoid;
+      }
+      .inspector-sticky {
+        position: static !important;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ==================== STICKY TOPBAR ==================== -->
+  <header class="topbar">
+    <div class="container">
+      <div class="topbar-row">
+        <div class="brand">
+          <svg class="brand-svg" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="BJ Emblem">
+            <rect width="40" height="40" rx="10" fill="#14181F"></rect>
+            <rect x="0.75" y="0.75" width="38.5" height="38.5" rx="9.25" stroke="#2D3748" stroke-width="1.5"></rect>
+            <path d="M9 11H16.5C18.9853 11 21 13.0147 21 15.5C21 17.1 20.16 18.5 18.9 19.3C20.5 20.05 21.6 21.68 21.6 23.6C21.6 26.25 19.45 28.4 16.8 28.4H9V11Z" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round"></path>
+            <path d="M9 19.4H17.2" stroke="#FFFFFF" stroke-width="2"></path>
+            <path d="M29.5 11V24.2C29.5 26.63 27.53 28.6 25.1 28.6H23.5" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"></path>
+            <circle cx="29.5" cy="11" r="2.3" fill="#1A56DB"></circle>
+            <circle cx="23.5" cy="28.6" r="2" fill="#15803D"></circle>
+          </svg>
+          <div>
+            <div class="brand-title">
+              BJ · 尖兵自动化获客系统
+              <span class="ver-badge">v2.6 · 全链路稳态封板（2026-12-17 终版）</span>
+            </div>
+            <div class="brand-sub">深圳变界机器人（robotreal.cn）· 海外 B2B 舵机与定制执行器全链路获客与开发信蓝图</div>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <button class="btn-outline" onclick="downloadOfflineHtml()">下载离线 HTML</button>
+          <button class="btn-solid" onclick="window.print()">打印 / 导出 PDF</button>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="系统蓝图四视图切换">
+        <button class="nav-tab active" role="tab" data-tab="overview" onclick="switchTab('overview')">
+          <span class="tab-num">01</span> 系统总览与全链路封板
+        </button>
+        <button class="nav-tab" role="tab" data-tab="trees" onclick="switchTab('trees')">
+          <span class="tab-num">02</span> 三树架构、多对多归因与螺旋扩树
+        </button>
+        <button class="nav-tab" role="tab" data-tab="pipeline" onclick="switchTab('pipeline')">
+          <span class="tab-num">03</span> 六层管线、开发信引擎与三班调度
+        </button>
+        <button class="nav-tab" role="tab" data-tab="livingwater" onclick="switchTab('livingwater')">
+          <span class="tab-num">04</span> 活水模块、QDD 储备与演进路线
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN CONTENT ==================== -->
+  <main class="main-wrap">
+    <div class="container">
+
+      <!-- ====================================================================
+           VIEW 01: 01 系统总览与全链路封板
+           ==================================================================== -->
+      <section id="tab-overview" class="view-panel active">
+        <div class="print-view-title">01 系统总览与全链路封板</div>
+
+        <!-- Freeze Milestone Banner -->
+        <div class="freeze-banner">
+          <div>
+            <div class="banner-eyebrow">
+              <span class="dot" style="background:#3B82F6"></span>
+              MILESTONE · 2026-12-17 全链路加固 + 30 封实战弹药就绪 · 正式封板
+            </div>
+            <h1 class="banner-title">获客与开发信草稿双阶段封板，正式切入实战发信与归因期</h1>
+            <p class="banner-desc">
+              全链路已正式封板：<strong>12-15 / 12-16 / 12-17 共 30 封终版开发信</strong>全数通过硬质检并迁入 <code>Suzhi Ou &lt;suzhi@robotreal.cn&gt;</code> 草稿箱待发；全库 <strong>551 家</strong>（<code>candidate_nodes 597</code>），回归断言跃升至 <strong>228/228 全绿</strong>（活跃脚本精简至 <strong>45 个</strong>）；Reoon 扩至 <strong>3 Key = 60 条/天</strong>、GitHub 接入 Token <strong>5,000 次/时</strong>、上线 <strong>双水位线 + 6 行漏斗看板 + 5 关挑刺 + 三维度强选品 + 单 SKU ≤4 硬锁</strong>，全面转入实战发信与真实回复归因期。
+            </p>
+            <div class="banner-tags">
+              <span class="b-tag">30 封终版入 suzhi@ 草稿箱</span>
+              <span class="b-tag">test_invariants 228/228 全绿</span>
+              <span class="b-tag">Reoon 3 Key 60/天 · GH 5000/时</span>
+              <span class="b-tag">5 关挑刺 + 单 SKU≤4 + 风险词双拦</span>
+              <span class="b-tag">双水位线 + 6 行漏斗看板</span>
+            </div>
+          </div>
+
+          <div class="banner-box">
+            <div class="banner-box-head">
+              <span>全链路实战弹药库（2026-12-17 终版收盘）</span>
+              <span class="pill pill-green">已封板 · 进入点发实测</span>
+            </div>
+            <div class="banner-stats">
+              <div class="b-stat">
+                <div class="b-stat-v" style="color:#93C5FD;">30 封</div>
+                <div class="b-stat-l">suzhi@robotreal.cn 草稿箱就绪（12-15/16/17）</div>
+              </div>
+              <div class="b-stat">
+                <div class="b-stat-v" style="color:#86EFAC;">228 / 228</div>
+                <div class="b-stat-l">回归断言 + 45 活跃脚本 health_check 全绿</div>
+              </div>
+              <div class="b-stat">
+                <div class="b-stat-v">60 条/天</div>
+                <div class="b-stat-l">Reoon 3 Key 日额 + GitHub Token 5000/时</div>
+              </div>
+              <div class="b-stat">
+                <div class="b-stat-v">15 + 6 家</div>
+                <div class="b-stat-l">成品现货(6终+9渠)+6候补｜明早稳出 10 家｜毛坯 90 正常</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 6 Core Live KPI Cards -->
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="bar"></span>六大核心实况 KPI 看板</h2>
+          <span class="sec-sub">数据基准：2026-12-17 晚间封板实测（leads.db 551 家 · 228 断言全绿）</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">唯一主账与库存水位</span>
+              <span class="pill pill-green">551 家入库</span>
+            </div>
+            <div class="kpi-val">551 家 · 597 跨树标</div>
+            <div class="kpi-sub">锁死 <code>candidates + outreach_drafts</code> 唯一主账：<code>rejected 282 / new 136 / channel_parked 43 / enriched 41 / delivered 40 / parked_qdd 9</code>；12-17 终态：未筛毛坯池回落至 <strong>90 家</strong>（60–100 正常水位）；成品现货 15 家（6 终端 + 9 渠道）+ 6 候补，明早 12-18 稳出 10 家。</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">全链路硬门禁回归</span>
+              <span class="pill pill-green">228 / 228 全绿</span>
+            </div>
+            <div class="kpi-val">228 / 228 全绿</div>
+            <div class="kpi-sub">锁死 <code>risk_guard</code> 11 风险词、渠道 ≤4 + 欧美优先、<code>catch_all</code> 1 席优先终端、单 SKU ≤4、<code>hook_type</code> ≤3、<code>dispatch</code> 统一与 GitHub 限流快退。</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">二阶段开发信引擎</span>
+              <span class="pill pill-blue">Suzhi Ou 实弹</span>
+            </div>
+            <div class="kpi-val">30 封终版就绪</div>
+            <div class="kpi-sub">12-15/16/17 三批 30 封全迁 <code>suzhi@robotreal.cn</code>（30/30 通过质检、统一 <code>dispatch within 7 days</code> + 退订句）；12-17 单 SKU 最高 3、hook 最高 3。</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">产品底座与三维度选品</span>
+              <span class="pill pill-slate">权威源：站点仓</span>
+            </div>
+            <div class="kpi-val">242 款 · 3 维强配</div>
+            <div class="kpi-sub">删去根目录重复副本，直读站点仓 <code>products.json</code>；写信强校验「物理外形 × 通讯协议（PWM/TTL/RS485）× 整机售价带」，严禁给 $1k+ 机械臂推 $7 款；<code>parked_qdd</code> 存 9 家。</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">四大 API 额度与解堵</span>
+              <span class="pill pill-green">全线扩容</span>
+            </div>
+            <div class="kpi-val">Reoon 60/天 · GH 5000/时</div>
+            <div class="kpi-sub">Reoon 3 Key 各 20/天（需每天 09:00 前人工刷新网页重置，<code>instant 200</code> 锁死）；Tavily 3 Key 轮换；<code>GITHUB_TOKEN</code> 提速 83 倍；Hunter 429 暂停至 2027-01-11。</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">区域优先与 6 行看板</span>
+              <span class="pill pill-blue">欧美日澳优先</span>
+            </div>
+            <div class="kpi-val">渠道/验活双插队</div>
+            <div class="kpi-sub"><code>country_norm.py</code> + <code>ccTLD</code> 免费补国 61 条；<code>verify_api.region_rank</code> 同步接入 <code>daily_card</code>，确保欧美日澳英加瑞渠道稳排在印度之前；<code>query_queue</code> 剩 32 pending。</div>
+          </div>
+        </div>
+
+        <!-- 6 Hardening Collapsible Cards -->
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="bar"></span>v2.6 全链路稳态封板 6 大核心升级（点击展开/收起详情）</h2>
+          <span class="sec-sub">覆盖 12-15/16 二阶段上线 + 12-17 四重硬门禁、3 Reoon 扩额、GitHub Token 与仓库瘦身全收口</span>
+        </div>
+
+        <div class="hardening-grid">
+          <div class="h-card open">
+            <button class="h-head" onclick="toggleHCard(this)">
+              <div class="h-title-wrap">
+                <span class="pill pill-blue">升级 ①</span>
+                <span class="h-title">二阶段开发信引擎封板（Suzhi Ou + 30 封迁箱 + 归因）</span>
+              </div>
+              <span class="h-arrow">▾</span>
+            </button>
+            <div class="h-body">
+              <div class="h-line"><strong>统一新发件身份：</strong>全批切至 <code>Suzhi Ou &lt;suzhi@robotreal.cn&gt;</code>，12-15/16/17 三批 30 封草稿 100% 通过质检并幂等推入草稿箱（30 主题唯一），点发后 <code>--sync-sent</code> 自动回填 <code>sent_on</code>。</div>
+              <div class="h-line"><strong>硬路由与出口归因：</strong><code>outreach_route.py</code> 5 视角硬路由 + <code>risk_guard</code> 风险词阻断；<code>outreach_drafts</code> 落盘 <code>hook_type / sku_price_tag / gate_tag</code> 3 字段并同步写入 Excel 第 10 列。</div>
+            </div>
+          </div>
+
+          <div class="h-card open">
+            <button class="h-head" onclick="toggleHCard(this)">
+              <div class="h-title-wrap">
+                <span class="pill pill-purple">升级 ②</span>
+                <span class="h-title">五关挑刺 + 三维度强选品 + 单 SKU≤4 / hook≤3 硬锁</span>
+              </div>
+              <span class="h-arrow">▾</span>
+            </button>
+            <div class="h-body">
+              <div class="h-line"><strong>第 1 关物理尺度校核：</strong>08:15 挑刺由 4 关扩至 <strong>5 关</strong>，新增「物理外形/尺寸硬校核」（微舵 ≤25g vs 标准 40×20mm vs 半铝框防水）与「三维度强选品（外形/协议/售价带）+ 同行业不复用论证」。</div>
+              <div class="h-line"><strong>代码级防偷懒锁：</strong><code>outreach_push.py</code> 新增 <code>sku_quota_errors</code>（≤10 封批次单 SKU ≤4）、<code>hook_quota_errors</code>（单 <code>hook_type</code> ≤3）、统一 <code>dispatch within 7 days</code>（拦 <code>ship…within 7 days</code>）与 <code>require_private_label</code> 局部豁免；英国非欧盟严禁写 VAT。</div>
+            </div>
+          </div>
+
+          <div class="h-card">
+            <button class="h-head" onclick="toggleHCard(this)">
+              <div class="h-title-wrap">
+                <span class="pill pill-green">升级 ③</span>
+                <span class="h-title">双水位线调度 + 6 行漏斗看板 + 三班倒节拍</span>
+              </div>
+              <span class="h-arrow">▾</span>
+            </button>
+            <div class="h-body">
+              <div class="h-line"><strong>双水位线自平衡：</strong>07:00 / 13:00 写入硬水位线——<strong>未筛毛坯池 60–100</strong>（&lt;60 开采 / ≥100 停采）、<strong>干净待验池 40–60</strong>（3 倍日额、终端 ≥70%）；固定执行顺序 <code>enrich(含ccTLD) → classify → 双关细筛 → email_hunt --infer-dm → verify_api → 深背调</code>。</div>
+              <div class="h-line"><strong>6 行漏斗看板：</strong><code>verify_api.report()</code> 与 <code>gap_report.py</code> 统一输出 6 行实时水位（进池 / 毛坯 / 待验 / 验活与 3 Key 余额 / 现货库存 / 今日出卡），一眼定位瓶颈。</div>
+            </div>
+          </div>
+
+          <div class="h-card">
+            <button class="h-head" onclick="toggleHCard(this)">
+              <div class="h-title-wrap">
+                <span class="pill pill-blue">升级 ④</span>
+                <span class="h-title">防渠道漂移 + 风险词双拦 + 欧美日澳区域优先</span>
+              </div>
+              <span class="h-arrow">▾</span>
+            </button>
+            <div class="h-body">
+              <div class="h-line"><strong>出卡三重硬锁：</strong><code>daily_card.py</code> 焊死<strong>渠道单日硬上限 ≤4</strong>、<strong><code>catch_all</code> 单日 1 席优先终端</strong>；新建 <code>tools/risk_guard.py</code>（11 个风险词：未证实/待核/可能分包/轮驱/整机分销/租赁/二手等）挂入三选池 + <code>outreach_route</code> 双拦。</div>
+              <div class="h-line"><strong>欧美优先排序：</strong><code>country_norm.py</code> 先归一化再判禁运国（白俄罗斯不再误中俄罗斯）；<code>verify_api.region_rank</code> 同时用于验活插队与 <code>daily_card</code> 渠道排序，欧美日澳英加瑞稳排印度之前。</div>
+            </div>
+          </div>
+
+          <div class="h-card">
+            <button class="h-head" onclick="toggleHCard(this)">
+              <div class="h-title-wrap">
+                <span class="pill pill-green">升级 ⑤</span>
+                <span class="h-title">4 大 API 解堵扩额 + 免费定人 + GitHub Token 修复</span>
+              </div>
+              <span class="h-arrow">▾</span>
+            </button>
+            <div class="h-body">
+              <div class="h-line"><strong>验活与源采扩容：</strong>Reoon 扩至 <strong>3 Key = 60/天</strong>（<code>balance_log</code> 同步 3 Key）；<code>harvest_tavily</code> 3 Key 自动轮换 + 403 默认 <code>site:</code> 兜底；<code>harvest_daily.py</code> 接入 <code>GITHUB_TOKEN</code>（5,000/时）并修复 <code>X-RateLimit-Remaining==0</code> 快速优雅退出。</div>
+              <div class="h-line"><strong>Hunter 429 解堵 + 免费定人：</strong>暂停 <code>company_info.py</code> 至 2027-01-11，改由 <code>enrich --cc-tld</code> 免费补国 + <code>email_hunt.py --infer-dm</code>（官网+旁证+3 格式姓名转写，仅 <code>valid/safe</code> 晋升 <code>f_contact</code>）。</div>
+            </div>
+          </div>
+
+          <div class="h-card">
+            <button class="h-head" onclick="toggleHCard(this)">
+              <div class="h-title-wrap">
+                <span class="pill pill-amber">升级 ⑥</span>
+                <span class="h-title">OCR 47 项修缮 + 仓库瘦身归档 + QDD 储备池（9 家）</span>
+              </div>
+              <span class="h-arrow">▾</span>
+            </button>
+            <div class="h-body">
+              <div class="h-line"><strong>全面瘦身与排雷：</strong>剔除 NDAA 军工 <code>#477 Thrax</code>、轮驱 <code>Ozobot</code>、直驱云台 <code>Maverick</code>、纯乐高 <code>Neorobot</code>；删除根目录冗余副本与 <code>.env.bak</code>，11 个零引用旧脚本移 <code>tools/_archive/</code>（活跃脚本 56→45，保留 <code>status_map.py</code>），71 份旧备份归档至 <code>02-线索/_archive/</code>。</div>
+              <div class="h-line"><strong>二期 QDD 留种：</strong><code>parked_qdd</code> 状态已沉淀 <strong>9 家</strong>（<code>OpenARM / NEURA / Wandercraft / Humanoid / Perceptyne</code> 等），隔离当前舵机卡、静候达妙关节电机上线一键唤醒。</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Execution Watchlist (Interactive Checkboxes) -->
+        <div class="watch-card">
+          <div class="sec-head" style="margin-bottom:12px;">
+            <h2 class="sec-title"><span class="bar"></span>实战发信与新排班首周 · 4 项核心盯盘清单</h2>
+            <span class="pill pill-blue" id="watch-progress">已完成 0 / 4</span>
+          </div>
+          <div class="watch-list">
+            <label class="watch-item" onclick="updateWatchProgress()">
+              <input type="checkbox" class="watch-chk">
+              <div>
+                <div class="watch-title">盯盘 1：销售按节奏点发 30 封（12-15/16/17）+ <code>outreach_push.py --sync-sent</code> 回库</div>
+                <div class="watch-desc"><code>suzhi@robotreal.cn</code> 草稿箱 30 封终版已全部过硬质检，交销售分批点发；发完立即执行 <code>--sync-sent</code> 自动回填 <code>sent_on</code> 防重。</div>
+              </div>
+            </label>
+
+            <label class="watch-item" onclick="updateWatchProgress()">
+              <input type="checkbox" class="watch-chk">
+              <div>
+                <div class="watch-title">盯盘 2：每日 09:00 前人工刷新 3 个 Reoon 网页后台 + 09:00 抽检 12-18 新卡</div>
+                <div class="watch-desc">纯后台 cron 不触发免费额度重置，每天 09:00 前点开刷新 <code>key1/key2/key3</code> 解锁 60 条日额；抽检 12-18 满额 10 家新卡（6 终端含 <code>Kitronik / Eduino / Esperbionics / Acecore</code> + 4 欧美渠道含 <code>BABSCO Supply / Motioncontrolproducts</code>）。</div>
+              </div>
+            </label>
+
+            <label class="watch-item" onclick="updateWatchProgress()">
+              <input type="checkbox" class="watch-chk">
+              <div>
+                <div class="watch-title">盯盘 3：盯「6 行漏斗看板」毛坯消化进度 + 欧美 OOO 休假回复探针</div>
+                <div class="watch-desc">观察 13:00 班继续消化剩余 72 家 <code>unknown</code> 毛坯、把「干净待验池」蓄回 40–60（终端 ≥70%）；12-17 实测单日验活 53 条且 <code>invalid=0</code>；发信后 3–5 天盯退信率与欧美 OOO 休假自动回复。</div>
+              </div>
+            </label>
+
+            <label class="watch-item" onclick="updateWatchProgress()">
+              <input type="checkbox" class="watch-chk">
+              <div>
+                <div class="watch-title">盯盘 4：3–5 天后拿首批 30 封真实反馈做归因剪枝 + 决定 <code>catch_all</code> 阀门与 3 封跟进</div>
+                <div class="watch-desc">向销售收极简状态（未发/退信/无回/有意向），按 3 归因字段剪枝并上线 <strong>3 封封顶跟进序列</strong>（每封带新信息、不发 Just checking in）；若 <code>catch_all</code> 无退信可评估从 1 席放宽至 2 席/天。</div>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <!-- 5 Hard Red Lines Matrix -->
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="bar"></span>五条系统硬红线矩阵</h2>
+          <span class="sec-sub">业务底线与 228 条代码级门禁双重焊死</span>
+        </div>
+
+        <div class="redlines-grid">
+          <div class="redline-card">
+            <div class="rl-code">REDLINE 01 · 身份与参数</div>
+            <div class="rl-title">只用独立站实值 + 价位对位</div>
+            <div class="rl-desc">统一 <code>we supply</code>、署名 <code>Suzhi Ou</code>；强制三维度强选品（物理外形/协议/售价带），只取站点仓 <code>products.json</code> 实值，单 SKU 同批 ≤4。</div>
+          </div>
+
+          <div class="redline-card">
+            <div class="rl-code">REDLINE 02 · 渠道与税率</div>
+            <div class="rl-title">禁碰飞特 + 欧盟三件套</div>
+            <div class="rl-desc">严禁触碰飞特欧洲存量；欧盟渠道必含 <code>kgf-cm+V</code> + 贴牌（元件店可豁免）+ DAP/EORI/对应国 VAT；英国脱欧后严禁写 VAT；渠道单日硬上限 ≤4 且欧美优先。</div>
+          </div>
+
+          <div class="redline-card">
+            <div class="rl-code">REDLINE 03 · 路线与合规</div>
+            <div class="rl-title">剔 ITAR/直驱 · 留 QDD 储备</div>
+            <div class="rl-desc">硬剔 ITAR/NDAA 军工、直驱云台、纳米压电台、轮驱与整机分销；<code>risk_guard.py</code> 11 词双拦；QDD/达妙潜客转 <code>parked_qdd</code>（9 家）单开轨道。</div>
+          </div>
+
+          <div class="redline-card">
+            <div class="rl-code">REDLINE 04 · 交付与防重</div>
+            <div class="rl-title">双表交付 + 双字段防重</div>
+            <div class="rl-desc">唯一主账 <code>candidates + outreach_drafts</code>；<code>delivered_on + sent_on</code> 双防重；<code>catch_all</code> 单日 1 席优先终端；双水位线控制进水，宁缺毋滥。</div>
+          </div>
+
+          <div class="redline-card">
+            <div class="rl-code">REDLINE 05 · 卫生与安全</div>
+            <div class="rl-title">纯 ASCII 结尾问号 + pack.py</div>
+            <div class="rl-desc">纯 ASCII 无链接、正文唯一 <code>?</code> 落结尾、统一 <code>dispatch within 7 days</code>、同批 <code>hook_type</code> ≤3 且相似度 &lt;40%；外发排 <code>.env</code>，每跑必过 228 断言与 <code>health_check</code>。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           VIEW 02: 02 三树架构、多对多归因与螺旋扩树
+           ==================================================================== -->
+      <section id="tab-trees" class="view-panel">
+        <div class="print-view-title">02 三树架构、多对多归因与螺旋扩树</div>
+
+        <!-- Architecture Principle Bar -->
+        <div class="principle-bar">
+          <strong>为什么采用「3 棵 3 层并行树 + 多对多归因」：</strong>
+          前期拆成地理、行业、生态 3 棵 3 层并行树，避免「11 国 × 5 行业 × 多渠道」直接炸出 <strong>330+ 碎片叶子</strong>导致无法攒够统计样本；通过 <code>root_domain</code> 唯一锁（551 行全库）+ <code>candidate_nodes</code> 多对多标签（597 行），彻底根治多树并行带来的「跨树重复发信」与「先到先得剪错枝」两大隐患。
+        </div>
+
+        <!-- Visual Comparison: Data Model Upgrade -->
+        <div class="model-compare">
+          <div class="mc-box">
+            <div class="mc-head">
+              <span class="mc-title">旧模型：1 对 1 单字段 <code>tree_node_id</code></span>
+              <span class="pill pill-red">已淘汰 · 有盲区</span>
+            </div>
+            <div class="schema-flow">
+              <div class="schema-node">candidates<br>UNIQUE(source, handle)<br>tree_node_id (单值)</div>
+              <span class="schema-arrow">→</span>
+              <div class="schema-node" style="color:var(--red);border-color:var(--red-border);background:var(--red-bg);">命中已知域<br>直接 continue 丢弃</div>
+            </div>
+            <div class="mc-example">
+              <strong>隐患：</strong>① <code>www.</code>/<code>shop.</code> 子域或跨源（PDF/GitHub）易穿透软去重；② 后跑树枝命中已知公司时账面记 0 贡献，剪枝极易误杀好枝。
+            </div>
+          </div>
+
+          <div class="mc-box new">
+            <div class="mc-head">
+              <span class="mc-title">新模型：<code>root_domain</code> 唯一锁 + <code>candidate_nodes</code> + 出口归因</span>
+              <span class="pill pill-purple">v2.6 稳态全通</span>
+            </div>
+            <div class="schema-flow">
+              <div class="schema-node">candidates (551行)<br><strong>root_domain UNIQUE</strong><br>(主域唯一锁全覆盖)</div>
+              <span class="schema-arrow">← 多对多 →</span>
+              <div class="schema-node purple">candidate_nodes (597行)<br>+ outreach_drafts (30行)<br>(hook / sku / gate 归因)</div>
+            </div>
+            <div class="mc-example">
+              <strong>闭环：</strong>入口端 <code>candidate_nodes</code> 记清每条树枝的发现功劳，出口端 <code>outreach_drafts</code> 记清每封信的开场骨架、SKU 价位带与行业门槛，销售回传后即可双向归因。
+            </div>
+          </div>
+        </div>
+
+        <!-- Tree Filter Bar -->
+        <div class="tree-toolbar">
+          <div class="chip-row">
+            <span style="font-size:12px;font-weight:700;color:var(--muted);">节点状态筛选：</span>
+            <button class="chip-btn active" data-tfilter="all" onclick="filterTree('all')">全部 (20)</button>
+            <button class="chip-btn" data-tfilter="harvest" onclick="filterTree('harvest')"><span class="dot" style="background:var(--green)"></span>高产主力枝</button>
+            <button class="chip-btn" data-tfilter="geo_active" onclick="filterTree('geo_active')"><span class="dot" style="background:var(--blue)"></span>地理树已跑/加工</button>
+            <button class="chip-btn" data-tfilter="pending" onclick="filterTree('pending')"><span class="dot" style="background:var(--amber)"></span>队列待跑新枝</button>
+            <button class="chip-btn" data-tfilter="downgrade" onclick="filterTree('downgrade')"><span class="dot" style="background:var(--slate)"></span>已降级/暂停</button>
+          </div>
+          <button class="btn-outline" id="btn-expand-all" onclick="toggleAllTrunks()">全部收起</button>
+        </div>
+
+        <!-- 3-Tree Interactive Browser + Sticky Inspector -->
+        <div class="tree-workspace">
+          <div class="tree-canvas">
+            <div class="tree-root" data-nid="root" onclick="selectTree('root')">
+              <div>
+                <div style="font-size:14.5px;font-weight:700;">LEVEL 0 · 尖兵获客总树（leads.db · 551 家 · 20 个节点）</div>
+                <div style="font-size:12px;color:#CBD5E1;margin-top:2px;">三树并行 → <code>doms.root_domain</code> 唯一锁 + <code>candidate_nodes</code> 多对多标签 → 出口 3 字段归因剪枝</div>
+              </div>
+              <span class="pill pill-blue">551 线索 / 597 标签</span>
+            </div>
+
+            <div class="tree-trunks">
+              <!-- TRUNK 1: GEO -->
+              <div class="trunk-block path-active" id="trunk-geo">
+                <div class="trunk-head selected" data-nid="geo/*" onclick="selectTree('geo/*')">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <button class="trunk-toggle" onclick="event.stopPropagation(); toggleTrunk('geo')">−</button>
+                    <span class="leaf-code" style="background:var(--bg-dark);color:#FFF;border-color:var(--bg-dark);">geo/*</span>
+                    <strong style="font-size:14px;">地理树（11 国渠道底座 · 102 家 / 6 国已跑）</strong>
+                    <span class="pill pill-blue">已交付 11 家</span>
+                  </div>
+                  <span class="leaf-stat">带邮 46 · 验活 12</span>
+                </div>
+
+                <div class="trunk-children">
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/us" data-state="geo_active" onclick="selectTree('geo/us')"><div class="leaf-left"><span class="leaf-code">geo/us</span><span class="leaf-name">美国</span><span class="pill pill-blue">已交付 4</span></div><span class="leaf-stat">23 家 · 验活 4</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/it" data-state="geo_active" onclick="selectTree('geo/it')"><div class="leaf-left"><span class="leaf-code">geo/it</span><span class="leaf-name">意大利（22% VAT）</span><span class="pill pill-blue">已交付 1+</span></div><span class="leaf-stat">18 家 · 带邮 8</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/fr" data-state="geo_active" onclick="selectTree('geo/fr')"><div class="leaf-left"><span class="leaf-code">geo/fr</span><span class="leaf-name">法国（20% VAT）</span><span class="pill pill-blue">双决策人就绪</span></div><span class="leaf-stat">16 家 · 验活 2</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/de" data-state="geo_active" onclick="selectTree('geo/de')"><div class="leaf-left"><span class="leaf-code">geo/de</span><span class="leaf-name">德国（19% VAT）</span><span class="pill pill-blue">已交付 4</span></div><span class="leaf-stat">14 家 · 验活 4</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/uk" data-state="geo_active" onclick="selectTree('geo/uk')"><div class="leaf-left"><span class="leaf-code">geo/uk</span><span class="leaf-name">英国</span><span class="pill pill-blue">队列已跑 · 待加工</span></div><span class="leaf-stat">15 家 · 带邮 8</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/pl" data-state="geo_active" onclick="selectTree('geo/pl')"><div class="leaf-left"><span class="leaf-code">geo/pl</span><span class="leaf-name">波兰（23% VAT）</span><span class="pill pill-blue">队列已跑 · 待加工</span></div><span class="leaf-stat">11 家 · 带邮 5</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/nl" data-state="pending" onclick="selectTree('geo/nl')"><div class="leaf-left"><span class="leaf-code">geo/nl</span><span class="leaf-name">荷兰（21% VAT）</span><span class="pill pill-amber">待跑 3 词</span></div><span class="leaf-stat">队列 pending 3 词</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/cz" data-state="pending" onclick="selectTree('geo/cz')"><div class="leaf-left"><span class="leaf-code">geo/cz</span><span class="leaf-name">捷克（21% VAT）</span><span class="pill pill-amber">待跑 3 词</span></div><span class="leaf-stat">队列 pending 3 词</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/jp" data-state="pending" onclick="selectTree('geo/jp')"><div class="leaf-left"><span class="leaf-code">geo/jp</span><span class="leaf-name">日本</span><span class="pill pill-amber">待跑 3 词</span></div><span class="leaf-stat">队列 pending 3 词</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/au" data-state="pending" onclick="selectTree('geo/au')"><div class="leaf-left"><span class="leaf-code">geo/au</span><span class="leaf-name">澳大利亚</span><span class="pill pill-amber">待跑 2 词</span></div><span class="leaf-stat">队列 pending 2 词</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="geo/ca" data-state="pending" onclick="selectTree('geo/ca')"><div class="leaf-left"><span class="leaf-code">geo/ca</span><span class="leaf-name">加拿大</span><span class="pill pill-amber">待跑 1 词</span></div><span class="leaf-stat">队列 pending 1 词</span></div></div>
+                  <div class="leaf-wrap"><div class="method-strip"><strong>渠道方法与开发信口径：</strong>Tavily 本地语言渠道词 + <code>channel_probe.py</code>（严拦飞特欧洲存量）→ 13:00 班消化存量 + 免费 Reoon 验活 → 按国别写 DAP/EORI/VAT + 独立站 $6–$12 走量 SKU 实值（高潜 B2B 机器人分销商如 Educabot/Leobotics 可定向 <code>repick</code> 挖人）</div></div>
+                </div>
+              </div>
+
+              <!-- TRUNK 2: INDUSTRY -->
+              <div class="trunk-block" id="trunk-industry">
+                <div class="trunk-head" data-nid="industry/*" onclick="selectTree('industry/*')">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <button class="trunk-toggle" onclick="event.stopPropagation(); toggleTrunk('industry')">−</button>
+                    <span class="leaf-code" style="background:var(--bg-dark);color:#FFF;border-color:var(--bg-dark);">industry/*</span>
+                    <strong style="font-size:14px;">行业树（5 大高毛利终端 · 3 枝首轮跑完）</strong>
+                    <span class="pill pill-green">高产主力</span>
+                  </div>
+                  <span class="leaf-stat">Hunter 终端优先</span>
+                </div>
+
+                <div class="trunk-children">
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="industry/animatronics" data-state="harvest" onclick="selectTree('industry/animatronics')"><div class="leaf-left"><span class="leaf-code">industry/animatronics</span><span class="leaf-name">鬼屋 / 主题公园 / 密室仿生装置</span><span class="pill pill-green">高产主力</span></div><span class="leaf-stat">39 家 · 已交付 5</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="industry/ptz" data-state="harvest" onclick="selectTree('industry/ptz')"><div class="leaf-left"><span class="leaf-code">industry/ptz</span><span class="leaf-name">工业 / 安防 / 测绘云台</span><span class="pill pill-green">已清 ITAR 雷</span></div><span class="leaf-stat">33 家 · 已交付 6</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="industry/bionics" data-state="harvest" onclick="selectTree('industry/bionics')"><div class="leaf-left"><span class="leaf-code">industry/bionics</span><span class="leaf-name">仿生手 / 肌电假肢（长周期大单）</span><span class="pill pill-green">首轮跑完 · 具名采购</span></div><span class="leaf-stat">31 家 · 已交付 2</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="industry/fixture" data-state="pending" onclick="selectTree('industry/fixture')"><div class="leaf-left"><span class="leaf-code">industry/fixture</span><span class="leaf-name">自动化测试夹具</span><span class="pill pill-amber">待跑 4 词</span></div><span class="leaf-stat">工业产线高复购</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="industry/agri-drone" data-state="pending" onclick="selectTree('industry/agri-drone')"><div class="leaf-left"><span class="leaf-code">industry/agri-drone</span><span class="leaf-name">无人机挂载 / 投放</span><span class="pill pill-amber">待跑 2 词</span></div><span class="leaf-stat">匹配 W 系 IPX7 防水</span></div></div>
+                  <div class="leaf-wrap"><div class="method-strip"><strong>终端方法与风控：</strong>Tavily 垂类词 → 快筛判技术路线（剔直驱云台/ITAR/压电台，QDD 关节电机打标暂存）→ <code>hunter.py</code> 挖双联系人（<code>WRONG_WORDS</code> 拦公关、放宽 <code>role_account</code>/跨域终端）→ 医疗按样机/二供评估口径写信</div></div>
+                </div>
+              </div>
+
+              <!-- TRUNK 3: ECOSYSTEM -->
+              <div class="trunk-block" id="trunk-ecosystem">
+                <div class="trunk-head" data-nid="ecosystem/*" onclick="selectTree('ecosystem/*')">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <button class="trunk-toggle" onclick="event.stopPropagation(); toggleTrunk('ecosystem')">−</button>
+                    <span class="leaf-code" style="background:var(--bg-dark);color:#FFF;border-color:var(--bg-dark);">ecosystem/*</span>
+                    <strong style="font-size:14px;">生态树（4 条载体通道 · 含 QDD 储备源）</strong>
+                    <span class="pill pill-green">全源已拉齐</span>
+                  </div>
+                  <span class="leaf-stat">2 主力 / 2 降级</span>
+                </div>
+
+                <div class="trunk-children">
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="ecosystem/opensource-gh" data-state="harvest" onclick="selectTree('ecosystem/opensource-gh')"><div class="leaf-left"><span class="leaf-code">ecosystem/opensource-gh</span><span class="leaf-name">GitHub 开源机器人硬件</span><span class="pill pill-green">高产主力 + QDD 留种</span></div><span class="leaf-stat">76 家 · 验活 10</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="ecosystem/kit-shop" data-state="pending" onclick="selectTree('ecosystem/kit-shop')"><div class="leaf-left"><span class="leaf-code">ecosystem/kit-shop</span><span class="leaf-name">商业套件独立站</span><span class="pill pill-amber">待跑 6 词</span></div><span class="leaf-stat">16 家 · 已交付 1</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="ecosystem/pdf-manual" data-state="downgrade" onclick="selectTree('ecosystem/pdf-manual')"><div class="leaf-left"><span class="leaf-code">ecosystem/pdf-manual</span><span class="leaf-name">技术手册反查（周一慢养池）</span><span class="pill pill-slate">已降级</span></div><span class="leaf-stat">16 家 · 已交付 1</span></div></div>
+                  <div class="leaf-wrap"><div class="leaf-item" data-nid="ecosystem/crowdfunding" data-state="downgrade" onclick="selectTree('ecosystem/crowdfunding')"><div class="leaf-left"><span class="leaf-code">ecosystem/crowdfunding</span><span class="leaf-name">硬件众筹（移出日更改人工专项）</span><span class="pill pill-slate">已暂停日更</span></div><span class="leaf-stat">23 家（22 已剔）</span></div></div>
+                  <div class="leaf-wrap"><div class="method-strip"><strong>双路线分流：</strong>开源桌面/灵巧手总线舵机项目直接进当前舵机池；使用 QDD 准直驱/达妙/CAN-FD 的项目（如 <code>#35 OpenARM</code>）自动归入「待关节电机/达妙上线」储备池</div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sticky Right Node Inspector -->
+          <aside class="inspector-sticky">
+            <div class="inspector-card" id="tree-inspector"></div>
+          </aside>
+        </div>
+
+        <!-- Bottom 80/20 Spiral Expansion & 4-Layer Fission -->
+        <div class="spiral-card">
+          <div class="sec-head">
+            <h3 class="sec-title"><span class="bar"></span>80/20 螺旋扩树与赢家 4 层裂变闭环</h3>
+            <span class="sec-sub">既避免越剪越窄见底，又防前期盲目组合爆炸</span>
+          </div>
+
+          <div class="ratio-bar">
+            <div class="ratio-80">80% 稳态收割（主力赢家枝稳定产出，宁缺毋滥保质量）</div>
+            <div class="ratio-20">20% 活水探索</div>
+          </div>
+
+          <div class="spiral-flow">
+            <div class="sp-node">
+              <div class="sp-step">STEP 01 · 外部调研</div>
+              <div class="sp-title">数据找新枝</div>
+              <div class="sp-desc">结合海关 HS 850110 增速、硬件融资新品、GitHub 热度与官网词发现新矿脉。</div>
+            </div>
+
+            <div class="sp-node">
+              <div class="sp-step">STEP 02 · 沙盒试挖</div>
+              <div class="sp-title">15–25 家小样本</div>
+              <div class="sp-desc">过「开挖前五问」后切 15–25 家实跑，用真实对口率与邮箱可达率验真。</div>
+            </div>
+
+            <div class="sp-node">
+              <div class="sp-step">STEP 03 · 达标裁决</div>
+              <div class="sp-title">转正 or 归档</div>
+              <div class="sp-desc">达标则转正新 <code>tree_node_id</code> 并入 <code>query_queue</code>；不达标标 <code>failed</code> 永久避坑。</div>
+            </div>
+
+            <div class="sp-node">
+              <div class="sp-step">STEP 04 · 双向归因</div>
+              <div class="sp-title">入口树 × 出口回复</div>
+              <div class="sp-desc">联合 <code>candidate_nodes</code> 与 <code>outreach_drafts</code> 回复归因砍掉低效枝，向高回复组合倾斜配额。</div>
+            </div>
+
+            <div class="sp-node accent">
+              <div class="sp-step">STEP 05 · 4 层裂变</div>
+              <div class="sp-title">国家×本地语×行业×方法</div>
+              <div class="sp-desc">对赢家枝向下裂变 4 层节点（挖出德/日/意本国语言隐形冠军厂），并同步开启达妙 QDD 新产品轨。</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           VIEW 03: 03 六层管线、开发信引擎与三班调度
+           ==================================================================== -->
+      <section id="tab-pipeline" class="view-panel">
+        <div class="print-view-title">03 六层管线、开发信引擎与三班调度</div>
+
+        <!-- Dual Interactive Control Bar -->
+        <div class="pipe-toolbar">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span style="font-size:12px;font-weight:700;color:var(--muted);">调度模式：</span>
+            <div class="seg-switch">
+              <button class="seg-btn active" id="btn-workday" onclick="setMode('workday')">工作日三班倒（07:00→08:15→13:00）</button>
+              <button class="seg-btn" id="btn-weekend" onclick="setMode('weekend')">周末蓄水模式（不出卡/不写信 · 吃满 Reoon 蓄水）</button>
+            </div>
+          </div>
+
+          <div class="chip-row">
+            <span style="font-size:12px;font-weight:700;color:var(--muted);">线索命运路径：</span>
+            <button class="chip-btn active" data-path="all" onclick="highlightPath('all')">全部节点</button>
+            <button class="chip-btn" data-path="P1" onclick="highlightPath('P1')"><span class="dot" style="background:var(--blue)"></span>优质终端</button>
+            <button class="chip-btn" data-path="P2" onclick="highlightPath('P2')"><span class="dot" style="background:var(--green)"></span>P4 真渠道</button>
+            <button class="chip-btn" data-path="P3" onclick="highlightPath('P3')"><span class="dot" style="background:var(--amber)"></span>form_queue / QDD 储备</button>
+            <button class="chip-btn" data-path="P4" onclick="highlightPath('P4')"><span class="dot" style="background:var(--red)"></span>免费拦截 hard_reject</button>
+          </div>
+        </div>
+
+        <div id="path-banner" class="fate-banner"></div>
+
+        <!-- 6-Layer 15-Node End-to-End Pipeline + Inspector -->
+        <div class="pipe-workspace">
+          <div class="layers-stack">
+            <!-- Layer 0 -->
+            <div class="layer-group">
+              <div class="layer-head">
+                <div><span class="layer-tag">LAYER 0</span>守卫与轻采集（07:00 先提成品库，再轻采蓄水）</div>
+                <span class="mono">00 → 01</span>
+              </div>
+              <div class="layer-nodes cols-2">
+                <div class="step-card" data-s="00" data-paths="P1,P2,P3,P4" onclick="selectStep('00')">
+                  <div class="step-top"><span class="step-num">00. 上线体检</span><span class="pill pill-green">228 断言</span></div>
+                  <div class="step-name"><code>health_check</code> + <code>test_invariants</code></div>
+                  <div class="step-desc">扫描 45 个活跃脚本 <code>0x08</code> 退格符、编译校验、规则自检与 228 条断言，不过即停。</div>
+                </div>
+                <div class="step-card" data-s="01" data-paths="P1,P2,P3,P4" onclick="selectStep('01')">
+                  <div class="step-top"><span class="step-num">01. 三树轻采入库</span><span class="pill pill-purple">唯一锁+多标签</span></div>
+                  <div class="step-name"><code>harvest_tavily / daily / pdf</code></div>
+                  <div class="step-desc">三源统一主域锁 + <code>GITHUB_TOKEN</code>(5000/时) + Tavily 3 Key；受毛坯水位线控制（&lt;60 开采 / ≥100 停采）。</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Layer 1 -->
+            <div class="layer-group">
+              <div class="layer-head">
+                <div><span class="layer-tag">LAYER 1</span>免费富化、中文分类与风险初筛（13:00 班主力消化）</div>
+                <span class="mono">02 → 03 → 04</span>
+              </div>
+              <div class="layer-nodes cols-3">
+                <div class="step-card" data-s="02" data-paths="P1,P2,P3,P4" onclick="selectStep('02')">
+                  <div class="step-top"><span class="step-num">02. 官网富化</span><span class="pill pill-green">0 额度</span></div>
+                  <div class="step-name"><code>enrich_candidates.py</code></div>
+                  <div class="step-desc">抓首页文本与邮箱，新增 <code>--cc-tld</code> 免费补国（61 条）与 <code>country_norm</code> 归一化；过滤律所模板域。</div>
+                </div>
+                <div class="step-card" data-s="03" data-paths="P1,P2,P3,P4" onclick="selectStep('03')">
+                  <div class="step-top"><span class="step-num">03. 三桶与敏感分流</span><span class="pill pill-green">中英正则</span></div>
+                  <div class="step-name"><code>classify.py --write</code></div>
+                  <div class="step-desc">补中文分销/制造商词，硬剔同行、本土厂、<code>ITAR</code>/军警云台与影视租赁。</div>
+                </div>
+                <div class="step-card" data-s="04" data-paths="P1,P2,P3" onclick="selectStep('04')">
+                  <div class="step-top"><span class="step-num">04. 免费预检与画像</span><span class="pill pill-green">0 积分</span></div>
+                  <div class="step-name"><code>hunter count</code> + <code>ownership</code></div>
+                  <div class="step-desc"><code>company_info</code> 因 Hunter 429 暂停至 2027-01-11；改用免费 <code>ccTLD</code> 补国 + <code>ownership_check</code> 查控股。</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Layer 2 -->
+            <div class="layer-group" style="border-color:var(--blue-border);background:#FCFDFF;">
+              <div class="layer-head">
+                <div><span class="layer-tag">LAYER 2 · 核心转折点</span>先背调双轨闸门（挡废公司 + 分流 QDD 达妙储备）</div>
+                <span class="mono">05A ∥ 05B</span>
+              </div>
+              <div class="layer-nodes cols-2">
+                <div class="step-card gate selected" data-s="05A" data-paths="P1,P3,P4" onclick="selectStep('05A')">
+                  <div class="step-top"><span class="step-num">05A. 终端快筛 + QDD 留种</span><span class="pill pill-blue">13:00 批量加工</span></div>
+                  <div class="step-name">写 <code>f_what</code> + 定性 <code>bucket/loc</code></div>
+                  <div class="step-desc">核技术路线：压电/军警/直驱云台直接 <code>rejected</code>；QDD/达妙/人形四足打标暂存不误杀。</div>
+                </div>
+                <div class="step-card dual-channel" data-s="05B" data-paths="P2,P3,P4" onclick="selectStep('05B')">
+                  <div class="step-top"><span class="step-num">05B. 渠道客观探针与快筛</span><span class="pill pill-green">严拦飞特</span></div>
+                  <div class="step-name"><code>channel_probe</code> + <code>channel_queue</code></div>
+                  <div class="step-desc">客观统计竞品品牌并拦飞特欧洲代理，补齐国别供后续精准匹配欧盟 VAT。</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Layer 3 -->
+            <div class="layer-group">
+              <div class="layer-head">
+                <div><span class="layer-tag">LAYER 3</span>决策人挖掘与免费验活（禁 Hunter Verify 兜底）</div>
+                <span class="mono">06 → 07 → 08</span>
+              </div>
+              <div class="layer-nodes cols-3">
+                <div class="step-card" data-s="06" data-paths="P1,P2,P3" onclick="selectStep('06')">
+                  <div class="step-top"><span class="step-num">06. 免费定人 + 旁证捞邮</span><span class="pill pill-blue">infer-dm 3格式</span></div>
+                  <div class="step-name"><code>deep_probe</code> / <code>email_hunt</code></div>
+                  <div class="step-desc"><code>deep_probe</code> 抓上下文 + <code>email_hunt --infer-dm</code> 读官网/旁证做姓名转写与 3 格式推导（仅验真晋升）。</div>
+                </div>
+                <div class="step-card gate" data-s="07" data-paths="P1,P2" onclick="selectStep('07')">
+                  <div class="step-top"><span class="step-num">07. Hunter 备选（暂停中）</span><span class="pill pill-slate">2027-01-11 复评</span></div>
+                  <div class="step-name"><code>hunter fill</code> / <code>repick</code></div>
+                  <div class="step-desc"><code>WRONG_WORDS</code> 拦公关、放宽 <code>role_account</code>/跨域终端；高潜渠道（Educabot/Leobotics）可定向 <code>repick</code>。</div>
+                </div>
+                <div class="step-card" data-s="08" data-paths="P1,P2,P3" onclick="selectStep('08')">
+                  <div class="step-top"><span class="step-num">08. Reoon 3 Key 择优验活</span><span class="pill pill-green">60 条/天</span></div>
+                  <div class="step-name"><code>verify_api.py</code></div>
+                  <div class="step-desc">3 Key 合计 60/天（09:00 前刷新）；<code>phase_a_key</code> 欧美终端+推导邮插队；<code>status_map</code> 写库；<code>instant 200</code> 锁死。</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Layer 4 -->
+            <div class="layer-group">
+              <div class="layer-head">
+                <div><span class="layer-tag">LAYER 4</span>深背调与一阶段出卡（07:00 提成品库 · 宁缺毋滥）</div>
+                <span class="mono">09 → 10 → 11</span>
+              </div>
+              <div class="layer-nodes cols-3">
+                <div class="step-card" data-s="09" data-paths="P1,P2" data-wk-skip="true" onclick="selectStep('09')">
+                  <div class="step-top"><span class="step-num">09. 深背调与成品入库</span><span class="pill pill-amber">13:00 预制</span></div>
+                  <div class="step-name"><code>apply_daily_fill.py</code></div>
+                  <div class="step-desc">补齐 <code>f_pain / f_hook / f_timing</code>；跨域名/缺职位个人邮必须反查姓名职能回库。</div>
+                </div>
+                <div class="step-card gate" data-s="10" data-paths="P1,P2" data-wk-skip="true" onclick="selectStep('10')">
+                  <div class="step-top"><span class="step-num">10. 硬门禁出卡</span><span class="pill pill-blue">delivered_on 防重</span></div>
+                  <div class="step-name"><code>daily_card.py --commit</code></div>
+                  <div class="step-desc"><code>risk_guard</code> 11 词硬拦 + 渠道 ≤4 + <code>region_rank</code> 欧美优先 + <code>catch_all</code> 1 席优先终端，宁缺毋滥。</div>
+                </div>
+                <div class="step-card" data-s="11" data-paths="P1,P2,P3" onclick="selectStep('11')">
+                  <div class="step-top"><span class="step-num">11. 复盘与反馈归因</span><span class="pill pill-purple">三日报告</span></div>
+                  <div class="step-name"><code>report_3d</code> + <code>feedback</code></div>
+                  <div class="step-desc">联动 <code>candidate_nodes</code> + <code>outreach_drafts</code> 出口归因，评估各树枝与话术真实回复率。</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Layer 5 (v2.6 Final) -->
+            <div class="layer-group" style="border-color:var(--purple-border);background:#FAF5FF;">
+              <div class="layer-head">
+                <div><span class="layer-tag" style="background:var(--purple);">LAYER 5 · 二阶段</span>开发信草稿引擎（工作日 08:15 独立 Cron · 09:00 交付审稿）</div>
+                <span class="mono">12 → 13 → 14</span>
+              </div>
+              <div class="layer-nodes cols-3">
+                <div class="step-card" data-s="12" data-paths="P1,P2" data-wk-skip="true" onclick="selectStep('12')">
+                  <div class="step-top"><span class="step-num">12. 5 级硬路由</span><span class="pill pill-purple">含 pr_redirect</span></div>
+                  <div class="step-name"><code>outreach_route.py</code></div>
+                  <div class="step-desc">5 视角硬路由 + <code>risk_guard</code> 双拦（未证实/待核/轮驱/分包）；遇 <code>unknown</code> 或空国别直接报错阻断。</div>
+                </div>
+                <div class="step-card gate" data-s="13" data-paths="P1,P2" data-wk-skip="true" onclick="selectStep('13')">
+                  <div class="step-top"><span class="step-num">13. 写稿 + 五关挑刺</span><span class="pill pill-purple">3 维强选品</span></div>
+                  <div class="step-name">反向举证 3 错 + 归因打标</div>
+                  <div class="step-desc">第 1 关物理尺寸校核 + 三维度强选品（外形/协议/售价带）+ 同行不撞车 + 事实/修辞共 5 关，记 3 归因标签。</div>
+                </div>
+                <div class="step-card gate" data-s="14" data-paths="P1,P2" data-wk-skip="true" onclick="selectStep('14')">
+                  <div class="step-top"><span class="step-num">14. 硬质检 + 推草稿</span><span class="pill pill-blue">IMAP + sync-sent</span></div>
+                  <div class="step-name"><code>outreach_push.py</code></div>
+                  <div class="step-desc">硬锁单 SKU ≤4、<code>hook_type</code> ≤3、<code>dispatch within 7 days</code>、英国无 VAT、相似度 &lt;40% → 推 <code>suzhi@</code> 草稿箱。</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sticky Right Step Detail Panel -->
+          <aside class="inspector-sticky">
+            <div class="inspector-card" id="step-inspector"></div>
+          </aside>
+        </div>
+
+        <!-- Bottom Ops Monitoring Panel -->
+        <div class="ops-grid">
+          <div class="card" style="padding:18px 20px;">
+            <div class="sec-head">
+              <h3 class="sec-title"><span class="bar"></span>6 条定时任务与三班倒并发节拍</h3>
+              <span class="sec-sub">agent.max_turns = 140 · 步数彻底解耦</span>
+            </div>
+            <div class="cron-list">
+              <div class="cron-item">
+                <span class="cron-time">每天 07:00</span>
+                <div>
+                  <div style="font-size:13px;font-weight:700;">早间提库出卡班 <code>b23aa7028c58</code>（Agent）</div>
+                  <div style="font-size:12px;color:var(--muted);">优先提成品库出卡（渠道 ≤4 + 欧美优先 + <code>risk_guard</code>）；已移除 <code>company_info</code>；按毛坯水位线(&lt;60)决定是否开轻采；周末只蓄水。</div>
+                </div>
+              </div>
+              <div class="cron-item">
+                <span class="cron-time">工作日 08:15</span>
+                <div>
+                  <div style="font-size:13px;font-weight:700;">开发信草稿引擎 <code>ac4229ead977</code>（Agent）</div>
+                  <div style="font-size:12px;color:var(--muted);">独立步数预算：<code>outreach_route</code> → 查站点仓 <code>products.json</code> 三维度选品 + 五关反向挑刺 → <code>--dry-run</code>(含 SKU/hook 配额) → 推 <code>suzhi@</code> 草稿箱。</div>
+                </div>
+              </div>
+              <div class="cron-item">
+                <span class="cron-time">每天 13:00</span>
+                <div>
+                  <div style="font-size:13px;font-weight:700;">下午加工蓄水班 <code>97c0d3eaa287</code>（Agent）</div>
+                  <div style="font-size:12px;color:var(--muted);">受双水位线驱动（毛坯 ≥100 停采 / 待验 &lt;40 优先补快筛）：按固定顺序 <code>enrich(ccTLD) → classify → 双关细筛 → infer-dm → verify_api(60/天) → 深背调</code> 预制次日库存。</div>
+                </div>
+              </div>
+              <div class="cron-item">
+                <span class="cron-time">每小时</span>
+                <div>
+                  <div style="font-size:13px;font-weight:700;">Reoon 额度采样 <code>4803197790f2</code>（脚本）</div>
+                  <div style="font-size:12px;color:var(--muted);">写 <code>02-线索/balance_log.csv</code>（已扩 <code>daily_key3 / instant_key3</code> 列），持续监控 3 把 Reoon Key 每日 60 条免费额度消耗与重置。</div>
+                </div>
+              </div>
+              <div class="cron-item">
+                <span class="cron-time">每天 20:00</span>
+                <div>
+                  <div style="font-size:13px;font-weight:700;">三日复盘报告 <code>c24f01d2e7fe</code>（3 天闸门）</div>
+                  <div style="font-size:12px;color:var(--muted);">固定 3 天闸门输出采集、漏斗、<code>usage_log</code> 额度流水与 <code>candidate_nodes</code> 跨树统计。</div>
+                </div>
+              </div>
+              <div class="cron-item">
+                <span class="cron-time">周一 09:00</span>
+                <div>
+                  <div style="font-size:13px;font-weight:700;">竞品缺货巡检 <code>9adcdfca5a4c</code>（脚本）</div>
+                  <div style="font-size:12px;color:var(--muted);"><code>stock_watch.py</code> 盯 Dynamixel / Hiwonder 渠道断货，捕捉替代切入窗口；众筹每 2–4 周人工专项。</div>
+                </div>
+              </div>
+            </div>
+            <div class="wal-note">
+              <strong>SQLite 并发与步数双保险：</strong><code>WAL</code> + <code>busy_timeout=60000</code> + 27 处 <code>timeout=30</code>；一/二阶段彻底拆 job 且 <code>max_turns=140</code>，<code>hermes cron doctor</code> 11 active 无告警。
+            </div>
+          </div>
+
+          <div class="card" style="padding:18px 20px;">
+            <div class="sec-head">
+              <h3 class="sec-title"><span class="bar"></span>三大 API 额度实况仪表盘</h3>
+              <span class="sec-sub">3 Reoon + 3 Tavily + GH Token · 全线扩容</span>
+            </div>
+            <div class="quota-stack">
+              <div class="quota-box">
+                <div class="quota-row-top">
+                  <span>Reoon 3 Key 验活池（09:00 前人工刷新）</span>
+                  <span class="mono" style="color:var(--green);">60 条/天 · instant 5/95/100 锁死</span>
+                </div>
+                <div class="progress-track"><div class="progress-fill" style="width:82%;background:var(--green);"></div></div>
+                <div class="quota-note"><code>key1 + key2 + key3</code> 各 20 条/天，纯后台 cron 不触发免费重置，需每天 09:00 前人工点开刷新 3 个后台；<code>phase_a_key</code> 优先验欧美终端与推导邮，<code>instant 200</code> 熔断锁死。</div>
+              </div>
+
+              <div class="quota-box">
+                <div class="quota-row-top">
+                  <span>GitHub Token + Hunter.io 状态</span>
+                  <span class="mono" style="color:var(--blue);">GH 5,000/时 · Hunter 暂停至 2027-01-11</span>
+                </div>
+                <div class="progress-track"><div class="progress-fill" style="width:92%;background:var(--blue);"></div></div>
+                <div class="quota-note"><code>harvest_daily.py</code> 已接入 <code>GITHUB_TOKEN</code>（core 5,000/时 + 限流快退）；Hunter 429 已从 07:00/13:00 移除，改由免费 <code>ccTLD</code> 补国 + <code>email_hunt --infer-dm</code> 接力。</div>
+              </div>
+
+              <div class="quota-box">
+                <div class="quota-row-top">
+                  <span>Tavily 3 Key 轮换池 + 查询队列</span>
+                  <span class="mono" style="color:var(--ink);">3 Key 轮换 · query_queue 32 pending</span>
+                </div>
+                <div class="progress-track"><div class="progress-fill" style="width:68%;background:var(--bg-dark);"></div></div>
+                <div class="quota-note">config 主 Key + <code>.env</code> 2 把 Key 自动轮换（撞 401/403/429/432/433 自动切换），兼支撑 Cloudflare 403 默认 <code>site:</code> 兜底与 08:15 原理核查；毛坯池 ≥100 自动停采。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================
+           VIEW 04: 04 活水模块、QDD 储备与演进路线
+           ==================================================================== -->
+      <section id="tab-livingwater" class="view-panel">
+        <div class="print-view-title">04 活水模块、QDD 储备与演进路线</div>
+
+        <!-- Living Water Framework & 3 Main Goals -->
+        <div class="lw-manifesto">
+          <strong>活水模块 + 二期产品扩轨（<code>16-活水模块.md</code>）：</strong>
+          在当前「舵机外贸获客 + 开发信草稿引擎」稳态跑数基础上，用<strong>「外部数据调研 → 15–25 家沙盒试挖 → 达标扩树」</strong>防止词库见底，同时提前沉淀 <strong>QDD / 达妙关节电机储备池</strong>，为产品线扩张预留种子客户。
+          <div class="goals-row">
+            <div class="goal-pill"><strong>主目标 ① · 源头不枯竭</strong><br><span style="color:var(--muted);">用海关、融资、开源数据有计划扩树扩节点，替代人工盲猜。</span></div>
+            <div class="goal-pill"><strong>主目标 ② · 双向归因驱动</strong><br><span style="color:var(--muted);">打通入口 <code>candidate_nodes</code> 与出口 <code>outreach_drafts</code> 回复率，精准剪弱扩强。</span></div>
+            <div class="goal-pill"><strong>主目标 ③ · 达妙 QDD 留种</strong><br><span style="color:var(--muted);">快筛遇 QDD/人形/四足潜客打标暂存，待达妙入库即一键激活新轨。</span></div>
+          </div>
+        </div>
+
+        <!-- 5 Living Water Submodules (A-E) -->
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="bar"></span>五大活水子模块（A–E）</h2>
+          <span class="sec-sub">低频高信噪比运行 · 全部产出直连 <code>query_queue</code></span>
+        </div>
+
+        <div class="submodules-grid">
+          <div class="submod-card">
+            <div class="sm-code">MODULE A · 已上线</div>
+            <div class="sm-title">竞品缺货雷达</div>
+            <div class="sm-desc"><code>stock_watch.py</code> 持续盯 Dynamixel / Hiwonder 等竞品渠道断货型号，直接切替代需求与高优插队。</div>
+            <div class="sm-meta">每周一 09:00 · 已运行</div>
+          </div>
+
+          <div class="submod-card">
+            <div class="sm-code">MODULE B · 趋势雷达</div>
+            <div class="sm-title">动态热词与开源/融资雷达</div>
+            <div class="sm-desc">月扫海外硬件融资与 GitHub 高增速执行器项目，区分总线舵机（即刻打）与 QDD 关节电机（入储备池）。</div>
+            <div class="sm-meta">双周 / 月度 · 驱动行业树</div>
+          </div>
+
+          <div class="submod-card">
+            <div class="sm-code">MODULE C · 存量唤醒</div>
+            <div class="sm-title">存量老线索重看 + 跟进序列</div>
+            <div class="sm-desc">结合 <code>Day 0 / 6–7 / 14</code> 多轮跟进（Touch 3 转介问句）与展会季节（如 Q4 鬼屋季）唤醒高分旧池。</div>
+            <div class="sm-meta">冷静期控频 · 防打扰</div>
+          </div>
+
+          <div class="submod-card">
+            <div class="sm-code">MODULE D · 宏观国家</div>
+            <div class="sm-title">海关 HS 850110 与政策雷达</div>
+            <div class="sm-desc">用中国微特电机出口增速与关税/ITAR/NDAA 政策变化，数据驱动地理树扩张新国家与规避合规雷区。</div>
+            <div class="sm-meta">月度 / 季度 · 驱动地理树</div>
+          </div>
+
+          <div class="submod-card featured">
+            <div class="sm-code">MODULE E · 闭环引擎</div>
+            <div class="sm-title">调研→沙盒→扩树闭环引擎</div>
+            <div class="sm-desc">自动过「开挖前五问」→ <strong>15–25 家小样本沙盒</strong> → 达标转正新 <code>tree_node_id</code> 并入 <code>query_queue</code>，不达标标 <code>failed</code> 永久避坑。</div>
+            <div class="sm-meta">≤20% 探索池 · 防枯竭核心</div>
+          </div>
+        </div>
+
+        <!-- 4 Guardrails -->
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="bar"></span>四道活水防失控护栏</h2>
+          <span class="sec-sub">确保探索永远不干扰主线稳产与发信口碑</span>
+        </div>
+
+        <div class="guardrails-grid">
+          <div class="guard-card">
+            <div class="guard-num">GUARDRAIL 01</div>
+            <div class="guard-title">探索配额 ≤ 20%</div>
+            <div class="guard-desc">主线稳态收割恒占 ≥80% 查询与验证资源，活水试种严格控制在 20% 以内。</div>
+          </div>
+          <div class="guard-card">
+            <div class="guard-num">GUARDRAIL 02</div>
+            <div class="guard-title">单次新枝 ≤ 2 个</div>
+            <div class="guard-desc">每轮沙盒最多同时试种 1–2 个新节点，避免样本稀释、确保 1–2 周内出统计结论。</div>
+          </div>
+          <div class="guard-card">
+            <div class="guard-num">GUARDRAIL 03</div>
+            <div class="guard-title">人工拍板才转正</div>
+            <div class="guard-desc">沙盒数据达标后必须经你确认拍板，才正式写入 <code>query_queue</code> 长期扩树。</div>
+          </div>
+          <div class="guard-card">
+            <div class="guard-num">GUARDRAIL 04</div>
+            <div class="guard-title">两周期低效自动熔断</div>
+            <div class="guard-desc">连续两个三日报告周期对口率、邮箱率或回复率不达标，自动熔断停跑并归档避坑。</div>
+          </div>
+        </div>
+
+        <!-- 4-Stage Evolution Timeline -->
+        <div class="sec-head">
+          <h2 class="sec-title"><span class="bar"></span>四阶段长期演进时间轴（点击切换查看详单）</h2>
+          <span class="sec-sub">从全链路封板走向「多产品线外推 + 站内自然流量」双向飞轮</span>
+        </div>
+
+        <div class="timeline-grid">
+          <button class="tl-btn active" data-stage="0" onclick="selectStage('0')">
+            <div class="tl-stage">STAGE 0 · 当前（2026-12-17 终态）</div>
+            <div class="tl-title">双阶段全链路封板 · 实战发信期</div>
+            <div class="tl-time">跑通三班倒 + 首批 30–50 封真实回复</div>
+          </button>
+
+          <button class="tl-btn" data-stage="1" onclick="selectStage('1')">
+            <div class="tl-stage">PHASE 1 · 1–2 周后</div>
+            <div class="tl-title">出口归因剪枝 + 多轮跟进序列</div>
+            <div class="tl-time">Day 0/6–7/14 跟进 + 活水首种</div>
+          </button>
+
+          <button class="tl-btn" data-stage="2" onclick="selectStage('2')">
+            <div class="tl-stage">PHASE 2 · 1 个月后</div>
+            <div class="tl-title">达妙 QDD 新轨上线 + 4 层裂变</div>
+            <div class="tl-time">激活关节电机储备池 + 非英语隐形冠军</div>
+          </button>
+
+          <button class="tl-btn" data-stage="3" onclick="selectStage('3')">
+            <div class="tl-stage">PHASE 3 · 中长期</div>
+            <div class="tl-title">独立站 SEO/询盘词双向反哺</div>
+            <div class="tl-time">外推获客 + 站内自然流量双向飞轮</div>
+          </button>
+        </div>
+
+        <div class="tl-detail-panel" id="stage-detail"></div>
+      </section>
+
+    </div>
+  </main>
+
+  <script>
+    /* ==========================================================================
+       1. View Switcher & Offline HTML Export
+       ========================================================================== */
+    function switchTab(tabKey) {
+      document.querySelectorAll('.nav-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.tab === tabKey);
+      });
+      document.querySelectorAll('.view-panel').forEach(panel => {
+        panel.classList.toggle('active', panel.id === 'tab-' + tabKey);
+      });
+    }
+
+    function downloadOfflineHtml() {
+      const htmlContent = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+      const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = '尖兵蓝图-v2.6.html';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    /* ==========================================================================
+       2. View 01: Collapsible Hardening Cards & Watchlist Progress
+       ========================================================================== */
+    function toggleHCard(btn) {
+      const card = btn.closest('.h-card');
+      if (card) card.classList.toggle('open');
+    }
+
+    function updateWatchProgress() {
+      setTimeout(() => {
+        const items = document.querySelectorAll('.watch-item');
+        let done = 0;
+        items.forEach(item => {
+          const chk = item.querySelector('.watch-chk');
+          const isChecked = chk && chk.checked;
+          item.classList.toggle('checked', isChecked);
+          if (isChecked) done++;
+        });
+        const badge = document.getElementById('watch-progress');
+        if (badge) {
+          badge.textContent = `已完成 ${done} / ${items.length}`;
+          badge.className = done === items.length ? 'pill pill-green' : 'pill pill-blue';
+        }
+      }, 0);
+    }
+
+    /* ==========================================================================
+       3. View 02: 3-Tree Architecture Data & Sticky Inspector (v2.6 Live Data)
+       ========================================================================== */
+    const TREE_NODES = {
+      "root": {
+        id: "root",
+        role: "总树根节点（三树并发 + 多对多归因 + 出口回复归因）",
+        title: "尖兵获客总树（leads.db · 551 家）",
+        badge: "v2.6 稳态封板",
+        badgeClass: "pill-green",
+        trunk: null,
+        metrics: [
+          { v: "551", l: "全库线索" },
+          { v: "597", l: "跨树标签" },
+          { v: "228 / 228", l: "断言全绿" }
+        ],
+        queue: "query_queue 剩余 32 条 pending（58 done）；12-17 晚已消化至毛坯池 90 家（60–100 正常，unknown 72 / channel 18），单日验活 53 条（invalid=0）。",
+        reps: "12-15/16/17 共 30 封终版开发信已入 suzhi@robotreal.cn 草稿箱待发；parked_qdd 沉淀 9 家达妙储备潜客。",
+        strategy: "代码封板进入实战发信期；等首批 30–50 封回收销售回复结果后，联合入口跨树标签与出口 3 归因字段启动首刀剪枝。"
+      },
+      "geo/*": {
+        id: "geo/*",
+        role: "地理树干 · 非飞特真渠道稳量底座",
+        title: "地理树（11 国 · 102 家 / 6 国已跑）",
+        badge: "已交付 11 家",
+        badgeClass: "pill-blue",
+        trunk: "geo",
+        metrics: [
+          { v: "95 / 102", l: "存量富化" },
+          { v: "46 家", l: "带公开邮箱" },
+          { v: "12 家", l: "验活可用" }
+        ],
+        queue: "美/意/法/德/英/波 6 国已跑完（18 词 done），剩余荷/捷/日/澳/加 5 国共 12 条 pending 排队。",
+        reps: "3emodels.it、modellismovl.com、haertle.de、mg-modellbau.de、rc-diffusion.com、educabot.fr、leobotics.com、r-models.eu",
+        strategy: "13:00 班优先消化英/波新抓存货并走免费 Reoon 验活；写信强制配对独立站 $6–$12 走量 SKU + 贴牌 + 欧盟精准国别 VAT。"
+      },
+      "geo/us": { id: "geo/us", role: "美国本地模型与机器人渠道", title: "美国（geo/us）", badge: "已交付 4 家", badgeClass: "pill-blue", trunk: "geo", metrics: [{v:"23 家",l:"入池"},{v:"4 家",l:"验活"},{v:"4 家",l:"已交付"}], queue: "首轮 3 条队列词已跑完（3/3 done）", reps: "rchobbync.com（12-15 已出信）、rchobbypros.com", strategy: "美国非欧盟免写 VAT，重点切 7 天混批与 private label，继续消化存量带邮店铺。" },
+      "geo/it": { id: "geo/it", role: "意大利语动态模型与机器人店", title: "意大利（geo/it · 22% VAT）", badge: "已交付", badgeClass: "pill-blue", trunk: "geo", metrics: [{v:"18 家",l:"入池"},{v:"8 家",l:"带邮箱"},{v:"22%",l:"欧盟 VAT"}], queue: "首轮 3 条队列词已跑完（3/3 done）", reps: "3emodels.it（DS-S014M 入门对位）、modellismovl.com（DS-S020）、bizmodel.it、hely-go.net", strategy: "意国同城模型圈错开 SKU 档位防撞车；13:00 班继续消化剩余 4 家意大利带邮待验店铺。" },
+      "geo/fr": { id: "geo/fr", role: "法语机器人与 RC 模型渠道", title: "法国（geo/fr · 20% VAT）", badge: "双决策人就绪", badgeClass: "pill-blue", trunk: "geo", metrics: [{v:"16 家",l:"入池"},{v:"9 家",l:"带邮箱"},{v:"20%",l:"欧盟 VAT"}], queue: "首轮 3 条队列词已跑完（3/3 done）", reps: "educabot.fr（Founder Adrien Payet · TTL 生态）、leobotics.com（Louis Mamelle · catch_all 控量）、rc-diffusion.com、breizh-modelisme.com", strategy: "Educabot 已定向 repick 挖出创始人（valid），次日进卡直打 DS-SY15A TTL 串行总线；Leobotics 按单日 ≤1 catch_all 控量。" },
+      "geo/de": { id: "geo/de", role: "德语区模型与工程分销商", title: "德国（geo/de · 19% VAT）", badge: "已交付 4 家", badgeClass: "pill-blue", trunk: "geo", metrics: [{v:"14 家",l:"入池"},{v:"4 家",l:"验活"},{v:"19%",l:"欧盟 VAT"}], queue: "首轮 3 条队列词已跑完（3/3 done）", reps: "cs-shop.de、voltmaster.de（12-15）、haertle.de（DS-S020）、mg-modellbau.de（DS-S015M 船模防水）、natterer-modellbau.de、f3x.de", strategy: "德国 Impressum 邮箱披露极全，已加德国律所模板域黑名单；按货架定位严格区分入门/中端/船模防水 SKU。" },
+      "geo/uk": { id: "geo/uk", role: "英国机器人与模型分销商", title: "英国（geo/uk）", badge: "首轮已跑 · 待加工", badgeClass: "pill-blue", trunk: "geo", metrics: [{v:"15 家",l:"入池"},{v:"8 家",l:"带邮箱"},{v:"3 / 3",l:"队列已跑"}], queue: "首轮 3 条队列词已跑完，8 家带邮待 13:00 下午班快筛与 Reoon 验活", reps: "英国本土非飞特机器人与模型商店（脱欧后不写欧盟 VAT）", strategy: "重点排查飞特欧洲存量，消化 8 家带邮存货转化成下一批渠道弹药。" },
+      "geo/pl": { id: "geo/pl", role: "波兰机器人与电子创客渠道", title: "波兰（geo/pl · 23% VAT）", badge: "首轮已跑 · 待加工", badgeClass: "pill-blue", trunk: "geo", metrics: [{v:"11 家",l:"入池"},{v:"5 家",l:"带邮箱"},{v:"3 / 3",l:"队列已跑"}], queue: "首轮 3 条队列词已跑完，5 家带邮待 13:00 下午班快筛与验活", reps: "波兰语机器人配件与模型分销商（含 23% VAT 税率已入表）", strategy: "东欧高增速节点，跑完下午班验活后评估有效邮箱率与留存。" },
+      "geo/nl": { id: "geo/nl", role: "荷兰工程与机器人渠道", title: "荷兰（geo/nl · 21% VAT）", badge: "待跑 3 词", badgeClass: "pill-amber", trunk: "geo", metrics: [{v:"0",l:"待入池"},{v:"3 词",l:"pending"},{v:"21%",l:"欧盟 VAT"}], queue: "3 条 pending 排队中", reps: "荷语/英语区机器人与创客渠道（西欧物流枢纽）", strategy: "排队待跑，重点排查飞特欧洲存量。" },
+      "geo/cz": { id: "geo/cz", role: "捷克 RC 模型与创客店", title: "捷克（geo/cz · 21% VAT）", badge: "待跑 3 词", badgeClass: "pill-amber", trunk: "geo", metrics: [{v:"0",l:"待入池"},{v:"3 词",l:"pending"},{v:"21%",l:"欧盟 VAT"}], queue: "3 条 pending 排队中", reps: "捷克语航模与机器人配件店（中欧模型强国）", strategy: "排队待跑，验证东欧小语种邮箱可达率。" },
+      "geo/jp": { id: "geo/jp", role: "日本精密舵机与机器人商店", title: "日本（geo/jp）", badge: "待跑 3 词", badgeClass: "pill-amber", trunk: "geo", metrics: [{v:"0",l:"待入池"},{v:"3 词",l:"pending"},{v:"亚太",l:"精密市场"}], queue: "3 条 pending 排队中", reps: "日本本土机器人配件与套件店", strategy: "日本站表单比例高，跑完后关注 form_queue 占比。" },
+      "geo/au": { id: "geo/au", role: "澳大利亚机器人与 RC 分销商", title: "澳大利亚（geo/au）", badge: "待跑 2 词", badgeClass: "pill-amber", trunk: "geo", metrics: [{v:"0",l:"待入池"},{v:"2 词",l:"pending"},{v:"英语",l:"零障碍"}], queue: "2 条 pending 排队中", reps: "澳洲本土机器人与模型零售商", strategy: "排队待跑，英文沟通顺畅。" },
+      "geo/ca": { id: "geo/ca", role: "加拿大机器人与工业配件渠道", title: "加拿大（geo/ca）", badge: "待跑 1 词", badgeClass: "pill-amber", trunk: "geo", metrics: [{v:"0",l:"待入池"},{v:"1 词",l:"pending"},{v:"北美",l:"与美互补"}], queue: "1 条 pending 排队中", reps: "北美英/法语机器人分销商", strategy: "排队待跑，与美国渠道池互补。" },
+
+      "industry/*": {
+        id: "industry/*",
+        role: "行业树干 · 全球高毛利终端整机厂",
+        title: "行业树（5 大高毛利终端 · 3 枝首轮跑完）",
+        badge: "高产主力",
+        badgeClass: "pill-green",
+        trunk: "industry",
+        metrics: [
+          { v: "103 家", l: "三主力枝入池" },
+          { v: "13 家", l: "已交付成卡" },
+          { v: "6 词", l: "pending 待跑" }
+        ],
+        queue: "仿生装置 / PTZ 云台 / 仿生假肢 3 枝首轮均已跑完；测试夹具(4) 与 无人机挂载(2) 共 6 词待跑。",
+        reps: "Aether Biomedical、Ottobock、Indestroom (Erworkshop)、Encirco、LF Studios、Animal Makers、2B Security",
+        strategy: "最高毛利与定制大单来源；Hunter 额度优先倾斜此树干，并由四关挑刺严格把关技术路线与行业准入门槛。"
+      },
+      "industry/animatronics": { id: "industry/animatronics", role: "主题公园 / 鬼屋 / 密室仿生装置工作室", title: "仿生装置（industry/animatronics）", badge: "高产主力", badgeClass: "pill-green", trunk: "industry", metrics: [{v:"39 家",l:"入池"},{v:"25 家",l:"带邮箱"},{v:"5 家",l:"已交付"}], queue: "首轮 6 词已跑完（6/6 done）", reps: "Encirco、LF Studios、Animal Makers、CineMagic、Advanced Animations（PR 转发版）、Indestroom/Erworkshop（12-16）", strategy: "最对口舵机定制的垂类之一；公关邮箱自动走 pr_redirect 转发话术，已加固国内恐龙厂过滤。" },
+      "industry/ptz": { id: "industry/ptz", role: "工业 / 安防 / 测绘云台整机厂", title: "PTZ 云台（industry/ptz）", badge: "已清 ITAR 雷", badgeClass: "pill-green", trunk: "industry", metrics: [{v:"33 家",l:"入池"},{v:"6 家",l:"已交付"},{v:"23 家",l:"已剔除"}], queue: "首轮 6 词已跑完（6/6 done）", reps: "2B Security、J-Systems；已硬剔 GSS（直驱力矩电机+ITAR）、Bel-india（国企军工）、Triyosys（武器站）", strategy: "classify.py 已加入 ITAR/军警云台硬拦截；后续写信前必须检索确认使用舵机而非直驱无框力矩电机。" },
+      "industry/bionics": { id: "industry/bionics", role: "医疗仿生手 / 肌电假肢硬件商", title: "仿生手与假肢（industry/bionics）", badge: "首轮跑完 · 具名采购", badgeClass: "pill-green", trunk: "industry", metrics: [{v:"31 家",l:"入池"},{v:"2 家",l:"12-16 成卡"},{v:"6 / 6",l:"队列已跑"}], queue: "首轮 6 词已跑完（6/6 done）", reps: "Aether Biomedical（Supply Chain Manager Paweł）、Ottobock（Head of Procurement Adrian）、Covvi、Esper Bionics", strategy: "采购决策人质量极高，但医疗审核周期以年计；统一用「样机验证 / 二供评估 + 规格与测试数据」口吻，不拿消费电子 7 天量产当卖点。" },
+      "industry/fixture": { id: "industry/fixture", role: "产线自动化测试夹具与转台厂", title: "自动化测试夹具（industry/fixture）", badge: "待跑 4 词", badgeClass: "pill-amber", trunk: "industry", metrics: [{v:"4 词",l:"pending"},{v:"高复购",l:"工业工装"},{v:"待跑",l:"排队中"}], queue: "4 条 pending 排队中", reps: "海外非标自动化测试夹具与分度转台制造商", strategy: "快筛严格区分 5–33V DC 舵机 vs 纳米压电台（如已剔 SmarAct）与 220V AC 伺服。" },
+      "industry/agri-drone": { id: "industry/agri-drone", role: "农业/巡检无人机挂载与投放机构", title: "无人机挂载（industry/agri-drone）", badge: "待跑 2 词", badgeClass: "pill-amber", trunk: "industry", metrics: [{v:"2 词",l:"pending"},{v:"IPX7",l:"匹配 W 系"},{v:"严控合规",l:"不公开推"}], queue: "2 条 pending 排队中", reps: "海外农业/民用巡检无人机抛投挂载机构厂商", strategy: "严守无人机合规边界，排除敏感地区与军警用途，精准匹配民用 W 系列防水重载。" },
+
+      "ecosystem/*": {
+        id: "ecosystem/*",
+        role: "生态树干 · 按技术/交易载体获客（含 QDD 留种）",
+        title: "生态树（4 条载体通道）",
+        badge: "全源已拉齐",
+        badgeClass: "pill-green",
+        trunk: "ecosystem",
+        metrics: [
+          { v: "131 家", l: "四通道累计" },
+          { v: "2 主力", l: "GH + 套件" },
+          { v: "QDD", l: "达妙留种池" }
+        ],
+        queue: "kit-shop 6 条 pending；GitHub 日跑；PDF 周一慢养；众筹人工专项。",
+        reps: "TRS（19-DoF 开源手）、Barnabas Robotics（12-16 成卡）、STEMpedia、OpenARM（QDD 储备池）",
+        strategy: "三源均已拉齐 root_domain 与 candidate_nodes；对开源机械臂执行「总线舵机即刻打 / QDD 关节电机打标暂存」双轨分流。"
+      },
+      "ecosystem/opensource-gh": { id: "ecosystem/opensource-gh", role: "GitHub 开源机器人硬件团队", title: "开源生态（opensource-gh）", badge: "主力 + QDD 留种", badgeClass: "pill-green", trunk: "ecosystem", metrics: [{v:"76 家",l:"入池"},{v:"10 家",l:"验活"},{v:"2 家",l:"已交付"}], queue: "harvest_daily.py 日常抓取", reps: "TRS（12-15 范本信）、OpenARM（#35 已打标「待关节电机/达妙上线」暂存）", strategy: "桌面低成本总线舵机项目直接进卡；使用达妙/QDD/CAN-FD 的高反驱臂打标暂存，等达妙入库后一键唤醒。" },
+      "ecosystem/kit-shop": { id: "ecosystem/kit-shop", role: "欧美商业机器人套件独立站", title: "商业套件站（kit-shop）", badge: "待跑 6 词", badgeClass: "pill-amber", trunk: "ecosystem", metrics: [{v:"16 家",l:"入池"},{v:"1 家",l:"已交付"},{v:"6 词",l:"pending"}], queue: "6 条 pending 排队中", reps: "Barnabas Robotics（12-16 降级为 component compliance docs 合规口径）、STEMpedia、MeArm", strategy: "面向儿童套件须守住合规边界，只提供手头可兑现的部件合规文档，不越界承诺整机 EN71/CPSIA 测试报告。" },
+      "ecosystem/pdf-manual": { id: "ecosystem/pdf-manual", role: "设备规格书与手册反查（D 轨）", title: "技术手册（pdf-manual）", badge: "已降级 · 周一慢养", badgeClass: "pill-slate", trunk: "ecosystem", metrics: [{v:"16 家",l:"入池"},{v:"2 家",l:"验活"},{v:"1 家",l:"已交付"}], queue: "仅每周一慢养，不占工作日预算", reps: "特种云台与自动化设备规格书", strategy: "已补齐 root_domain 与 candidate_nodes，杜绝 NULL 绕过部分唯一索引。" },
+      "ecosystem/crowdfunding": { id: "ecosystem/crowdfunding", role: "Kickstarter / Crowd Supply 硬件众筹", title: "硬件众筹（crowdfunding）", badge: "已暂停日更", badgeClass: "pill-slate", trunk: "ecosystem", metrics: [{v:"23 家",l:"历史样本"},{v:"22 家",l:"已剔除"},{v:"2–4周",l:"人工专项"}], queue: "已从自动化日更移除", reps: "筹资 $50K–$1M 硬件初创团队", strategy: "改为每 2–4 周一次人工半自动专项，不浪费自动化资源。" }
+    };
+
+    let allExpanded = true;
+
+    function selectTree(nid) {
+      const d = TREE_NODES[nid];
+      if (!d) return;
+
+      document.querySelectorAll('.tree-root, .trunk-head, .leaf-item').forEach(el => {
+        el.classList.toggle('selected', el.dataset.nid === nid);
+      });
+      document.querySelectorAll('.trunk-block, .leaf-wrap').forEach(el => el.classList.remove('path-active'));
+
+      if (d.trunk) {
+        const tb = document.getElementById('trunk-' + d.trunk);
+        if (tb) {
+          tb.classList.add('path-active');
+          if (tb.classList.contains('collapsed')) toggleTrunk(d.trunk);
+        }
+      }
+      const el = document.querySelector(`[data-nid="${CSS.escape(nid)}"]`);
+      if (el) {
+        const lw = el.closest('.leaf-wrap');
+        if (lw) lw.classList.add('path-active');
+      }
+
+      document.getElementById('tree-inspector').innerHTML = `
+        <div class="ins-head">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <span class="mono" style="font-size:11px;font-weight:700;color:var(--purple);">${d.id}</span>
+            <span class="pill ${d.badgeClass}">${d.badge}</span>
+          </div>
+          <div style="font-size:16px;font-weight:700;color:var(--ink);">${d.title}</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">目标角色：${d.role}</div>
+        </div>
+        <div class="ins-body">
+          <div class="ins-metrics">
+            ${d.metrics.map(m => `<div class="ins-metric"><div class="v">${m.v}</div><div class="l">${m.l}</div></div>`).join('')}
+          </div>
+          <div>
+            <div class="ins-sec-label">查询队列与存量进度</div>
+            <div class="ins-box">${d.queue}</div>
+          </div>
+          <div>
+            <div class="ins-sec-label">代表公司 / 抓取范围</div>
+            <div class="ins-box">${d.reps}</div>
+          </div>
+          <div>
+            <div class="ins-sec-label">剪枝与下一步策略</div>
+            <div class="ins-strategy">${d.strategy}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function toggleTrunk(key) {
+      const tb = document.getElementById('trunk-' + key);
+      if (!tb) return;
+      const collapsed = tb.classList.toggle('collapsed');
+      const btn = tb.querySelector('.trunk-toggle');
+      if (btn) btn.textContent = collapsed ? '+' : '−';
+    }
+
+    function toggleAllTrunks() {
+      allExpanded = !allExpanded;
+      document.querySelectorAll('.trunk-block').forEach(tb => {
+        tb.classList.toggle('collapsed', !allExpanded);
+        const btn = tb.querySelector('.trunk-toggle');
+        if (btn) btn.textContent = allExpanded ? '−' : '+';
+      });
+      document.getElementById('btn-expand-all').textContent = allExpanded ? '全部收起' : '全部展开';
+    }
+
+    function filterTree(state) {
+      document.querySelectorAll('[data-tfilter]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.tfilter === state);
+      });
+      document.querySelectorAll('.leaf-item').forEach(el => {
+        if (state === 'all') el.classList.remove('dimmed');
+        else el.classList.toggle('dimmed', el.dataset.state !== state);
+      });
+    }
+
+    /* ==========================================================================
+       4. View 03: 6-Layer 15-Node Pipeline Inspector & Fate Highlighter
+       ========================================================================== */
+    const STEP_DETAILS = {
+      "00": { code: "STEP 00 · LAYER 0", title: "上线体检", cost: "228 条断言", cmd: "python tools/health_check.py\npython tools/test_invariants.py", io: "只读扫描 45 个活跃脚本、classify 中文自检与 leads.db 约束", rule: "扫描 0x08 退格符、语法编译与 228/228 回归断言（覆盖风险词/区域优先/SKU配额/hook配额/GitHub限流等），任一失败立即中止。" },
+      "01": { code: "STEP 01 · LAYER 0", title: "三树轻采入库", cost: "毛坯<60开采", cmd: "python tools/harvest_tavily.py  # 3 Key 轮换\npython tools/harvest_daily.py   # GITHUB_TOKEN 5000/h\npython tools/harvest_pdf.py     # 周一", io: "写 candidates (root_domain UNIQUE) + candidate_nodes (597 跨树标签)", rule: "受毛坯水位线控制（<60 开采 / ≥100 停采）；sources.json 已扩 10 个噪音黑名单；harvest_daily 命中限流立即保存优雅退出。" },
+      "02": { code: "STEP 02 · LAYER 1", title: "官网富化 + ccTLD 补国", cost: "0 API 额度", cmd: "python tools/enrich_candidates.py --limit 45\npython tools/enrich_candidates.py --cc-tld", io: "写 candidates.fetched / emails / servo_hits / location", rule: "抓取首页与邮箱、过滤律所模板域；新增 --cc-tld 按域名后缀免费补国家（已实填 61 条），配合 country_norm 归一化。" },
+      "03": { code: "STEP 03 · LAYER 1", title: "三桶与敏感分流", cost: "0 API 额度", cmd: "python tools/classify.py --write", io: "写 candidates.bucket (terminal / channel_parked / hard_reject / unknown)", rule: "已补入中文分销/制造商词防中文背调滞留 unknown；HARD 新增 ITAR / gyro-stabiliz / law enforcement 硬拦截。" },
+      "04": { code: "STEP 04 · LAYER 1", title: "控股排查（Hunter 暂停）", cost: "0 积分", cmd: "python tools/ownership_check.py\n# company_info.py 因 Hunter 429 暂停至 2027-01-11", io: "写 parent_co / prio_override", rule: "07:00/13:00 已移除 company_info.py 避免 429 阻塞，由免费 ccTLD 补国接力；ownership_check 持续拦截国企/军工母公司控股。" },
+      "05A": { code: "STEP 05A · LAYER 2", title: "终端快筛 + QDD 留种", cost: "13:00 批量加工", cmd: "Agent 并行 web_extract 快筛 15–20 家写 f_what + location", io: "更新 f_what / bucket / location，或标 rejected / QDD 暂存", rule: "非舵机（纳米压电/直驱云台/军警武器站/整机分销）直接 rejected；QDD 准直驱/达妙/人形四足潜客打标「待关节电机/达妙上线」暂存不误杀。" },
+      "05B": { code: "STEP 05B · LAYER 2", title: "渠道客观探针与快筛", cost: "严拦飞特", cmd: "python tools/channel_probe.py <domains>\npython tools/channel_queue.py", io: "写 channel_parked 的 f_what / location 或拦截飞特代理", rule: "客观统计竞品品牌并严拦飞特（FEETECH）欧洲存量，补齐准确国家供二阶段匹配欧盟 VAT 税率。" },
+      "06": { code: "STEP 06 · LAYER 3", title: "免费定人 + 旁证捞邮", cost: "Tavily 3 Key", cmd: "python tools/deep_probe.py\npython tools/email_hunt.py --infer-dm", io: "写 emails / email_context / inferred_dm (待验真暂不写 f_contact)", rule: "官网/旁证捞 403 站点公开邮 + --infer-dm 姓名转写生成 3 格式候选邮（strict_company 防串人），仅 verify_api 验真后才晋升 f_contact。" },
+      "07": { code: "STEP 07 · LAYER 3", title: "Hunter 双联系人补全", cost: "22 Search 余量", cmd: "python tools/hunter.py fill --dry-run\npython tools/hunter.py fill --limit 3 --commit\npython tools/hunter.py repick <domain> --commit", io: "写 hunter_email/name/position + hunter_usage", rule: "WRONG_WORDS 拦公关；放宽 role_account/无职位/跨域名终端与 delivered；高潜渠道（Educabot/Leobotics）可定向 repick，验真 valid 才覆盖。" },
+      "08": { code: "STEP 08 · LAYER 3", title: "Reoon 3 Key 择优验活", cost: "60 条/天", cmd: "python tools/verify_api.py --phase a  # 需 09:00 前人工刷新 3 后台", io: "写 verify_status(status_map) + usage_log + 6 行漏斗看板", rule: "3 把 Key 合计 60/天（instant 200 熔断锁死）；phase_a_key 按「欧美终端+推导邮 → 欧美终端 → 渠道/新兴」插队；命中 valid/safe 才晋升 f_contact。" },
+      "09": { code: "STEP 09 · LAYER 4", title: "深背调与成品入库", cost: "13:00 预制", cmd: "python tools/apply_daily_fill.py", io: "写 f_pain / f_hook / f_timing / f_contact / f_contact_title", rule: "仅对验活通过者补全三字段，跨域名/缺职位个人邮必须反查真实姓名与职能回库（如 Leobotics Louis Mamelle），严禁占位词。" },
+      "10": { code: "STEP 10 · LAYER 4", title: "四重硬门禁出卡", cost: "终端6+渠道≤4", cmd: "python tools/daily_card.py --dry\npython tools/daily_card.py --commit", io: "输出 客户卡-YYYY-MM-DD.xlsx → 写 delivered_on", rule: "① risk_guard 11词硬拦 ② 渠道硬上限 ≤4 且按 region_rank 欧美日澳优先 ③ catch_all 单日 1 席优先终端 ④ delivered_on/sent_on 双防重，宁缺毋滥。" },
+      "11": { code: "STEP 11 · LAYER 4", title: "复盘与双向归因", cost: "3 天闸门", cmd: "python tools/report_3d.py --days 3 --write", io: "联合 usage_log / candidate_nodes / outreach_drafts / feedback", rule: "汇总采集、漏斗、额度与跨树标签；结合销售回传的真实回复/转介结果，对入口树枝与出口话术做双向归因剪枝。" },
+      "12": { code: "STEP 12 · LAYER 5", title: "5 级硬路由 + 风险双拦", cost: "工作日 08:15", cmd: "python tools/outreach_route.py --date YYYY-MM-DD", io: "输出 _outreach_todo_YYYYMMDD.json（按实数动态出单）", rule: "1 渠道 / 2 工程 / 3 采购 / 4 CEO(51+) / 5 务实定制 + pr_redirect；同步挂 risk_guard 风险词双拦，遇 unknown/空国别直接报错阻断。" },
+      "13": { code: "STEP 13 · LAYER 5", title: "三维度强选品 + 五关挑刺", cost: "站点仓 products.json", cmd: "Agent 写 _outreach_drafts_YYYYMMDD.json + 反向举证 3 错", io: "产出 subject / body + 3 归因字段 (hook_type / sku_price_tag / gate_tag)", rule: "新增第 1 关物理尺寸校核（微舵≤25g vs 标准 40×20mm vs 防水半铝框）+ 三维度强选品（外形/协议/整机售价带）+ 同行不复用论证，统一署名 Suzhi Ou。" },
+      "14": { code: "STEP 14 · LAYER 5", title: "硬质检 + 推箱 + 同步", cost: "suzhi@ IMAP 幂等", cmd: "python tools/outreach_push.py --date YYYY-MM-DD --dry-run\npython tools/outreach_push.py --date YYYY-MM-DD\npython tools/outreach_push.py --sync-sent", io: "写 outreach_drafts + Excel「首封开发信」+ 推 suzhi@robotreal.cn 草稿箱", rule: "硬锁单 SKU ≤4、hook_type ≤3、dispatch within 7 days（拦 ship…within 7 days）、英国无 VAT、正文唯一 ? 落结尾、相似度 <40%；点发后 --sync-sent 回填。" }
+    };
+
+    function selectStep(sKey) {
+      const d = STEP_DETAILS[sKey];
+      if (!d) return;
+      document.querySelectorAll('.step-card').forEach(el => {
+        el.classList.toggle('selected', el.dataset.s === sKey);
+      });
+      document.getElementById('step-inspector').innerHTML = `
+        <div class="ins-head">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <span class="mono" style="font-size:11px;font-weight:700;color:var(--blue);">${d.code}</span>
+            <span class="pill pill-slate">${d.cost}</span>
+          </div>
+          <div style="font-size:16px;font-weight:700;color:var(--ink);">${d.title}</div>
+        </div>
+        <div class="ins-body">
+          <div>
+            <div class="ins-sec-label">执行脚本与命令</div>
+            <div class="ins-code">${d.cmd}</div>
+          </div>
+          <div>
+            <div class="ins-sec-label">关键表与读写口径</div>
+            <div class="ins-box">${d.io}</div>
+          </div>
+          <div>
+            <div class="ins-sec-label">门禁与防坑规则</div>
+            <div class="ins-strategy">${d.rule}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function setMode(mode) {
+      document.getElementById('btn-workday').classList.toggle('active', mode === 'workday');
+      document.getElementById('btn-weekend').classList.toggle('active', mode === 'weekend');
+      document.querySelectorAll('[data-wk-skip="true"]').forEach(el => {
+        el.classList.toggle('weekend-skip', mode === 'weekend');
+      });
+    }
+
+    const PATH_DESCS = {
+      all: "",
+      P1: "优质终端路径：00–04 免费预检(ccTLD) → 05A 双关细筛写 f_what → 06 免费定人 infer-dm / 旁证捞邮 → 08 Reoon 3 Key 插队验活 → 09–10 四重硬门禁出卡 → 12–14 五关挑刺 + 三维度选品 + 推 suzhi@ 草稿箱。",
+      P2: "P4 真渠道路径：01–04 地理树入池 → 05B channel_probe 拦飞特 → 08 Reoon 免费验活 → 09–10 按 region_rank 欧美优先且 ≤4 封顶出卡 → 12–14 欧盟国别 VAT（英国不写）+ 实值 SKU 推 suzhi@ 草稿箱。",
+      P3: "隔离与储备路径：08 测出通配/纯表单归 form_queue 控量；05A 识别为 QDD 准直驱/达妙/人形四足潜客（如 OpenARM）打标「待关节电机/达妙上线」暂存，不进当前舵机卡、不误杀。",
+      P4: "免费前置拦截 hard_reject：同行/飞特欧洲代理/中国厂/ITAR 军警云台/压电定位台/成品整机分销 → 在 03 或 05A/05B 免费阶段直接淘汰，0 额度消耗。"
+    };
+
+    function highlightPath(pKey) {
+      document.querySelectorAll('[data-path]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.path === pKey);
+      });
+      const banner = document.getElementById('path-banner');
+      if (pKey === 'all') {
+        banner.classList.remove('visible');
+        document.querySelectorAll('.step-card').forEach(el => el.classList.remove('highlighted', 'dimmed'));
+      } else {
+        banner.textContent = PATH_DESCS[pKey];
+        banner.classList.add('visible');
+        document.querySelectorAll('.step-card').forEach(el => {
+          const ok = (el.dataset.paths || '').split(',').includes(pKey);
+          el.classList.toggle('highlighted', ok);
+          el.classList.toggle('dimmed', !ok);
+        });
+      }
+    }
+
+    /* ==========================================================================
+       5. View 04: 4-Stage Evolution Timeline (v2.6)
+       ========================================================================== */
+    const STAGE_DETAILS = {
+      "0": {
+        left: "<strong>Stage 0（当前 · 2026-12-17 v2.6 稳态封板）：</strong>全链路彻底封板（<strong>228/228 断言全绿</strong>、45 活跃脚本、<strong>30 封终版草稿</strong>入 <code>suzhi@robotreal.cn</code>、Reoon 3 Key 60/天、GitHub Token 5,000/时、双水位线 + 6 行看板 + 5 关挑刺 + 单 SKU ≤4），正式停手改代码，切入<strong>实战发信与市场反馈期</strong>。",
+        right: "核心交付物：销售点发 30 封实弹并跑 --sync-sent；12-18 已稳锁 6 终端 + 4 渠道 = 10 家；每日 09:00 刷新 3 Reoon 后台，下午班把待验池蓄回 40–60。"
+      },
+      "1": {
+        left: "<strong>Phase 1（3–14 天后）：</strong>追踪 30–50 封实弹的退信率、欧美 OOO 休假回复与真实询盘，基于 <code>outreach_drafts</code> 3 归因字段与 <code>candidate_nodes</code> 执行首轮「剪弱扩强」；若 <code>catch_all</code> 无退信可放宽至 2 席/天；同步上线 <strong>3 封封顶跟进序列</strong>（Day 0 / 6–7 / 14，每封带新信息、不发 Just checking in）。",
+        right: "核心交付物：首份基于真实回复数据的归因剪枝清单；3 封封顶跟进序列；2027-01-11 后评估是否重启 Hunter 额度。"
+      },
+      "2": {
+        left: "<strong>Phase 2（1 个月后）：</strong>随<strong>达妙（Damiao）QDD 关节电机</strong>入库 <code>products.json</code>，一键激活「待关节电机/达妙上线」储备池（如 OpenARM 等人形/四足/高反驱机械臂），单开 QDD 路由与 CAN-FD 话术；同步对赢家舵机垂类向下裂变 <strong>4 层节点</strong>（国家 × 本地语言 × 行业 × 方法），扩充多 Tavily Key 支撑深挖。",
+        right: "核心交付物：舵机 + QDD 关节电机双产品线获客引擎；赢家垂类池容扩大 5–10 倍，消除单语种见底风险。"
+      },
+      "3": {
+        left: "<strong>Phase 3（中长期）：</strong>打通 <code>robotreal.cn</code> 独立站 SEO 自然搜索词与高意向询盘着陆页回流，将站内真实买家需求与成交 SKU 自动反哺给「尖兵」采集树与开发信对位库，形成<strong>「多产品线外推 + 站内自然流量」双向归因飞轮</strong>。",
+        right: "核心交付物：全自动外呼与入站协同的自进化 B2B 硬件获客系统。"
+      }
+    };
+
+    function selectStage(stKey) {
+      document.querySelectorAll('.tl-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.stage === stKey);
+      });
+      const d = STAGE_DETAILS[stKey];
+      document.getElementById('stage-detail').innerHTML = `
+        <div style="font-size:13.5px;line-height:1.68;">${d.left}</div>
+        <div style="background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.14);border-radius:10px;padding:14px 16px;font-size:12.5px;color:#E2E8F0;">
+          <div class="mono" style="font-size:11px;color:#60A5FA;font-weight:700;margin-bottom:5px;">STAGE DELIVERABLES</div>
+          <div>${d.right}</div>
+        </div>
+      `;
+    }
+
+    /* ==========================================================================
+       6. Initialize Default States
+       ========================================================================== */
+    window.addEventListener('DOMContentLoaded', () => {
+      selectTree('geo/*');
+      selectStep('13');
+      selectStage('0');
+    });
+  </script>
+
+</body>
+</html>

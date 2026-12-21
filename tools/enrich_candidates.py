@@ -1,0 +1,313 @@
+"""
+候选富化（机械层）
+
+对 candidates 里有官网的条目做确定性取证：公司做什么、有没有舵机信号、
+有没有公开邮箱、在用什么供应商。产出 facts 供上层写破冰句。
+
+不写破冰句、不做判断——那是 agent 的活。
+
+用法：
+    python tools/enrich_candidates.py            # 富化全部 new 候选
+    python tools/enrich_candidates.py --limit 20 # 只跑前 N 个
+    python tools/enrich_candidates.py --report   # 看富化结果与评分
+"""
+import argparse
+import re
+import sqlite3
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from country_norm import normalize_country  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+DB = ROOT / "02-线索" / "leads.db"
+
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+      "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+
+# 不可能是客户的域名（代码托管、视频、学术页、社交）
+JUNK_DOMAIN = re.compile(
+    r"(github\.io|gitlab\.io|youtube\.com|youtu\.be|t\.me|linkedin\.com|"
+    r"twitter\.com|x\.com|facebook\.com|instagram\.com|medium\.com|"
+    r"blogspot\.|wordpress\.com|notion\.site|hackaday\.io|arxiv\.org|"
+    r"google\.com|docs\.google|forms\.gle)", re.I)
+
+# 舵机/关节信号词（出现说明确实在做关节设备）
+SERVO_SIGNAL = re.compile(
+    r"\b(servo|actuator|joint|gripper|robot arm|robotic arm|manipulator|"
+    r"quadruped|biped|exoskeleton|gimbal|bionic|prosthe|animatronic)\b", re.I)
+
+# 现用供应商信号
+SUPPLIER_SIGNAL = {
+    "FEETECH": r"feetech|sts3215|sts3032|st3020|scs?15",
+    "DYNAMIXEL": r"dynamixel|robotis|\bxl-?320\b|\bxl-?430\b|\bax-?12",
+    "HIWONDER": r"hiwonder|lx-?16a|\blx-?224\b",
+    "HERKULEX": r"herkulex",
+    "Savox": r"savox",
+    "TowerPro": r"tower ?pro|sg90|mg996",
+    "Waveshare": r"waveshare|st3215|sc09",
+    "LeRobot": r"lerobot|so-?arm",
+}
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+BAD_EMAIL = re.compile(r"(noreply|no-reply|example\.|sentry|wixpress|\.png|\.jpg|"
+                       r"yourdomain|@domain\.com|@email\.com|@2x|u003e|it-recht-kanzlei\.de|haendlerbund\.de|e-recht24\.de|trustedshops\.de)", re.I)
+
+ENRICH_COLS = """
+ALTER TABLE candidates ADD COLUMN fetched INTEGER DEFAULT 0;
+ALTER TABLE candidates ADD COLUMN title TEXT;
+ALTER TABLE candidates ADD COLUMN summary TEXT;
+ALTER TABLE candidates ADD COLUMN servo_hits INTEGER DEFAULT 0;
+ALTER TABLE candidates ADD COLUMN suppliers TEXT;
+ALTER TABLE candidates ADD COLUMN emails TEXT;
+ALTER TABLE candidates ADD COLUMN score INTEGER DEFAULT 0;
+ALTER TABLE candidates ADD COLUMN enriched_on TEXT;
+"""
+
+
+def ensure_cols(con):
+    have = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    for line in ENRICH_COLS.strip().split(";"):
+        line = line.strip()
+        if not line:
+            continue
+        col = line.split("ADD COLUMN")[1].split()[0]
+        if col not in have:
+            con.execute(line)
+    con.commit()
+
+
+# ccTLD → 中文标准国名（2026-12-17：0 成本补空 location，仅当 location 为空时写入）
+CCTLD_MAP = {
+    ".de": "德国", ".fr": "法国", ".uk": "英国", ".it": "意大利", ".nl": "荷兰",
+    ".pl": "波兰", ".jp": "日本", ".au": "澳大利亚", ".ca": "加拿大", ".ch": "瑞士",
+    ".se": "瑞典", ".dk": "丹麦", ".es": "西班牙",
+    ".cn": "中国", ".hk": "中国香港", ".tw": "中国台湾",
+    ".ru": "俄罗斯", ".su": "俄罗斯", ".ir": "伊朗", ".in": "印度",
+}
+
+
+def cctld_country(domain):
+    """按 ccTLD 推国家（.co.uk 命中 .uk）；认不出返回 ''"""
+    d = (domain or "").strip().lower().rstrip(".")
+    if not d or "." not in d:
+        return ""
+    for suf in sorted(CCTLD_MAP, key=len, reverse=True):
+        if d == suf[1:] or d.endswith(suf):
+            return normalize_country(CCTLD_MAP[suf])
+    return ""
+
+
+def fill_cc_tld(con):
+    """只给 location 为空的候选补国别（已有值一律不动）"""
+    rows = con.execute("""SELECT id, domain FROM candidates
+                          WHERE TRIM(COALESCE(location,''))='' AND COALESCE(domain,'')<>''""").fetchall()
+    n = 0
+    for r in rows:
+        cn = cctld_country(r["domain"])
+        if cn:
+            cur = con.execute("""UPDATE candidates SET location=? WHERE id=?
+                                 AND TRIM(COALESCE(location,''))=''""", (cn, r["id"]))
+            n += cur.rowcount
+    con.commit()
+    return n
+
+
+def fetch(url, timeout=20):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
+        return r.read().decode("utf-8", "ignore")
+
+
+def text_of(html):
+    t = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", t))
+
+
+def deobfuscate(text):
+    """常见的反爬写法还原：info [at] domain.com / info(at)domain.com"""
+    t = re.sub(r"\s*[\[（(]\s*(at|@)\s*[\]）)]\s*", "@", text, flags=re.I)
+    t = re.sub(r"\s+(at)\s+", "@", t, flags=re.I) if "@" not in t else t
+    t = re.sub(r"\s*[\[（(]\s*(dot|\.)\s*[\]）)]\s*", ".", t, flags=re.I)
+    return t
+
+
+def pick_emails(html, text):
+    text = deobfuscate(text)
+    cand = set(EMAIL_RE.findall(html))
+    cand |= set(EMAIL_RE.findall(text))
+    out = []
+    for e in cand:
+        e = e.strip(".,;:()<>\"'")
+        if BAD_EMAIL.search(e) or len(e) > 64:
+            continue
+        dom = e.split("@")[1].lower()
+        out.append((e, dom))
+    return out
+
+
+def enrich_one(rec):
+    dom = (rec["domain"] or "").strip().lower()
+    if not dom:
+        return None
+    if JUNK_DOMAIN.search(dom):
+        return {"junk": True}
+    base = dom if dom.startswith("http") else "https://" + dom
+    # 实测：单看 homepage 漏邮箱严重，contact/imprint/imprint 类页面命中率高得多
+    pages = [base]
+    for path in ("/contact", "/contact-us", "/about", "/about-us",
+                 "/impressum", "/legal", "/legal-notice", "/team",
+                 "/company", "/support"):
+        pages.append(base.rstrip("/") + path)
+    html_all, text_all, ok = "", "", 0
+    for u in pages:
+        try:
+            h = fetch(u, timeout=12)
+            html_all += h
+            text_all += text_of(h) + " "
+            ok += 1
+            # 已有本域邮箱就不再往后翻，省时间
+            if ok >= 2 and re.search(r"[A-Za-z0-9._%+\-]+@" + re.escape(dom.split(".")[-2]), html_all):
+                break
+        except Exception:
+            continue
+        time.sleep(0.6)
+    if ok == 0:
+        return {"error": "站点不可达"}
+
+    title = ""
+    m = re.search(r"<title[^>]*>(.*?)</title>", html_all, re.S | re.I)
+    if m:
+        title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(1))).strip()[:120]
+    desc = ""
+    m = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)',
+                  html_all, re.I) or \
+        re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)',
+                  html_all, re.I)
+    if m:
+        desc = re.sub(r"\s+", " ", m.group(1)).strip()[:260]
+
+    servo_hits = len(SERVO_SIGNAL.findall(text_all))
+    sups = [k for k, pat in SUPPLIER_SIGNAL.items() if re.search(pat, text_all, re.I)]
+    mails = [e for e, d in pick_emails(html_all, text_all)
+             if dom.split(".")[-2] in d or dom in d]      # 只留本域邮箱
+    if not mails:
+        mails = [e for e, d in pick_emails(html_all, text_all)][:3]
+
+    score = 0
+    score += 3 if servo_hits >= 5 else (2 if servo_hits >= 1 else 0)
+    score += 2 if mails else 0
+    score += 1 if title else 0
+    score += 1 if sups else 0
+
+    return {"title": title, "summary": desc, "servo_hits": servo_hits,
+            "suppliers": ",".join(sups), "emails": ",".join(sorted(set(mails))[:4]),
+            "score": score, "ok_pages": ok}
+
+
+def run(limit=200, domains=None):
+    con = sqlite3.connect(DB, timeout=30)
+    con.row_factory = sqlite3.Row
+    ensure_cols(con)
+    if domains:
+        ph = ",".join("?" * len(domains))
+        rows = con.execute(f"""SELECT * FROM candidates
+                               WHERE domain IN ({ph})
+                               ORDER BY COALESCE(servo_hits,0) DESC""",
+                           tuple(domains)).fetchall()
+    else:
+        rows = con.execute("""SELECT * FROM candidates
+                              WHERE status='new' AND COALESCE(fetched,0)=0
+                              ORDER BY (domain<>'') DESC, stars DESC LIMIT ?""",
+                           (limit,)).fetchall()
+    n_cc = fill_cc_tld(con)
+    if n_cc:
+        print(f"ccTLD 自动补国家：{n_cc} 条（仅补空 location）")
+    print(f"待富化 {len(rows)} 条\n")
+    done = junk = err = 0
+    for r in rows:
+        res = enrich_one(r)
+        if res is None:
+            continue
+        if res.get("junk"):
+            con.execute("UPDATE candidates SET status='rejected',note=? ,fetched=1 WHERE id=?",
+                        ("非公司域名（代码托管/视频/学术/社交）", r["id"]))
+            junk += 1
+            print(f"  ✗ {r['name'][:26]:<28}{r['domain']:<26}非公司域名")
+            continue
+        if res.get("error"):
+            con.execute("UPDATE candidates SET note=?,fetched=1 WHERE id=?",
+                        (res["error"], r["id"]))
+            err += 1
+            print(f"  ⚠ {r['name'][:26]:<28}{r['domain']:<26}{res['error']}")
+            continue
+        con.execute("""UPDATE candidates SET fetched=1,title=?,summary=?,servo_hits=?,
+                       suppliers=?,emails=?,score=?,enriched_on=date('now') WHERE id=?""",
+                    (res["title"], res["summary"], res["servo_hits"],
+                     res["suppliers"], res["emails"], res["score"], r["id"]))
+        if not (r["location"] or "").strip():
+            _cn = cctld_country(r["domain"])
+            if _cn:
+                con.execute("""UPDATE candidates SET location=? WHERE id=?
+                               AND TRIM(COALESCE(location,''))=''""", (_cn, r["id"]))
+        done += 1
+        flag = "✅" if res["servo_hits"] >= 5 and res["emails"] else ("△" if res["servo_hits"] else "·")
+        print(f"  {flag} {r['name'][:26]:<28}{(r['domain'] or '')[:26]:<28}"
+              f"舵机词{res['servo_hits']:<3}分{res['score']:<2}"
+              f"{('邮箱:' + res['emails'][:34]) if res['emails'] else '无邮箱'}")
+        time.sleep(0.5)
+    con.commit()
+    print(f"\n富化 {done} 条，判非公司 {junk} 条，不可达 {err} 条")
+    con.close()
+
+
+def report():
+    con = sqlite3.connect(DB, timeout=30)
+    con.row_factory = sqlite3.Row
+    ensure_cols(con)
+    print("=== 富化结果（按分数）===")
+    for r in con.execute("""SELECT * FROM candidates WHERE COALESCE(fetched,0)=1
+                            AND status NOT IN ('rejected','parked_qdd') ORDER BY score DESC, stars DESC LIMIT 25"""):
+        print(f"\n[{r['id']}] {r['name'][:34]}  ({r['domain']})  分{r['score']}")
+        if r["title"]:
+            print(f"     标题 {r['title'][:88]}")
+        if r["summary"]:
+            print(f"     简介 {r['summary'][:88]}")
+        print(f"     信号 舵机词{r['servo_hits']}  供应商[{r['suppliers'] or '—'}]"
+              f"  邮箱[{r['emails'] or '—'}]")
+    print("\n=== 未富化 ===")
+    for r in con.execute("""SELECT id,name,domain,note FROM candidates
+                            WHERE COALESCE(fetched,0)=0 OR status='rejected' LIMIT 12"""):
+        print(f"  [{r['id']}] {r['name'][:30]:<32}{(r['domain'] or '—'):<26}{r['note'] or ''}")
+    con.close()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--domains", default="", help="只跑指定域名（逗号分隔）")
+    ap.add_argument("--limit", type=int, default=200)
+    ap.add_argument("--report", action="store_true")
+    ap.add_argument("--cc-tld", action="store_true", help="只做 ccTLD 免费补国家（location 为空才填）")
+    a = ap.parse_args()
+    if a.cc_tld:
+        con = sqlite3.connect(DB, timeout=30)
+        con.row_factory = sqlite3.Row
+        ensure_cols(con)
+        n = fill_cc_tld(con)
+        print(f"ccTLD 自动补国家：{n} 条")
+        con.close()
+    elif a.report:
+        report()
+    else:
+        doms = [d.strip() for d in a.domains.split(",") if d.strip()] if a.domains else None
+        run(a.limit, domains=doms)

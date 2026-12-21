@@ -1,0 +1,86 @@
+{
+  "_说明": "CH-A19 缺货监控清单。适配器：shopify（products.json）/ woo（Store API）/ prestashop（类目页 schema）。加店只改这里，不改代码。",
+  "_更新": "2026-12-09 首版：6 店可用，5 店记录为受阻（见 blocked）",
+  "stores": [
+    {
+      "name": "ROBOTIS US",
+      "domain": "robotis.us",
+      "adapter": "shopify",
+      "note": "DYNAMIXEL 官方美国店——它断货＝整个市场缺货，替代窗口最大；集合接口 429，改走根 products.json 分页",
+      "max_pages": 5,
+      "all": true
+    },
+    {
+      "name": "HiWonder",
+      "domain": "www.hiwonder.com",
+      "adapter": "shopify",
+      "note": "竞品品牌（总线/PWM 舵机），其断货型号可直接对标我们同段产品；集合接口 429，改走根 products.json 分页",
+      "max_pages": 5,
+      "all": true
+    },
+    {
+      "name": "Robot Italy",
+      "domain": "robot-italy.com",
+      "adapter": "shopify",
+      "note": "意大利，DYNAMIXEL 全线曾在 2026-12 断货——本渠道的第一个实证来源",
+      "collections": [
+        "dynamixel-servos",
+        "dynamixel-servos-dynamixel-accessories"
+      ],
+      "max_pages": 3
+    },
+    {
+      "name": "Melopero",
+      "domain": "www.melopero.com",
+      "adapter": "woo",
+      "note": "意大利，WooCommerce Store API",
+      "search": [
+        "servo"
+      ],
+      "max_pages": 3
+    },
+    {
+      "name": "Robonine",
+      "domain": "robonine.com",
+      "adapter": "woo",
+      "note": "波兰，WooCommerce；主营 SO-ARM 系列套件（Feetech 生态）",
+      "search": [
+        "feetech",
+        "servo"
+      ],
+      "max_pages": 3
+    }
+  ],
+  "blocked": [
+    {
+      "name": "Botland",
+      "domain": "botland.store",
+      "reason": "Cloudflare 403（2026-12 实测，浏览器可开但脚本被拦）"
+    },
+    {
+      "name": "Antratek",
+      "domain": "www.antratek.com",
+      "reason": "Cloudflare 403"
+    },
+    {
+      "name": "LET Elektronik",
+      "domain": "let-elektronik.dk",
+      "reason": "TLS 握手被重置（本机网络层阻断，sitemap 可达但页面不可达）"
+    },
+    {
+      "name": "Lextronic",
+      "domain": "www.lextronic.fr",
+      "reason": "类目页无 schema 标记，需逐商品页访问（55 件，成本高，暂缓）"
+    },
+    {
+      "name": "Eckstein / BerryBase / Watterott / Generation Robots / MyBotShop / Pololu",
+      "domain": "多家",
+      "reason": "非 Shopify 且 sitemap 无类目结构，需人工确认类目 URL"
+    },
+    {
+      "name": "MCHobby",
+      "domain": "shop.mchobby.be",
+      "reason": "舵机类目 URL 定位失败（无 sitemap、首页无链接）。实测 /fr/28-servos 是推荐位（内容是胶带/电阻/树莓派外壳），不是舵机类目。页面结构本身可解析（product-name + product-availability 法语文案），找到正确类目 ID 后可启用。"
+    }
+  ]
+}

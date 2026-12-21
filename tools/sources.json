@@ -1,0 +1,113 @@
+{
+  "_说明": "扩源配置。改这里即可，不用改代码。tree 决定 tree_node_id，两周后按它剪枝。",
+  "_版本": "2026-12-11 (v2：砍众筹日更、地理树按国拆节点)",
+
+  "sources": [
+    {
+      "id": "kit_shop",
+      "name": "商业套件独立站",
+      "tree": "ecosystem",
+      "node": "kit-shop",
+      "priority": 1,
+      "expect": "3-4 条/天",
+      "note": "带交易特征的欧美商业套件站。实测 3 查询出 16 域名，Petoi/armdojo/robokits/CRCibernética 是真套件商。",
+      "queries": [
+        "(\"SO-ARM101\" OR \"SO-ARM100\" OR \"LeRobot\" OR \"hexapod kit\" OR \"robot arm kit\" OR \"bionic hand kit\") (\"add to cart\" OR \"buy now\" OR \"USD\" OR \"EUR\") -site:aliexpress.com -site:amazon.com -site:github.com",
+        "(\"robot arm\" OR \"robotic gripper\" OR \"quadruped\") kit shop (\"add to cart\" OR \"shipping\") (\"USD\" OR \"EUR\" OR \"GBP\") -site:amazon.com -site:ebay.com",
+        "(\"servo bracket\" OR \"servo mount\" OR \"LSS\" OR \"smart servo\") manufacturer kit buy -site:pololu.com -site:servocity.com"
+      ],
+      "exclude_extra": []
+    },
+
+    {
+      "id": "geo_us",
+      "name": "地理树·美国",
+      "tree": "geo",
+      "node": "us",
+      "priority": 3,
+      "expect": "1 条/天",
+      "note": "只抓非飞特竞品渠道（ROBOTIS/Dynamixel、Hiwonder、Herkulex、KST、Savox）+ 本地模型店。",
+      "queries": [
+        "Dynamixel OR ROBOTIS distributor United States robotics shop",
+        "RC hobby shop robot kit servo retailer USA -site:amazon.com"
+      ],
+      "exclude_extra": ["feetechrc.com", "feetech.com"]
+    },
+    {
+      "id": "geo_de",
+      "name": "地理树·德国",
+      "tree": "geo",
+      "node": "de",
+      "priority": 3,
+      "expect": "1 条/天",
+      "note": "德语本地词：Modellbau / Roboter Bausatz / Servo Händler。",
+      "queries": [
+        "Dynamixel OR Hiwonder OR Herkulex Distributor Deutschland Roboter",
+        "RC Modellbau Roboter Bausatz Servo Händler Deutschland"
+      ],
+      "exclude_extra": ["feetechrc.com", "feetech.com"]
+    },
+    {
+      "id": "geo_fr",
+      "name": "地理树·法国",
+      "tree": "geo",
+      "node": "fr",
+      "priority": 3,
+      "expect": "1 条/天",
+      "note": "法语本地词：modélisme / servomoteur / boutique。",
+      "queries": [
+        "Dynamixel OR KST Servo distributeur France modélisme robotique",
+        "modélisme RC servomoteur robotique boutique France"
+      ],
+      "exclude_extra": ["feetechrc.com", "feetech.com"]
+    },
+    {
+      "id": "geo_it",
+      "name": "地理树·意大利",
+      "tree": "geo",
+      "node": "it",
+      "priority": 3,
+      "expect": "1 条/天",
+      "note": "意语本地词：modellismo dinamico / rivenditore / servo。",
+      "queries": [
+        "Dynamixel OR Savox distributore Italia robotica modellismo",
+        "modellismo dinamico servo robotica negozio Italia"
+      ],
+      "exclude_extra": ["feetechrc.com", "feetech.com"]
+    },
+    {
+      "id": "geo_uk",
+      "name": "地理树·英国",
+      "tree": "geo",
+      "node": "uk",
+      "priority": 3,
+      "expect": "1 条/天",
+      "note": "英语本地词：servo supplier / robot kit shop UK。",
+      "queries": [
+        "Dynamixel OR Hiwonder OR KST distributor UK robotics servo shop",
+        "robot arm kit servo supplier UK shop buy"
+      ],
+      "exclude_extra": ["feetechrc.com", "feetech.com"]
+    }
+  ],
+
+  "_众筹源已移除": "实测零浏览器下不可行：site:kickstarter.com 返回全平台页(40/40 被拦)、改搜品牌站 21/24 是媒体论坛、Crowd Supply API 全 403。改为每 2-4 周一次人工半自动专项批次，不进日更。",
+
+  "global_exclude": [
+    "amazon", "ebay", "aliexpress", "alibaba", "made-in-china", "1688", "taobao",
+    "manualslib", "manuals.plus", "datasheetcafe", "alldatasheet", "scribd",
+    "arxiv", "researchgate", "ieee", "mdpi", "ijirset", "arjonline", "asee", "sciencedirect",
+    "wikipedia", "reddit", "youtube", "facebook", "linkedin", "twitter", "instagram",
+    "tiktok", "pinterest", "quora", "medium", "substack", "blogspot",
+    "hackaday", "instructables", "hackster", "allaboutcircuits", "circuitdigest",
+    "servocity", "pololu", "robotis", "feetech", "waveshare", "dynamixel", "savox",
+    "hobbyking", "robotshop", "sparkfun", "adafruit", "seeedstudio", "dfrobot",
+    "elecrow", "tindie", "crowd.supply", "kickstarter", "indiegogo",
+    "rs-online", "mouser", "digikey", "farnell", "newark", "conrad", "reichelt",
+    "allegro.pl", "botland", "antratek", "generationrobots", "mybotshop", "robonine",
+    "mearm", "openarm", "enactic", "j-systems", "evs.com", "spsco", "arrishobby",
+    "cnet", "bbc", "cnn", "forbes", "makezine", "baike", "backerkit", "backerrock",
+    "thingiverse", "open-electronics", "massrobotics", "robohub", "all3dp", "3dprint",
+    "walmart", "newegg", "tokopedia", "cnblogs", "plctalk", "procurementmag", "csdn", "zhihu", "shopee", "lazada"
+  ]
+}

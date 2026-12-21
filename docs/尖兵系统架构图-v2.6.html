@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>尖兵（Jianbing）整体系统架构图 · v2.6</title>
+  <style>
+    /* ========================================================================
+       Swiss Industrial Precision Light Theme (robotreal.cn · 尖兵 v2.6)
+       单文件零依赖 · 浏览器响应式阅读 · 支持右上角一键「打印 / 导出 PDF」
+       ======================================================================== */
+    :root {
+      --bg-page: #F4F6F9;
+      --bg-card: #FFFFFF;
+      --bg-subtle: #F8FAFC;
+      --bg-dark: #14181F;
+      --border: #CBD5E1;
+      --border-soft: #E2E8F0;
+      --ink: #0F172A;
+      --ink-2: #334155;
+      --muted: #64748B;
+
+      --blue: #1A56DB; --blue-bg: #EFF6FF; --blue-bd: #93C5FD;
+      --green: #15803D; --green-bg: #F0FDF4; --green-bd: #86EFAC;
+      --amber: #B45309; --amber-bg: #FFFBEB; --amber-bd: #FCD34D;
+      --purple: #6D28D9; --purple-bg: #F5F3FF; --purple-bd: #C4B5FD;
+      --red: #B91C1C; --red-bg: #FEF2F2; --red-bd: #FCA5A5;
+      --slate: #475569; --slate-bg: #F1F5F9; --slate-bd: #CBD5E1;
+
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg-page);
+      color: var(--ink);
+      font-family: var(--sans);
+      line-height: 1.5;
+      padding: 20px 22px 32px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .page {
+      max-width: 1560px;
+      margin: 0 auto;
+    }
+    code {
+      font-family: var(--mono);
+      font-size: 0.86em;
+      background: #EEF2F7;
+      border: 1px solid #D4DCE8;
+      border-radius: 4px;
+      padding: 1px 5px;
+      color: var(--ink);
+    }
+    .dark-surface code {
+      background: rgba(255,255,255,0.12);
+      border-color: rgba(255,255,255,0.22);
+      color: #E2E8F0;
+    }
+
+    /* Top Banner */
+    .topbar {
+      background: var(--bg-dark);
+      color: #FFFFFF;
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-bottom: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+      box-shadow: 0 6px 18px rgba(15,23,42,0.12);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .logo-badge {
+      width: 44px; height: 44px; border-radius: 10px;
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 900; font-size: 18px; color: #FFFFFF; flex-shrink: 0;
+      background: #1A56DB;
+    }
+    .h-title { font-size: 20px; font-weight: 800; letter-spacing: -0.01em; line-height: 1.25; }
+    .h-sub { font-size: 12.5px; color: #94A3B8; margin-top: 3px; }
+    .top-right {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .hpill {
+      font-family: var(--mono); font-size: 11.5px; font-weight: 700;
+      padding: 4px 10px; border-radius: 999px; white-space: nowrap;
+      border: 1px solid rgba(255,255,255,0.2); background: rgba(255,255,255,0.08); color: #F1F5F9;
+    }
+    .hpill.green { background: rgba(21,128,61,0.32); border-color: #4ADE80; color: #BBF7D0; }
+    .hpill.blue { background: rgba(26,86,219,0.38); border-color: #60A5FA; color: #DBEAFE; }
+    .hpill.purple { background: rgba(109,40,217,0.38); border-color: #C084FC; color: #F3E8FF; }
+    .btn-print {
+      appearance: none; cursor: pointer; font-family: inherit;
+      font-size: 12px; font-weight: 700; padding: 6px 12px; border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.35); background: #FFFFFF; color: var(--bg-dark);
+      transition: all 0.15s ease;
+    }
+    .btn-print:hover { background: #DBEAFE; border-color: #60A5FA; color: #1E3A8A; }
+
+    /* Pills */
+    .pill {
+      display: inline-block; font-size: 11px; font-weight: 700;
+      padding: 2px 8px; border-radius: 999px; white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .p-blue { background: var(--blue-bg); color: var(--blue); border: 1px solid var(--blue-bd); }
+    .p-green { background: var(--green-bg); color: var(--green); border: 1px solid var(--green-bd); }
+    .p-amber { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-bd); }
+    .p-purple { background: var(--purple-bg); color: var(--purple); border: 1px solid var(--purple-bd); }
+    .p-red { background: var(--red-bg); color: var(--red); border: 1px solid var(--red-bd); }
+    .p-dark { background: #1E293B; color: #FFFFFF; }
+    .p-slate { background: var(--slate-bg); color: var(--slate); border: 1px solid var(--slate-bd); }
+
+    .footer {
+      margin-top: 16px; padding-top: 10px;
+      border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 12px; flex-wrap: wrap;
+      font-size: 12px; color: var(--muted);
+    }
+
+    /* Print / Export PDF */
+    @page { size: A3 landscape; margin: 8mm; }
+    @media print {
+      body {
+        background: #FFFFFF;
+        padding: 0;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .btn-print, .no-print { display: none !important; }
+      .page { max-width: none; }
+    }
+    
+    .arch-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 370px;
+      gap: 14px;
+      align-items: start;
+    }
+    .layers-col { display: flex; flex-direction: column; gap: 11px; }
+    .side-col { display: flex; flex-direction: column; gap: 12px; }
+
+    .layer {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 5px solid var(--blue);
+      border-radius: 10px;
+      padding: 12px 14px;
+      box-shadow: 0 1px 3px rgba(15,23,42,0.04);
+      break-inside: avoid;
+    }
+    .layer.l-dark { border-left-color: var(--bg-dark); background: #FAFBFD; }
+    .layer.l-green { border-left-color: var(--green); }
+    .layer.l-amber { border-left-color: var(--amber); }
+    .layer.l-purple { border-left-color: var(--purple); background: #FCFAFF; }
+    .layer.l-red { border-left-color: var(--red); }
+
+    .l-head {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 10px; flex-wrap: wrap; margin-bottom: 9px;
+    }
+    .l-title {
+      font-size: 14px; font-weight: 800; color: var(--ink);
+      display: flex; align-items: center; gap: 8px;
+    }
+    .l-tag {
+      font-family: var(--mono); font-size: 11px; font-weight: 800;
+      padding: 2px 7px; border-radius: 5px; background: var(--blue); color: #FFFFFF;
+    }
+    .l-tag.dark { background: var(--bg-dark); }
+    .l-tag.green { background: var(--green); }
+    .l-tag.amber { background: var(--amber); }
+    .l-tag.purple { background: var(--purple); }
+    .l-tag.red { background: var(--red); }
+
+    .cards { display: grid; gap: 10px; }
+    .cards.c2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cards.c3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .box {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      padding: 10px 12px;
+      transition: border-color 0.15s ease;
+    }
+    .box:hover { border-color: var(--border); }
+    .box.hi-blue { background: var(--blue-bg); border-color: var(--blue-bd); }
+    .box.hi-green { background: var(--green-bg); border-color: var(--green-bd); }
+    .box.hi-amber { background: var(--amber-bg); border-color: var(--amber-bd); }
+    .box.hi-purple { background: var(--purple-bg); border-color: var(--purple-bd); }
+    .bt {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
+      font-size: 13px; font-weight: 800; color: var(--ink); margin-bottom: 5px;
+    }
+    .bd { font-size: 12px; color: var(--ink-2); line-height: 1.52; }
+
+    .side-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 15px;
+      box-shadow: 0 1px 3px rgba(15,23,42,0.04);
+      break-inside: avoid;
+    }
+    .side-card.dark-surface {
+      background: var(--bg-dark);
+      color: #F8FAFC;
+      border-color: var(--bg-dark);
+    }
+    .sc-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding-bottom: 8px; margin-bottom: 8px;
+      border-bottom: 1px solid var(--border-soft);
+      font-size: 14px; font-weight: 800;
+    }
+    .dark-surface .sc-head { border-bottom-color: rgba(255,255,255,0.16); color: #FFFFFF; }
+    .kv {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 5px 0; font-size: 12.5px;
+      border-bottom: 1px dashed var(--border-soft);
+    }
+    .kv:last-child { border-bottom: none; }
+    .kv strong { font-family: var(--mono); color: var(--ink); }
+
+    .api-card {
+      background: var(--bg-subtle); border: 1px solid var(--border-soft);
+      border-radius: 7px; padding: 8px 10px; margin-bottom: 8px;
+    }
+    .api-card:last-child { margin-bottom: 0; }
+    .api-note { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
+
+    .funnel-row {
+      font-size: 12px; line-height: 1.5; padding: 7px 9px;
+      border-radius: 7px; background: rgba(255,255,255,0.07);
+      margin-bottom: 7px; color: #E2E8F0;
+    }
+    .funnel-row:last-child { margin-bottom: 0; }
+    .funnel-row strong { color: #93C5FD; }
+    .ok { color: #86EFAC; font-weight: 700; }
+    .warn { color: #FDE047; font-weight: 700; }
+
+    @media (max-width: 1120px) {
+      .arch-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 760px) {
+      .cards.c2, .cards.c3 { grid-template-columns: 1fr; }
+    }
+
+  </style>
+</head>
+<body>
+<div class="page">
+
+  <!-- ==================== 顶部总览栏 ==================== -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-badge">BJ</div>
+      <div>
+        <div class="h-title">尖兵（Jianbing）自动化外贸获客与开发信系统 · 整体系统架构图 v2.6</div>
+        <div class="h-sub">深圳变界机器人（robotreal.cn）· 六层技术架构 × 四大 API 配额池 × SQLite 唯一主账 × 双向归因闭环（2026-12-17 稳态封板）</div>
+      </div>
+    </div>
+    <div class="top-right">
+      <span class="hpill green">228 / 228 断言全绿</span>
+      <span class="hpill blue">45 活跃脚本</span>
+      <span class="hpill purple">30 封实弹入 suzhi@ 草稿箱</span>
+      <button class="btn-print" onclick="window.print()">打印 / 导出 PDF</button>
+    </div>
+  </header>
+
+  <main class="arch-grid">
+    <!-- ==================== 左侧：六层核心技术架构 ==================== -->
+    <section class="layers-col">
+
+      <!-- LAYER 0 -->
+      <article class="layer l-dark">
+        <div class="l-head">
+          <div class="l-title"><span class="l-tag dark">LAYER 0</span>产品权威底座 &amp; 上线自检守卫（每次运行前置硬门禁）</div>
+          <span class="pill p-green">health_check + 228 断言</span>
+        </div>
+        <div class="cards c2">
+          <div class="box">
+            <div class="bt"><span>独立站权威产品目录（唯一源）</span><span class="pill p-slate">242 款实值</span></div>
+            <div class="bd">直读 <code>ds-servo-site/data/products.json</code>（已删根目录冗余副本）：覆盖 0.35–1000 kgf·cm、微舵 / 标准 / 矮身 / 防水半铝框、PWM / TTL / RS485 / CAN 与 <code>tiers_usd</code> 阶梯美元价；二期预留达妙 QDD 关节电机轨道。</div>
+          </div>
+          <div class="box hi-green">
+            <div class="bt"><span>自动化体检与回归防线</span><span class="pill p-green">45 脚本编译全过</span></div>
+            <div class="bd"><code>health_check.py</code>（扫 0x08 退格符 / 编译 / 分类正反例）+ <code>test_invariants.py</code>（<strong>228 条</strong>断言锁死风险词、区域优先、SKU/hook 配额、GitHub 限流快退、国别 VAT 等）；11 个零引用旧脚本已归档 <code>tools/_archive/</code>。</div>
+          </div>
+        </div>
+      </article>
+
+      <!-- LAYER 1 -->
+      <article class="layer">
+        <div class="l-head">
+          <div class="l-title"><span class="l-tag">LAYER 1</span>三树并行源采层（受未筛毛坯水位线 60–100 自动控阀）</div>
+          <span class="pill p-blue">毛坯 &lt;60 开采 · ≥100 停采</span>
+        </div>
+        <div class="cards c3">
+          <div class="box">
+            <div class="bt"><span>地理树 <code>geo/*</code>（11 国）</span><span class="pill p-blue">Tavily 3 Key</span></div>
+            <div class="bd">美/意/法/德/英/波/荷/捷/日/澳/加本地语渠道词，<code>harvest_tavily.py</code> 撞 401/403/429/432/433 自动切换 3 把 Key；<code>sources.json</code> 挂 10+ 噪音平台黑名单。</div>
+          </div>
+          <div class="box">
+            <div class="bt"><span>行业树 <code>industry/*</code>（5 垂类）</span><span class="pill p-green">高毛利终端</span></div>
+            <div class="bd">仿生装置 / PTZ 云台 / 医疗仿生手 / 自动化测试夹具 / 无人机挂载；<code>query_queue</code> 现余 32 条 pending（58 done），全源走 <code>doms.root_domain</code> 唯一锁防重。</div>
+          </div>
+          <div class="box hi-blue">
+            <div class="bt"><span>生态树 <code>ecosystem/*</code>（4 载体）</span><span class="pill p-blue">GH Token 5000/h</span></div>
+            <div class="bd"><code>harvest_daily.py</code> 接入 <code>GITHUB_TOKEN</code>（5,000 次/时）+ <code>X-RateLimit-Remaining==0</code> 快速保存退出；商业套件站 + 周一 PDF 慢养 + 众筹专项，写 <code>candidate_nodes</code>（597 标）。</div>
+          </div>
+        </div>
+      </article>
+
+      <!-- LAYER 2 -->
+      <article class="layer l-green">
+        <div class="l-head">
+          <div class="l-title"><span class="l-tag green">LAYER 2</span>免费净化、自动分桶与双关细筛层（0 API 消耗 · 先背调后验活）</div>
+          <span class="pill p-slate">Hunter 429 暂停至 2027-01-11</span>
+        </div>
+        <div class="cards c3">
+          <div class="box">
+            <div class="bt"><span>官网富化 + ccTLD 免费补国</span><span class="pill p-green">0 额度</span></div>
+            <div class="bd"><code>enrich_candidates.py --cc-tld</code> 抓首页文本/邮箱并按后缀免费补国（已实填 61 条）；<code>country_norm.py</code> 先归一化再判禁运国（白俄不误中俄）；Cloudflare 403 默认走 <code>site:</code> 兜底。</div>
+          </div>
+          <div class="box">
+            <div class="bt"><span>三桶分流与控股排雷</span><span class="pill p-amber">LOCKED 锁定</span></div>
+            <div class="bd"><code>classify.py --write</code> 分流 <code>terminal / channel_parked / hard_reject / unknown</code>，锁住 <code>delivered / rejected / channel_parked</code> 防覆盖；<code>ownership_check</code> 拦国企 / ITAR / NDAA。</div>
+          </div>
+          <div class="box hi-green">
+            <div class="bt"><span>双关细筛 + QDD 留种</span><span class="pill p-amber">parked_qdd 9家</span></div>
+            <div class="bd">终端写 <code>f_what / location / f_caution</code>，非舵机 / 轮驱 / 压电 / 直驱云台直踢 <code>rejected</code>；QDD / 达妙 / 人形四足转 <code>parked_qdd</code>；渠道走 <code>channel_probe</code> 严拦飞特欧洲存量。</div>
+          </div>
+        </div>
+      </article>
+
+      <!-- LAYER 3 -->
+      <article class="layer l-amber">
+        <div class="l-head">
+          <div class="l-title"><span class="l-tag amber">LAYER 3</span>免费定人、旁证捞邮与 Reoon 3 Key 择优验活层（待验池目标 40–60 · 终端 ≥70%）</div>
+          <span class="pill p-amber">60 条/天 · 12-17 验活 53 条 / 0 invalid</span>
+        </div>
+        <div class="cards c3">
+          <div class="box">
+            <div class="bt"><span>上下文深挖 + 旁证捞邮</span><span class="pill p-slate">救回 403 站点</span></div>
+            <div class="bd"><code>deep_probe.py</code> 提取邮箱前后 60 字上下文辨识 Press/CEO/Impressum；普通 <code>email_hunt.py</code> 走 Tavily 3 Key 搜 <code>"@domain"</code> 公开旁证，已救回 PLEN / Kitronik / MakerMods 等真实邮箱。</div>
+          </div>
+          <div class="box">
+            <div class="bt"><span>免费定人 <code>--infer-dm</code></span><span class="pill p-blue">仅验真晋升</span></div>
+            <div class="bd">直读官网 <code>/about /team /impressum</code> + <code>strict_company</code> 防串人 + 姓名变音符转写生成 3 格式候选邮置顶，<strong>暂不写 <code>f_contact</code></strong>；仅当 Reoon 验出 <code>valid / safe</code> 命中才晋升写入。</div>
+          </div>
+          <div class="box hi-amber">
+            <div class="bt"><span>Reoon 3 Key 插队验活</span><span class="pill p-green">status_map 写库</span></div>
+            <div class="bd"><code>verify_api.py --phase a</code> 按 <code>phase_a_key</code> 三梯队插队（欧美终端+具名/时机 → 欧美终端 → 渠道/新兴沉底）；3 Key 各 20 条/天（09:00 前刷新）；<code>instant 200</code> 熔断锁死。</div>
+          </div>
+        </div>
+      </article>
+
+      <!-- LAYER 4 -->
+      <article class="layer l-purple">
+        <div class="l-head">
+          <div class="l-title"><span class="l-tag purple">LAYER 4</span>四重硬门禁出卡 + 二阶段开发信草稿引擎（工作日 07:00 → 08:15 串联 · 09:00 审发）</div>
+          <span class="pill p-purple">Suzhi Ou &lt;suzhi@robotreal.cn&gt;</span>
+        </div>
+        <div class="cards c3">
+          <div class="box">
+            <div class="bt"><span>四重硬门禁出卡</span><span class="pill p-blue">终端6 + 渠道≤4</span></div>
+            <div class="bd"><code>daily_card.py</code>：① <code>risk_guard.py</code> 11 风险词硬拦 ② 渠道硬上限 <strong>≤4</strong> 且按 <code>region_rank</code> 欧美日澳优先 ③ <code>catch_all</code> 单日 1 席给终端 ④ <code>delivered_on + sent_on</code> 双防重，宁缺毋滥。</div>
+          </div>
+          <div class="box hi-purple">
+            <div class="bt"><span>5 视角硬路由 + 五关挑刺</span><span class="pill p-purple">3 维强选品</span></div>
+            <div class="bd"><code>outreach_route.py</code>（5 视角+公关转发+风险双拦）→ 08:15 查站点仓 <code>products.json</code> 强校验<strong>外形×协议×售价带</strong>，第 1 关硬核物理尺寸，同行业不复用论证，记 3 归因标签。</div>
+          </div>
+          <div class="box hi-purple">
+            <div class="bt"><span>代码硬质检 + IMAP 推箱</span><span class="pill p-purple">SKU≤4 · hook≤3</span></div>
+            <div class="bd"><code>outreach_push.py</code> 硬拦单 SKU &gt;4、<code>hook_type</code> &gt;3、<code>ship…within 7 days</code>（必用 <code>dispatch</code>）、英国写 VAT、非唯一结尾 <code>?</code>、相似度 ≥40% → 写 Excel 双表 + 推 <code>suzhi@</code> 草稿箱。</div>
+          </div>
+        </div>
+      </article>
+
+      <!-- LAYER 5 -->
+      <article class="layer l-red">
+        <div class="l-head">
+          <div class="l-title"><span class="l-tag red">LAYER 5</span>实战发信监测、双向归因复盘与活水扩树闭环（80% 稳态收割 + 20% 探索）</div>
+          <span class="pill p-red">已封板 · 进入实战反馈期</span>
+        </div>
+        <div class="cards c3">
+          <div class="box">
+            <div class="bt"><span>实弹投递与进箱探针</span><span class="pill p-green">30 封就绪</span></div>
+            <div class="bd">销售按节奏分批点发 12-15/16/17 共 30 封终版草稿 → 跑 <code>--sync-sent</code> 回填 <code>sent_on</code>；未来 3–5 天盯退信率、欧美 <strong>OOO 休假自动回复</strong>（零像素进箱探针）与真实回复。</div>
+          </div>
+          <div class="box">
+            <div class="bt"><span>入口 × 出口双向归因</span><span class="pill p-purple">report_3d</span></div>
+            <div class="bd">每 3 天 20:00 自动出报：联合入口 <code>candidate_nodes</code> 与出口 <code>hook_type / sku_price_tag / gate_tag</code> 评估回复率，执行首轮剪弱扩强与 <strong>3 封封顶跟进序列</strong>（Day 0 / 6–7 / 14）。</div>
+          </div>
+          <div class="box">
+            <div class="bt"><span>活水模块 A–E + QDD 二期</span><span class="pill p-amber">探索 ≤20%</span></div>
+            <div class="bd"><code>stock_watch.py</code> 竞品缺货雷达 + 15–25 家沙盒试种扩树；待达妙 QDD 关节电机入库后一键唤醒 <code>parked_qdd</code>（9 家），开启舵机 + QDD 双轨获客。</div>
+          </div>
+        </div>
+      </article>
+
+    </section>
+
+    <!-- ==================== 右侧：数据底座 / API 配额 / 6 行看板 ==================== -->
+    <aside class="side-col">
+
+      <!-- 唯一主账底座 -->
+      <section class="side-card">
+        <div class="sc-head"><span>唯一主账底座（SQLite WAL）</span><span class="pill p-dark">leads.db</span></div>
+        <div class="kv"><span>主线索表 <code>candidates</code></span><strong>551 家</strong></div>
+        <div class="kv"><span>跨树多对多 <code>candidate_nodes</code></span><strong>597 条</strong></div>
+        <div class="kv"><span>二阶段草稿 <code>outreach_drafts</code></span><strong>30 封（全推箱）</strong></div>
+        <div class="kv"><span>搜索词队列 <code>query_queue</code></span><strong>90 条（32 待跑）</strong></div>
+        <div class="kv"><span>达妙二期储备 <code>parked_qdd</code></span><strong>9 家（隔离留种）</strong></div>
+        <div class="kv"><span>并发与防撞锁</span><strong>WAL + busy 60s</strong></div>
+        <div class="kv"><span>仓库瘦身（12-17 收口）</span><strong>活跃 45 脚本</strong></div>
+      </section>
+
+      <!-- 四大 API 配额池 -->
+      <section class="side-card">
+        <div class="sc-head"><span>四大 API 配额与解堵实况</span><span class="pill p-green">全线扩容</span></div>
+        <div class="api-card">
+          <div class="bt" style="margin-bottom:2px;"><span>Reoon 3 Key 验活池</span><span class="pill p-green">60 条/天</span></div>
+          <div class="api-note">key1/2/3 各 20/天（需每天 09:00 前人工点开网页刷新）；<code>instant</code> 5/95/100 = 200 代码熔断绝不动用。</div>
+        </div>
+        <div class="api-card">
+          <div class="bt" style="margin-bottom:2px;"><span>GitHub (<code>GITHUB_TOKEN</code>)</span><span class="pill p-blue">5,000 次/时</span></div>
+          <div class="api-note">匿名 60/时 → 认证 5,000/时；<code>X-RateLimit-Remaining==0</code> 立即保存优雅退出，不再 3×60s 死等。</div>
+        </div>
+        <div class="api-card">
+          <div class="bt" style="margin-bottom:2px;"><span>Tavily 3 Key 轮换池</span><span class="pill p-blue">自动切 Key</span></div>
+          <div class="api-note">config 主 Key + <code>.env</code> 2 Key 轮换，支撑采集 + Cloudflare 403 <code>site:</code> 兜底 + 旁证捞邮。</div>
+        </div>
+        <div class="api-card">
+          <div class="bt" style="margin-bottom:2px;"><span>Hunter.io（429 暂停）</span><span class="pill p-slate">2027-01-11</span></div>
+          <div class="api-note">已从 07:00/13:00 移除，免费 <code>ccTLD</code> 补国 + <code>email_hunt</code> 旁证接力，重置后再评估。</div>
+        </div>
+      </section>
+
+      <!-- 6 行漏斗水位看板（直接改这里即可同步最新数字） -->
+      <section class="side-card dark-surface">
+        <div class="sc-head"><span>6 行漏斗水位看板（12-17 终态）</span><span class="pill p-green">稳态达标</span></div>
+        <div class="funnel-row"><strong>① 今日新进池：</strong>112 家（终端向 9 / 渠道向 20 / 未定性 83）</div>
+        <div class="funnel-row"><strong>② 未筛毛坯池：</strong><span class="ok">90 家（60–100 正常）</span>｜channel 18 / unknown 72</div>
+        <div class="funnel-row"><strong>③ 干净待验池：</strong><span class="warn">0 家</span>（目标 40–60，终端 ≥70% → 明日 13:00 优先补快筛）</div>
+        <div class="funnel-row"><strong>④ 今日验活产出：</strong><span class="ok">53 条 · invalid = 0</span>（safe 9 / role 23 / catch_all 19）｜3 Key 日额已吃满（instant 200 未动）</div>
+        <div class="funnel-row"><strong>⑤ 成品现货库存：</strong><span class="ok">15 家（6 终端 + 9 渠道）</span>｜catch_all 终端候补 6 家</div>
+        <div class="funnel-row"><strong>⑥ 出卡与明日预演：</strong>12-17 实出 10 家｜<span class="ok">明早 12-18 稳出 10 家（6 终端 + 4 欧美渠道）</span></div>
+      </section>
+
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <span>BJ · 尖兵（Jianbing）系统架构图 v2.6 ｜ 权威产品源：<code>ds-servo-site/data/products.json</code>（242 款）｜ 唯一主账：<code>02-线索/leads.db</code></span>
+    <span>2026-12-17 稳态封板版 · 228/228 断言全绿 · 直接编辑本 HTML 即可同步更新数字</span>
+  </footer>
+
+</div>
+</body>
+</html>

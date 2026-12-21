@@ -1,2 +1,891 @@
-# jianbing
-外贸获客
+# 尖兵 · 外贸获客工作区
+
+> **项目代号：尖兵（Jianbing）** —— 这是本项目在对话里的统一称呼，
+> 说「尖兵」即指 `Desktop\外贸获客`，不需要再解释是哪条线。
+
+> 维护：获客（1 人 + AI）｜建立：2026-11-24 ｜ 最后更新：2026-12-17
+> 原则：**数据要真、要能对比、要能交接**。不存演示数据。
+
+
+> **复盘节奏**：每 3 天自动出一份报告（cron `c24f01d2e7fe`，20:00 + 3 天闸门），
+> 落 `04-报告/`，含采集/三桶/邮箱漏斗/验证流水/硬剔原因。
+
+## ⛔ 每个结论出口前：先过验证纪律
+
+**读 [00-方案/13-验证纪律.md](00-方案/13-验证纪律.md)。**
+
+一天之内我的脚本 bug 造出过三个错误结论（"10/10 邮箱不可验证"、"11 个域无 MX"、
+"扭矩上限 29 N·m 实际 98 N·m"），**三个都"看起来完全合理"**。
+
+```
+数字结论 → ①写口径 ②报解析覆盖率 ③打印极值人工看
+判定脚本 → 必须先跑反例，正例通过 ≠ 可信
+措辞 → 分「已验证 / 推断 / 待确认」三档，不许混
+```
+
+**「看起来合理」是最危险的状态。验证的目的不是确认我对，是主动制造能推翻我的机会。**
+
+## ⛔ 开挖前必读：五问不答不许开工
+
+**每一批开始前先读 [00-方案/11-开挖前的分析框架.md](00-方案/11-开挖前的分析框架.md)，逐条回答：**
+
+```
+□ 1. 这批打哪类客户？整机厂占比是否 ≥60%？
+□ 2. disqualifier 是什么？排除了哪些"像但不能打"的？
+□ 3. 用什么信号筛？（≥2 种交叉，不能只有"符合画像"）
+□ 4. 目标国家/城市？依据哪个数字？
+□ 5. 预期产出多少家、多少具名？（写死，事后对账）
+```
+
+**为什么立这条**：第二批挖了 10 家分销商，之后才查市场体量，发现比利时只有 $2.7M（德国的 1/70）。
+**先挖后想，力气花在了体量最小、能力最错位的地方。**
+
+## 当前阶段
+
+**当前形态（2026-12-21 收口）：日更改「按实数出卡、宁缺毋滥」；12-15 / 12-16 / 12-17 / 12-18 / 12-21 五张卡各 10 封开发信共 50 封在 `suzhi@robotreal.cn` 草稿箱（发件人 Suzhi Ou）待销售审核；12-21 新增四类终端词（P1 kit-shop 扩展 / P2 陪伴 / P3 农业 / P4 实验室）、鬼屋/特效单日上限 `animatronics_cap=1`；13:00 班升级 A/B 分档背调 SOP 并接入 `--upgrade-role`；test_invariants 310 条。**
+
+```
+交付台账   三张卡共 40 家（12-04 19 家 / 12-09 11 家 / 12-14 10 家），sent_on 全部落库
+           其中 25 家是 leads 时代老名单，12-14 一次性回登（source=card_import），防重发
+12-15 卡   10 条（6 终端 + 4 渠道）；10 封开发信已随 30 封迁入 suzhi@robotreal.cn 草稿箱（发件人 Suzhi Ou，销售审核后自己发）
+           路由：工程 2 / 务实定制 3 / 渠道 4 / 公关指路转发 1（#6 Advanced Animations）
+12-16 卡   10 条（4 终端 + 6 渠道，审稿重出）；10 封开发信已推草稿箱（发信由销售在企邮点发送；#1 #2 #6 #10 准备先发）
+           剔除 GSS（ITAR/陀螺稳定云台非舵机）+ BEL（印度国防国企）；Rc-diffusion/Educabot 改判渠道
+           渠道三封按真实价格带换款：#5 DS-S014M 9/11 · #7 DS-S020 22/24 · #8 DS-S015M 15/18.5；#3/#4/#9 已微调
+12-17 卡   终版 10 条（终端 6 + 渠道 4）；上午撤 #164 Ozobot / #145 Maverickdrone / #279 Lagotronics → 7 家，Kunkune 标渠道 P4、Educabot 补 DYNAMIXEL 口径
+           下午从毛坯池新验终端补 3 家（#53 PLEN / #245 Creation Group / #474 Makermods）→ 10 家；10 封开发信终版（Suzhi Ou）已推草稿箱
+           草稿 SKU 修正：PLEN→DS-R047A 微舵 / MakerMods→DS-R065A+ST-3250-C001 总线双档 / Creation→DS-S020A-C 防水 / SculptDecor→DS-S020 / Wheelspin→DS-S020 中段空档 / Kunkune 去贴牌
+12-18 卡   10 条（终端 6 + 渠道 4）；10 封开发信已推草稿箱。BABSCO→DS-R065A(12V同封装) / Esperbionics→CEO 问路版 / Campustore→Reoon 验 sales@ 替换 formazione@ + DS-S006L 9g 主推 / Kitronik 归因 $2.35；EZ-Robot 不动
+           12-18 代码固化：verify_api 选邮分层（HARD/SOFT_DROP+合法 local+rank_emails(named)）/ status_map 外语部门词→role / outreach_route allowed_skus+sku_source_ok+needs_referral_cta / outreach_push 4 道 QA 硬门禁 / 审查收口：unknown 3 天复验 1 次+[recheck] / phase_b 瞬时防护 / 坏 key 切换 / 推箱失败非零退出 / **mode.json 三档 + plan.py 动态算账（07:00 daily=0 待验目标不归零）+ deep_probe/email_hunt 放行 servo_hits=0** / test_invariants 280 条
+12-21 卡   10 条（终端 6 + 渠道 4）；10 封草稿已推草稿箱。覆推修复：Weiss→DS-R014 条件句（99 词）/ OnRobot→78 词极简转介版（sku_price_tag 空）；12-22 预览 6 终端全非鬼屋（鬼屋 0 席）
+           12-21 代码：新终端 3 条路由缩圈 + 工业夹爪 DS-R014 / animatronics_cap=1 + daily_card --date / classify f_what 锁 / seed_queue --reset 保护 / email_hunt f.last+欧陆法定头衔+法国 API / verify_api --upgrade-role；25 条 P1–P4 新词入库
+13:00 班   快筛 42 家（通过 6 终端 / 渠道 7 / 判死 29）→ 验活 12 家（用 13 条 key1 额度）→ 补深背调 15 家；待验池 0 家
+下午续跑   61 毛坯池细筛（terminal 3 / channel 15 / parked_qdd 7 / rejected 36）→ email_hunt 5 域捞邮 → 验活 +8（含 safe 3：PLEN/Creation/Makermods；耗 11 条 key1+key2）→ 深背调 5 家
+晚班续跑   38 家带邮箱 unknown 细筛（rejected 32 / 渠道 4 / 终端 2）+ 顺延无邮箱 unknown：新终端 Kitronik（role_account）/ Eduino（safe，原渠道归终端，自有品牌 SG90/MG996 舵机）已补深背调；PathOn/Playto/Nori/Velleman 验为 catch_all 不计常规现货；email_hunt --infer-dm 3 家 0 命中；再耗约 36 条把当日 Reoon 免费额度吃满
+自动化     cron 7:00 出卡（宁缺毋滥；开工先跑 plan.py，按 mode.json/水位/实时额度执行）→ 独立 cron 8:15（ac4229ead977）二阶段：outreach_route（产出 allowed_skus / sku_source_ok / needs_referral_cta）→ 写信（优先用 allowed_skus.price_tag；needs_referral_cta=true 必用转介问句；自述统一 I'm Suzhi Ou at / Suzhi Ou here at；主题 5–7 词 + 2 专属特征）→ 反向挑刺自审（改事实必须同步回写 leads.db + 客户卡 Sheet1，列清单）→ outreach_push（代码硬门禁：SO-101 12V/TTL、CEO/pr 禁推型号、转介 CTA、自述语病 + hook≤3/单 SKU≤4）推 suzhi@robotreal.cn 草稿箱；Prompt 3993 字；13:00 班 A/B 分档背调 + 有 Reoon 盈余时跑 email_hunt --upgrade-role + verify_api --upgrade-role
+下午班     13:00「下午加工蓄水班」（97c0d3eaa287, agent）：先跑 plan.py → enrich → 快筛（3 条一票否决）→ deep_probe --write / email_hunt / --infer-dm → verify_api（按实时额度循环到 ≤ target_remaining）→ 有盈余则 email_hunt --upgrade-role + verify_api --upgrade-role → 深背调 A/B 分档（A 档 5–6 家真深挖）；给次日 07:00 攒成品库存（默认不跑 harvest_tavily）
+日更链路   体检 → 采集 → 快筛 → 归属 → 公司信息 → 挖邮箱 → 决策人 → 验证 → 深背调 → 出卡
+三棵树     候选库 1121 家（status：rejected 799 / channel_parked 109 / enriched 95 / delivered 58 / new 38 / parked_qdd 22；bucket：terminal 213 / channel_parked 149 / unknown 282 / hard_reject 376）；12-21 新域名 37 已入库（P1+P2 9 条查询）
+库存       12-21 实际出卡 10 家；12-22 预览 10 条（终端 6 全非鬼屋 + 渠道 4）；成品现货 24 终端 / 43 渠道（12-21 下午班口径）；12-21 新增域名 37（terminal 1 / channel 2 / hard_reject 2 / unknown 32）
+额度       Reoon 3 把 key（key1/key2/key3，**共 60 条/天**；⚠ 纯后台 cron 不触发免费额度重置，**每天 09:00 前人工用无痕/两套浏览器各点开刷新一次**是解锁 40/60 条的唯一前提）：12-17 晚 key1 0 / key2 0 / key3 0（全天 60 条免费额度用完，其中晚间续跑约 36 条：38 家细筛 + 顺延渠道 + Kamami）；instant 5 / 95 / 100 未动（key3 20 条专门撬高价值终端具名决策人，Step B 无样本可试最多 3 种格式）；balance_log.sh 已补 key3 列；**Hunter 两把 key 均 restricted_account（companies/find 429）** → company_info 暂停；Tavily 3 把 key 轮换
+唯一断点   销售反馈没给公司名 → 算不出「哪条枝产出」，暂时不能按来源剪枝
+```
+
+下面是 2026-12-08 的历史基线，留着做对比：
+
+```
+优先级    P1 3 家 ｜ P2 3 家 ｜ P3 4 家 ｜ P4 9 家
+体检      达标 14 家 ｜ 受限 5 家（结构性限制，照常交付）｜ 待补 0 家
+联系人    58 人 ｜ 有邮箱 47 个 ｜ 已验证可送达 29 个
+现有供应商 19 家里 **16 家查到了具体供应商**（初期几乎全是「未公开」）
+方法库    33 章 / 69 条（发现30 补全15 判断12 验证6 反馈6）
+```
+
+我们**不发信、不写开发信**——只交付"邮箱 + 客户背景 + 痛点 + 切入点"，
+销售拿去联系。所以我们的 KPI 是**有效线索率**，不是成单。
+
+尚未闭合的前置项：
+- **付款条件**（预付比例 / 能否给账期）—— 领导未定，卡住所有报价
+- 技术对位表（我们型号 ↔ 客户现用规格）—— 待做
+- 采购量 / 采购周期 —— 欧洲数据源拿不到，**靠销售问**
+- ~~现用供应商~~ → **已解决**：19 家里 16 家拿到具体供应商（BOM 反查 + 货架扫描）
+
+## 目录
+
+```
+00-方案\
+  01-公司认知基线.md              ★★★ 我们是谁/卖什么/USP/红线 —— 唯一权威，冲突以此为准
+  00-获客方案-可行性分析-v1.md         商业模式、渠道成本、漏斗
+  02-汇报版-获客方案.md                给领导讲逻辑
+  03-开发信-三套.md                    四类客户 × 模板（当前不发信，留档）
+  04-执行版-渠道与规划.md              五渠道、90 天排期
+  05-画册结构-三层.md
+  06-客户类型与开发方法矩阵.md    ★★   打法矩阵 v2（五层：自研判断→类型→规模→痛点→交付）
+  07-开会待确认清单.md                 三个卡点（认证已关闭）
+  08-定位确认-提交领导.md              给领导确认定位用
+  09-背调六维-能查的与只能问的.md  ★    哪些维度挖得到、哪些只能问、要不要买数据
+  10-方法与渠道手册.md           ★★   33 章 / 69 条方法（发现30 补全15 判断12 验证6 反馈6）
+  *.pdf                                汇报版 / 执行版 / 定位确认
+
+01-市场情报\
+  手册.md                        ★    W1 市场优先级已定，W2/W3/W4 部分填充
+  数据源实测清单.md                    哪些渠道能用、哪些被墙
+  raw\  analysis\                      原始快照 + 加工结果
+
+02-线索\
+  线索台账.xlsx                  ★    唯一主表（23 列 / 11 组下拉 / 5 个 sheet）
+  客户卡-v24.xlsx               ★    第一批交付（19 家 / 13 列，已发销售，不再改动）
+  交销售-客户卡-第二批-*.xlsx    ★    第二批（按批导出，文件名带日期）
+  线索台账.xlsx                       旧台账，保留作历史，不再手工维护
+  背调-德国第一批-6家.md
+  背调-P1P2-全维-Robitronic-Graupner.md
+  背调-第二批全维-NEURA-MYBOTSHOP-GenRobots-Humanoid.md
+  海关数据查询清单.md
+  raw\  归档\
+
+03-邮件\          发信模板（当前不发信，空）
+04-竞品\          竞品观察.xlsx
+05-复盘\          ★ 2026-11-25-第一批线索结构复盘.md（含 CH-A3 受阻记录）
+```
+
+## 打法速查（完整版见 06-矩阵 v2）
+
+```
+(1) 他会不会买？   → SIC 代码 / 整机价格 / 融资规模 / 官网措辞
+                     越有钱越自研，越穷越外购。我们打的是「融 100 万–1000 万美元、正在出货」这段
+(2) 他是谁？       → A 终端(主力) / B 分销(填货架) / C 小分销 / D RC(备用) / E 竞品(不做)
+(3) 他多大？       → <10 找创始人(2-4周) / 10-50 找技术负责人 / 50+ 走采购流程(2-4月)
+(4) 第一句说什么？ → 采购窗口讲时机 / 品类缺口讲空档 / 供应商单一讲第二源 / 毛利被压算账
+(5) 交付给谁？     → 销售。我们只对线索质量负责，不对成单负责
+```
+
+## 线索台账结构（23 列，改前先读）
+
+```
+lead_id | company | domain | country | industry | role | priority | pain_tag | value_pref
+| doc_status | source | first_touch_date | owner | contact_name | contact_email
+| email_status | stage | handoff_date | next_action | next_date | fail_reason | notes
+| company_size
+```
+
+**前 11 列是分类维度，可以直接做统计；后面是流水。**
+
+## 对口口径：双关并列（技术准入关 + 商业合规红线，2026-12-17 校准）
+
+**不按「教育 / 玩具 / 工业」这类行业标签一棍子打死**。按 `ds-servo-site/data/products.json`（242 SKU / 21 系列）反推产品谱系：
+- 产品范围：PWM 132 / TTL 59 / RS485 29 / CAN 7 / 控板 1；扭矩 0.35–1000 kgf·cm（中位 22）；重量 2.2g–1050g；首档 USD $2.1–$1423（中位 $30）；定制：线长 / 输出轴 / 齿轮 / 防水 / 高低温 / 协议 / logo / 包装
+
+**两道关都过才算对口（并列，不叫「唯一准入」）**：
+
+1. **技术准入关**：有可查证据表明对方**自研整机 / 套件配套 / 零配件分销会采购舵机**（非轮驱、非纯软件、非压电/直驱/AC 伺服）
+   - 证据：官网产品页、BOM、招聘、新闻、datasheet 里的 servo / 舵机 / 关节 / 总线舵机
+   - 轮驱小车（如 Ozobot）、纯软件 / 课程、压电 / 直驱力矩 / 工业 AC 伺服 → 不算
+2. **商业与合规红线（原有全部保留，硬踢）**：整机授权分销（Maverickdrone、RoboStore 等）、同行 / 竞品、飞特 FEETECH 欧洲代理、ITAR / 军警 / 防务、中 / 伊 / 朝 / 俄
+
+**产品线 → 对应客户**（07:00 / 13:00 快筛 Prompt 同步此表）：
+
+| 产品线 | 对应客户 |
+|---|---|
+| PWM 微型/标准（S/H/F/M/FT 走量款） | RC 车/航模/船模品牌与渠道、STEAM 积木套件（E 系列）、桌面/AI 陪伴机器人（S009K/R047 微舵）、创客套件 |
+| TTL / CAN / RS485 总线（ST/SCF/HD/HL/SM/R/W） | 机器人关节、机械臂、四足/人形、仿生展具、AGV/物流、工业检测、摄影云台、水下 ROV |
+| W/B 大扭矩、IPX7、-40℃ | 无人机舵面、工业自动化、水下机器人、户外/冷链 |
+| 起落架/舵面（H016/H020A/U006） | 航模 / 无人机 |
+| 贴牌 + 线长/轴/齿轮/防水定制 | 有量产 / OEM 需求的品牌与集成商 |
+
+- **暂不主动开发**：智能马桶 / 智能门锁这类**超低价大厂智能家居**（2026-12-17 拍板）
+- **不放宽 `classify.py`**：机械初筛继续严挡硬噪音；技术准入关在 07:00 / 13:00 快筛 Prompt 里判，不给 classify 加「确认不用舵机才判死」的宽松规则
+- **报价带随客户**：走量模型店推 ≤$15 的 S/H/F 系 PWM 款；机器人/工业推 TTL/RS485/CAN 总线款；大扭矩/防水推 W/B 系 → 写进 8:15 的 SKU 对位关
+
+**数据清洗 / 硬拦截（2026-12-17 落库）**：
+- **国家名归一化**：`tools/country_norm.py`（`normalize_country`）—— company_info / apply_daily_fill 写 location 时统一成中文标准国名；库内历史 50 条已洗齐（USA→美国、Shenzhen, China→中国、台湾→中国台湾…）
+- **硬拦截（classify.py 自动踢）**：location / 域名后缀 / 正文命中**中国（含港澳台同行）、伊朗、朝鲜、俄罗斯**，或判为 hard_reject 的 → `--write` 时强制同步 `status='rejected'`（不留漏网行）；**印度不硬封**，印度低价零售/军工国企在快筛阶段剔，优质硬件终端照常保留、验活队列排欧美日澳之后
+- **`parked_qdd` 隔离区**（#35 OpenARM、#150 Eyoubot「待关节电机/达妙上线」）：status=`parked_qdd`，不参与 classify 硬拦截、不进 verify / daily_card
+- **verify_api 验前硬门禁**（2026-12-18 代码固化）：只验 `bucket IN (terminal, channel_parked)`、location 非空且非硬拦截国、status 非 rejected/parked_qdd；区域排序 欧美日澳英加瑞 > 其余 > 印度；选邮分层：`HARD_DROP`（press/media/pr/hr/careers/jobs/noreply/processing/legal/privacy）一律丢，`SOFT_DROP`（support/marketing/formazione/formation/formacion/training/buchhaltung/facturation/...）有更好地址时剔除、唯一时保留供转介；**先过合法 local 语法**（拒绝 `-smith@`）；`rank_emails(addrs, named=())` 优先级：`0 named/合法点或下划线个人邮 → 1 BUYER_FUNC → 2 sales/info/contact → 3 未知纯字母 → 4 SOFT_DROP`；**每家只验最优 1 邮**（第 1 个 invalid 才顺延第 2 个），phase_b 盲猜默认关闭（仅 `--guess`）；`status_map` 的 `safe/valid` 对 ROLE_LOCALS（含外语部门词）→ role
+- **本轮清理**：#396 Cubemars / #397 Siggear / #443 ACEBOTT / #450 WowRobo / #71 SunFounder / #316 Pishrobot / #314 Zbotic / #445 Robocraze / #164 Ozobot / #145 Maverickdrone → rejected；#410 Kunkune → channel_parked
+
+## 五条硬规矩
+
+### 1. 三列联动，缺一不发信
+
+| 列 | 决定什么 |
+|---|---|
+| `role`（品牌方/分销商/整机厂/零售电商/方案商） | **卖什么** |
+| `pain_tag`（毛利被压/供应商单一/品类缺口/库存资金/认证合规/采购窗口） | **第一句说什么** |
+| `value_pref`（成本型/技术型/交付型/合规型/关系型） | **用什么证明** |
+
+`pain_tag = 暂无` 或 `doc_status = 未做` → 不进交付队列。
+
+### 2. 背调未完成不交付
+
+| doc_status | 能做什么 |
+|---|---|
+| 未做 | 不交付 |
+| 基础（身份 + 需求 + 价值偏好） | 可交付，但只能给通用背景 |
+| 全维（6 维度） | 可给完整客户卡 |
+
+### 3. `source` 只能是渠道名，且必须来自「获客渠道」表
+
+| 概念 | 例子 | 进不进 `source` |
+|---|---|---|
+| 发现渠道 | 行业品牌搜索、竞品分销页、融资新闻、展会名录 | 进 |
+| **补全方法** | Impressum 提取、企业登记核查、**Git 提交找邮箱**、产品目录分析 | **不进** |
+
+加新渠道的顺序：**先在「获客渠道」表加一行 → 再改 `source` 下拉**。
+
+### 4. 三条存储纪律
+
+1. **原始快照永不覆盖**——带日期的独立文件
+2. **新增列只往后加**——不改列名、不删列
+3. **不删除，只归档**——成交/失败移到归档目录
+
+### 5. 枚举全部走下拉，自由文本只放 notes
+
+`industry` / `role` / `priority` / `pain_tag` / `value_pref` / `doc_status` / `source` /
+`email_status` / `stage` / `fail_reason` / `company_size` —— 11 组下拉。
+
+**没挖到的标「未知」，不要编。** 编出来的采购量会导致报错价、备错货。
+
+## 批次准入线：什么样的批才准交销售
+
+**标准只管三件事：每条线索够不够格、这批够不够销售跑一轮、客户值不值得开发。**
+**不规定整机厂 / 分销商的比例**——类型只决定「要补到哪一层细节」：
+整机厂要三段岗位化破冰句，分销商单段即可（他们的 `sales@` 就是入口）。
+一条背调扎实、邮箱可发、切入点具体的分销商，和一条同样扎实的整机厂价值一样。
+
+| # | 指标 | 准入线 | 为什么 |
+|---|---|---|---|
+| 1 | 家数 | **≥ 15** | 少于 15 家，销售一轮就发完，反馈样本不够判断方法对错 |
+| 2 | **每条都有可发邮箱** | **100%** | 没有地址的线索对销售等于零 |
+| 3 | **有具名收件人的公司** | **≥ 5 家** | 知道这封邮件写给谁。注意：SMTP「验没验过」受对方邮件设施限制（欧洲分销商 10/10 拦探测），不能当质量指标 |
+| 4 | 查到具体供应商 | **≥ 60%** | 「现有供应商」是最强的破冰素材，查不到就写不出有信息量的第一段 |
+| 5 | **每条都有切入点** | **100%** | 破冰句是交付物的核心价值，没有它卡片就退化成名单 |
+| 6 | 整机厂/品牌的三段破冰句 | **100%**（分销商单段即可） | 整机厂内部有分工，不按岗位写就等于找错人 |
+| 7 | **官网有公开产品目录/报价** | **≥ 80%** | 「真在做生意」的硬证据。**不用员工数当代理**——它惩罚小而真实的公司，且规模数据拿不到可信来源 |
+
+```bash
+python tools/batch_audit.py 第二批     # 不达标返回退出码 1，可当门禁
+```
+
+**校准记录**：第一批（已交付）**7/7 达标**；第二批目前 **4/7**（缺家数、缺验证邮箱、缺中大型公司）。
+
+## 批次制：每批独立成卡，已交付的版本不再动
+
+客户卡**按批次交付**，不累加。第一批已经发给销售，第二批另起一张新卡——
+把新客户塞进老卡会让销售手里的版本和我们手里的对不上。
+
+```bash
+python tools/leaddb.py export --batch 第二批 --out 02-线索/交销售-客户卡-第二批-2026-12-08.xlsx
+python tools/export_final.py 第二批      # 推荐：文件名自动带日期，不会覆盖历史版本
+python tools/check_handoff.py --card 02-线索/交销售-客户卡-第二批-2026-12-08.xlsx
+```
+
+- `leads.batch` 字段记批次（第一批 / 第二批 …）
+- `check_handoff` **按批次比对**，不再拿全库对照——否则会把别的批次报成「缺失」
+- 批次可从文件名自动识别（`第X批`），也可 `--batch 第一批` 显式指定
+
+| 批次 | 家数 | 状态 |
+|---|---:|---|
+| 第一批 | 19 | 已交付销售（`客户卡-v24.xlsx`） |
+| 第二批 | 6 | 待交付（`交销售-客户卡-第二批-2026-12-08.xlsx`） |
+
+## 数据架构：SQLite 是唯一系统记录
+
+```
+02-线索/leads.db        ★ 客户的唯一系统记录（SQLite）
+04-报告/                三日复盘报告（report_3d 自动生成，每 3 天）
+   ├ leads          线索主表（含 stage / completeness / missing）
+   ├ contacts       一个公司多个联系人
+   ├ deliveries     交付记录（谁、哪天、哪一版）
+   └ search_log     查过但没入库/不符合的（防重复搜索）
+      视图：v_ready（可交付）/ v_gaps（待补）
+
+02-线索/线索台账.xlsx    旧的台账（保留作历史，不再手工维护）
+02-线索/交销售-客户卡-*.xlsx   交付物，从数据库生成
+```
+
+> ⚠ **CRM 单一事实源（2026-12-16 晚定）**：所有活跃交付、去重、KPI 与回复归因一律以 **`candidates` + `outreach_drafts`** 为唯一主账；上面列的旧 `leads` / `deliveries`（含 `contacts` / `search_log` / `v_ready` / `v_gaps`）**封存为历史只读表**，不再维护、不混算。
+
+### 三张「设计好但没跑」的表，现已真实接入（2026-12-09）
+
+| 表 | 原来 | 现在 | 怎么自动写 |
+|---|---|---|---|
+| `deliveries` | **0 行** | 11 行 | `export_final.py` 导出即写交付快照（批次/日期/文件名），成为防重发的底线 |
+| `search_log` | **0 行** | 13 行 | 荷兰/捷克信号扫描排除的 10 家 + 待定 3 家已入库，下次不会重复踩 |
+| `feedback` | 0 行 | 0 行 | ⏳ **等销售真实数据**，不伪造。表结构与 `feedback.py` 已就绪 |
+
+**为什么强调这个**：表结构建好但一行不写，等于没有这套机制。
+「防止重复搜索」和「防止重复交付」过去全靠人眼，现在才是真的自动。
+
+### 为什么不用 xlsx 当数据库
+
+| 需求 | xlsx | SQLite |
+|---|---|---|
+| 防止重复搜索同一家 | ❌ 靠人眼 | ✅ `search_log` 留痕 + `check` |
+| 防止重复交给销售 | ❌ 无记录 | ✅ `deliveries` 表 |
+| 缺的资料后续补 | ❌ 没有待补队列 | ✅ `missing` 字段 + `v_gaps` |
+| 同一公司多个联系人 | ❌ 挤在一格 | ✅ `contacts` 表 |
+| 去重 | ❌ | ✅ `domain` 唯一约束 |
+
+### 完整工作流
+
+```bash
+# 1. 查重（写库前必跑）
+python tools/leaddb.py check --domain example.com
+
+# 2. 入库（资料不全也能存，但 stage=draft，不进交付池）
+python tools/leaddb.py add --company "X Robotics" --domain x.com --country 德国 \
+       --contact-email info@x.com --background "做什么" --pain-tag 品类缺口 ...
+
+# 3. 补资料
+python tools/leaddb.py gaps                    # 看谁缺什么
+
+# 4. 出客户卡（从数据库生成，不要手改卡）
+python tools/leaddb.py export --out 02-线索/交销售-客户卡-v5.xlsx
+
+# 5. 复核（必跑）
+python tools/check_handoff.py --card 02-线索/交销售-客户卡-v5.xlsx
+
+# 6. 交付后记一笔（防止重复交付）
+python tools/leaddb.py deliver --id 26 27 --to 销售A --version v5
+
+# 7. 查过但不符合的，也要记（否则下次又会去搜）
+python tools/leaddb.py log --company "某公司" --domain x.com --outcome rejected --reason "不是目标客户"
+```
+
+### 交付门槛（硬规则）
+
+按完整度评分，**< 85 或必填项缺失 → stage=draft → 不进客户卡**：
+
+```
+必填：company / domain / country / background / pain_tag / contact_email / existing_supplier
+加分：contact_name（10 分）
+
+company 10 · domain 10 · country 10 · background 20 · pain_tag 10
+contact_email 20 · contact_name 10 · existing_supplier 10
+```
+
+> **`existing_supplier` 必须显式写**：要么写供应商名字，要么写「未公开（已检索）」。
+> **不许空着**——空着等于没人查过，写"未公开"才说明查过了。
+
+### 网站年龄与活跃度（archive.org 时光机）
+
+```bash
+python tools/wayback_audit.py     # 19 家一次跑完，写进 leads.web_*
+```
+
+用 CDX API 一次拿三样：**首档**（网站上线时间）、**末档**（是否停更）、**月档数**（活跃度）。
+结果并进客户卡的「这家公司是做什么的」列末尾：
+
+```
+【网站】首档 2013-09｜末档 2026-10｜139 个月档｜活跃
+```
+
+**末档比首档有用**：最后快照距今 >12 个月 = 网站停更 = 大概率公司也停了（配合 V-4 全域 550 判死）。
+
+⚠️ **首档不等于公司成立时间**——域名可能被前主人用过（`feather.dev` 首档 2021，公司 2025 才成立）。
+
+⚠️ **必须先确认 `domain` 字段填的是主站不是邮箱域**。踩过：Wandercraft 填了
+`wandercraft.health`（邮件域），显示"停更 17 个月、归档稀疏"，差点误判一家 D+ 轮公司要死——
+实际主站是 `wandercraft.eu`，139 个月档一直活跃。**一个字段填错会误杀好客户。**
+
+### 交付标准：整机厂和分销商分别卡
+
+`python tools/qa_audit.py` 一键体检。**两种客户类型标准不同**，别用一把尺子：
+
+| 类型 | 必须满足 |
+|---|---|
+| **整机厂 / 品牌** | 可发邮箱 + 痛点 + **具名决策人** + **个人邮箱** + **岗位化切入点（三段）** |
+| **分销商 / 零售** | 可发邮箱 + 痛点 + 切入点（单段即可，**不要求具名**——他们的 sales@ 就是入口） |
+
+结果分三档：
+
+- **达标** — 直接交付
+- **受限** — 只差「通配域验不出个人邮箱」或「对方服务器拒我们探测」这类**结构性限制**，改不了，照常交付（卡里带说明）
+- **待补** — 痛点/切入点/背景空白，**不许交付**
+
+⚠️ 曾经有 7 家 P4 的切入点写着「（背调未找到明确痛点，建议先问需求再推）」——
+这种半成品交给销售等于让他自己从零开始，已全部重写。
+
+### 邮箱验证：三个必须做对的细节
+
+**① 判 catch-all 必须用随机串做对照**
+
+```python
+rnd = "".join(random.choices(string.ascii_lowercase + string.digits, k=14)) + f"@{domain}"
+RCPT(rnd) == 250  → 真 catch-all，真名结果全部作废
+RCPT(rnd) == 550  → 不是 catch-all，真名的 250 就是真存在
+```
+
+只用真名测出 250 就判 catch-all 是不严谨的——也可能是那个名字真的存在。
+
+**② 信封发件域必须是我们自己真实拥有的域名**
+
+踩过：拿 `bianjie-robotics.com` 当 `MAIL FROM`——那是我们不控制的域名，
+对方做 sender 校验会直接拒。换成 `robotreal.cn`（SPF 已配）后，Tribotix 立刻通了。
+
+**③ 结论：三个"被拒"里有一个是误判**
+
+| 域名 | 误判 | 真相 | 处置 |
+|---|---|---|---|
+| tribotix.com | blocked | **RCPT 250 Accepted**（服务器对连续连接会静默丢弃，需间隔重试） | 改判 valid |
+| mgsl.in | blocked | 仍 554——Zoho 按**我方 IP 信誉**拦，换发件域/HELO 都无效 | 销售用自己邮箱发 |
+| idminer.com.tw | blocked | **无 MX 记录**，A 记录直连也无 banner | 改走网站表单 |
+
+> ⚠️ 撤回一条旧结论：曾怀疑 Clash TUN 劫持 25 端口导致验证结果不可信。
+> 实测 `1.1.1.1:25` 连接被拒、`203.0.113.7:25` 连上但无 SMTP banner →
+> **25 端口没有被劫持，验证结果可信。**
+
+**④ 每次换工具/改探测逻辑后，先拿一个「已知答案」的地址校准**
+
+用一个自己的真实邮箱 + 一个编造的地址各打一发：
+
+```
+真实地址 → 应为 250
+编造地址 → 应为 550
+```
+
+两者都对，工具才算可信。**这一步救过一次大错**：曾把「参数含 @ 就当完整地址」的 bug
+（`info@` → `RCPT TO:<info@>` / `info@@域名`）当成「对方按 IP 拦我们」，
+据此写了一整章错误结论、还改了批次标准。校准一次就暴露了。
+
+**判据**：`501 malformed` = 我报文写错了；`550 spam / Access denied` = 对方不让我进。
+两者意义完全不同。
+
+### 现有供应商怎么查（这轮最大的升级）
+
+初期 19 家里几乎全是「未公开（已检索）」，现在 **16 家查到了具体供应商**。两条路：
+
+**整机厂 → 查公开文档里的 BOM**
+
+按命中率排：官方文档站 > Datasheet PDF > 用户手册/IFU > GitHub/CAD。
+
+```
+Pollen   Orbita 3D = Maxon ECXT22L + GPX22C(1:28)，EtherCAT/FOC
+         Orbita 2D = Maxon EC45 Flat + GPX32UP
+         夹爪      = ROBOTIS DYNAMIXEL XM430-W210-R   ← 只有这块是我们的生态位
+Feather  臂 = EZMotion + CAN（SDK 文档里写了驱动协议）
+         手 = RealHand O6，6 关节，CAN 仲裁 ID 0x27/0x28，带温度/电流/故障码遥测
+```
+
+**核心洞察：不找"需要舵机的关节"，找"已经用了舵机的部位"。**
+一家公司关节用 Maxon + EtherCAT，说明供应商已锁死、我们撬不动；
+但同一台机器的夹爪用 DYNAMIXEL，说明他们**接受在低成本部位用舵机**——那才是切入点。
+
+**分销商 → 抓货架全量**
+
+他们不造机器人，BOM 法不适用。查两件事：**品牌集中度** + **价位段覆盖**。
+
+```
+Génération Robots：Dynamixel 类目，XC430→XW540 全部 ROBOTIS，€101–€331
+                 → 一家占满，€10–100 整层空缺
+MYBOTSHOP：        没有舵机类目，只有 Brushless Actuator €137–€857
+                 → €10–100 整层空缺
+RobotSavy：        £10.69–£278，主力 £10–21
+                 → 价位已覆盖，是竞品密集区，不能讲"空档"
+```
+
+⚠️ **对外报数字前必须核我们自己的数据**。写切入点时报了"批量价能压到 €10 以内"，
+停下来跑了一遍站点 242 个在架型号：最低 ¥12（$1.76）、**67 款低于 €10**、中位 ¥198。
+结论成立，但改成报精确数字——销售照着念也不会被问倒。
+
+### 反馈回路：销售发完要回填
+
+客户卡发出去之后不是结束。**退信、回复、转介绍必须回流数据库**，否则我们永远不知道自己给的对不对。
+
+```bash
+python tools/feedback.py template                    # 生成回填表（03-反馈/回填表-日期.xlsx）
+python tools/feedback.py import 回填表.xlsx           # 销售填完发回，导入
+python tools/feedback.py import x.xlsx --dry-run      # 只看会改什么，不落库
+python tools/feedback.py report                      # 退信率 / 回复率
+```
+
+回填后数据库会发生什么：
+
+| 销售填的 | 系统做什么 |
+|---|---|
+| **退信** | 该地址标 `bounce` + 计数；卡里带警告；确认失效的剔除 |
+| **回复-有兴趣** | 该公司**自动升 P1**，回复要点写进「触达进展」列，下一版卡片直接可见 |
+| **回复-暂不需要** | 记录原因，优先级不动 |
+| **转介绍** | 新联系人入库（`source=销售转介绍`）；若这个人已存在则标记而非重复添加；公司升 P1 |
+| **明确拒绝** | 该公司移出客户卡（stage=rejected） |
+| **停止联系** | 该地址标 `dnc`，不再发 |
+
+**为什么值得做**：退信是最便宜的真值标注（比 SMTP 验证还准，那是真实投递结果）；
+转介绍是质量最高的线索（对方主动给的）。这两样以前全在浪费。
+
+### 客户卡里不放电话
+
+**销售只用邮箱开发，电话不入卡。** 数据库 `phone` 字段照常记录（内部备查、来源可溯），
+但 `export` 生成的客户卡不含这一列——卡里出现电话会让销售分心去打冷电话。
+
+### 收件人列只放「能发信的对象」
+
+**收件人列里每一行都必须带邮箱**，没有邮箱的人一律不进这一列。
+
+| 情况 | 写法 | 例子 |
+|---|---|---|
+| 公司邮箱（info@ / sales@ / hello@） | **只写邮箱** | `info@mybotshop.de` |
+| 有个人邮箱 | `（职位）姓名：邮箱` | `（工程师）Fabien Danieau：fabien.danieau@pollen-robotics.com` |
+| **没有邮箱的决策人** | **不进收件人列**，放「这家公司是做什么的」列末尾 | 见下 |
+
+「这家公司是做什么的」列末尾会多一段：
+
+```
+关键人员（无公开邮箱，需 LinkedIn / 电话找）：
+Nicolas Simon（联合创始人）
+Matthieu Masselin（联合创始人）
+Erwan Jagueneau（供应链副总裁 VP Supply Chain）
+```
+
+**为什么这么分**：收件人是「动手发信」用的，掺进没地址的人名会让销售以为漏填；
+而决策人信息本身有价值（知道该找谁），放公司背景里正好——销售读完背景就知道绕开谁去找谁。
+
+⚠️ 背景里已经写过的人不会在「关键人员」里重复列（去重过，MYBOTSHOP 的总经理撞过）。
+
+**「关键人员」行会带领英触达路径**（销售拿不到邮箱时靠这个找人）：
+
+```
+Jens Fabrowsky（COO 首席运营官）
+    领英档案：linkedin.com/in/jens-knut-fabrowsky-8b269452
+David Reger（创始人 / CEO）
+    领英搜索：David Reger NEURA Robotics
+```
+
+- **领英档案** = 实测进过的真实 URL
+- **领英搜索** = 预置搜索链接，点开就是那个人（零风控风险，人人都有）
+- ⚠️ 领英**取不到邮箱**（3 度+ 的联系方式弹窗只给档案链接），别指望用它补邮箱
+
+`check_handoff.py` 的对应门禁：**收件人列出现没有邮箱的行 → P0 拦截**；
+另外核对人名与邮箱是否对得上（含重音归一化 `Clément`↔`clement`）、
+有没有把人名配给 `info@` 这类通用邮箱。
+
+### 推断邮箱：普通域名不进卡，通配域例外（2026-11-27 定，12-04 修订）
+
+**分两档，区别在于"发出去会不会退信"**：
+
+| 情况 | 进不进卡 | 理由 |
+|---|---|---|
+| **普通域名**上格式推断、无法验证 | ❌ 不进 | 猜错会**退信**。退信多了伤发件域名信誉，以后正常邮件也进垃圾箱 |
+| **通配域（catch-all）**上格式推断 | ✅ 进，但必须标 `⚠️通配域·能送达但不保证本人收` | 服务器收下所有地址，**不会退信**；风险是石沉大海，不是伤信誉 |
+
+**有出处的地址（git 提交 / 论文通讯作者 / 官网明文）照常直接进卡。**
+
+被剔除的地址在库里留痕（`verified='推断·不入卡'`），不是删记录——
+将来有付费验证工具时可以直接捞出来批量核，核过的再进卡。
+
+⚠️ **判断是不是通配域，必须用随机串做对照**（见下节），不能只看"真名能验通"。
+
+### 邮箱必须说清"写给谁"
+
+一个邮箱只对应**一个收件人**。其他人放「其他已知联系人」，不绑邮箱。
+
+| 邮箱类型 | 含义 | 收件人怎么写 |
+|---|---|---|
+| **个人** | `vorname.nachname@` | 写这个人姓名，且必须与邮箱前缀对得上 |
+| **职能** | `sales@` / `info@` / `press@` / `investors@` | 写「（职能邮箱：Sales）」这类说明 |
+| **通用** | `hello@` / `contact@` / `admin@` | 写「（通用邮箱：无具名收件人）」 |
+
+**为什么这么拆**：之前 5 家出现「写了 2–4 个人名但只有 1 个邮箱」，销售不知道写给谁。
+现在收件人一栏只放一个明确的收件对象，其他人名挪到「其他已知联系人」当背景。
+
+⚠️ **职能/通用邮箱命中率低**。如果行里写着「（通用邮箱）」，说明决策人还没找到，
+之后用 git 提交 / 论文通讯作者 / 企业登记 等方法补个人邮箱。
+
+### 三道闸门
+
+```
+① stage=draft（资料不全）      → 不进客户卡
+② check_handoff 有 P0          → 不通过，禁止交付
+③ deliver 记录交付历史         → 同一家不会被重复交付
+```
+
+## 名单质量五条标准（2026-12-09 确立）
+
+唐先生定的职责边界：**我们只负责背调与名单，商务（报价/MOQ/打样/交期）归销售。**
+所以我们的 KPI 不是家数，是这五条：
+
+| # | 标准 | 达标判据 |
+|---|---|---|
+| 1 | **精准** | 能说清他在用哪套方案，具体到型号或供应商名（不能只写「他是某某的经销商」）|
+| 2 | **具体** | 痛点是有出处的可验证事实，不是「可能缺」|
+| 3 | **可复制** | 破冰句能直接粘进邮件第一段（实测合格长度 96–119 字）|
+| 4 | **可触达** | 有能发出去的邮箱（`sales@` 也算）|
+| 5 | **有时机** | 知道他现在**为什么**是时候（融资 / 招聘 / 新品 / 参展）|
+
+```bash
+python tools/quality_score.py 第二批     # 逐家打分 + 缺口排序
+```
+
+**当前实测（2026-12-09）**：
+
+| 批次 | 1精准 | 2具体 | 3可复制 | 4可触达 | 5时机 | 五条全过 |
+|---|---|---|---|---|---|---|
+| **第二批（主发 11 家）** | 11/11 | 11/11 | 11/11 | 11/11 | **8/11** | **8/11** |
+| 第一批 19 家（已交付） | 8/19 | 15/19 | 8/19 | 19/19 | 1/19 | 0/19 |
+
+**第二批分区（2026-12-09）**：主发 11 家 + 「待补渠道」4 家（Lextronic / MCHobby /
+Robot Italy / Watterott，全邮箱不可直发，单列一张表，**不得混进群发批次**）。
+
+主发里 3 家「时机弱」（Robonine / BerryBase / LET，已标 `【时机弱】`）。
+
+**红线自动检查已上线**：`check_handoff` 的 P0 会拦「上游品牌名 + 代理类用语」同时出现的
+任何单元格——这条是踩出来的：8 家破冰句写了「我们代理飞特」，
+违反 `01-公司认知基线 §3 红线 1`，客户会绕过我们直接找厂。
+
+**「时机」这一维最值钱**：行业数据显示触发事件后 2 周内接触胜率高 74%、
+第一个触达的销售赢率是别人的 5 倍。第二批已补上 11 家，
+其中最强的是 **Robot Italy（Dynamixel 全线 Sold out）** 和
+**Eckstein（正在工程化 OpenArm 套件）**——断货和打样期就是切入窗口。
+
+## 交付前必做：跑复核脚本
+
+**出客户卡之前必须跑，不做就是凭记性——而记性会错。**
+
+```bash
+python tools/check_handoff.py                          # 自动找最新一版客户卡
+python tools/check_handoff.py --card 02-线索/交销售-客户卡-v4.xlsx
+```
+
+检查项：
+
+| 级别 | 查什么 | 后果 |
+|---|---|---|
+| **P0** | 卡与台账公司不对应、邮箱格式错、邮箱重复、**背景/切入点为空**、**出现「待查/待挖/暂无」等占位词** | 不通过，禁止交付 |
+| **P1** | **邮箱域名 ≠ 网站域名** | 逐条人工确认；确认后写进脚本的 `DOMAIN_EXCEPTIONS` 留痕 |
+| P2 | 免费邮箱、背调未完成、规模未知、无邮箱 | 可接受，但要知道 |
+
+**这条规则是踩出来的**：2026-11-25 第一版客户卡里有 **3 个域名填错**
+（Generative Bionics 应是 gbionics.ai、Jamara 应是 jamara.com、RobotSavy 邮箱在 robosavvy.com），
+而且 v4 重建时**漏了 9 家的背景文案**——后面这 10 个空字段全是脚本抓出来的，肉眼没看出来。
+
+退出码：有 P0 返回 1，可直接挂在流程里当门禁。
+
+## 交付物禁用占位词（2026-12-09 立规）
+
+**「待查」在销售眼里不是"查过没查到"，是"这人还没干活"。** 一个词就能让整张卡贬值。
+
+占位词只有两种合法终态：
+
+| 状态 | 该写成 | 例子 |
+|---|---|---|
+| 查实了 | 直接写结论 | `StepperOnline（步进电机 + 驱动，官网 logo + 产品图确证）` |
+| 查了没找到 | **「已查、未见」+ 说清查了哪里** | `已查、未查到明确舵机型号：官网写 500Hz CAN，GitHub SDK 写 CAN motor interface` |
+
+**禁止出现**：待查 / 待挖 / 待补 / 暂无 / 需核实 / TODO / 待定 / TBD
+**唯一允许的「未知」是规模列**——结构化字段，拿不到时「未知」本身即准确信息。
+
+导出后必须扫一遍：
+
+```python
+PAT = ("待查","待挖","待补","暂无","待确认","需核实","TODO","待定","TBD")
+for row in ws.iter_rows(min_row=5, values_only=True):
+    for v in row:
+        if isinstance(v, str) and any(p in v for p in PAT):
+            print("命中:", v[:60])
+```
+
+**实测**：第二批曾残留 5 处，其中 Almond 的「决策人待挖」是**真忘了改**——
+决策人（Saba Khalilnaji / Shawn Patel）早就在联系人表里。所以必须自动扫，靠记性必漏。
+
+## 信息天花板：客户类型决定能挖到多少（别把它当执行问题）
+
+| 客户类型 | 官网有什么 | 能挖到 | 拿不到 |
+|---|---|---|---|
+| **整机厂 / 创业公司** | Team / About / Careers | 具名决策人、岗位、个人邮箱格式 | — |
+| **分销商 / 小店主** | 只有商品页 + Impressum | 法人姓名（登记系统）、职能邮箱 | **个人邮箱、团队构成、采购量** |
+
+整机厂要融资要招人，所以公开团队；分销商靠卖货，不需要公开组织。**不是没查到，是互联网上没有。**
+
+由此三条执行规则：
+
+1. **分销商不追个人邮箱**——`sales@` / `info@` / `sav@`（售后）/ `ordini@`（订单）就是正确入口。
+   1–2 人的小店，`info@` 直接进老板收件箱的概率**大于**你猜的三个格式。
+2. **分销商的价值在「痛点 + 切入点」，不在「人」**——写清"你在卖 X 品牌、货架缺 Y 品类"比写对老板名字有用。
+3. **判断一批线索的期望值，先看类型构成**。第一批大量整机厂 → 23 人有个人邮箱；
+   第二批 10 家分销商 → 只有 5 人（还全是格式推断）。这是结构差异，不是质量差异。
+
+## 免费官方登记：查「规模 + 法人姓名」速查
+
+| 国家 | 入口 | 给什么 | 状态 |
+|---|---|---|---|
+| **法国** | `recherche-entreprises.api.gouv.fr/search?q=<名称或SIREN>` | `dirigeants`（姓名+职务）+ 员工区间代码 | ✅ 免费无 key |
+| **比利时** | `kbopub.economie.fgov.be/kbopub/toonondernemingps.html?ondernemingsnummer=<VAT去BE去点>` | **Zaakvoerder**（董事姓名+起始日期） | ✅ 免费 |
+| 德国 | northdata.de | 需付费 | ❌ 付费墙 |
+| 法国 | pappers.fr | 需付费 | ❌ 付费墙 |
+| 丹麦 | datacvr.virk.dk | CVR 数据 | ❌ Cloudflare |
+| 丹麦 | cvrapi.dk | — | ❌ HTTP 403 |
+| 意大利/波兰 | 工商登记 | — | ❌ 需付费 |
+
+法国员工区间是**代码不是数字**：`01`=1–2 人、`11`=10–19 人、`12`=20–39 人、`22`=50–99 人。
+⚠️ SAS 类型的 président **姓名可能不返回**（实测 A4 只有职务无姓名）。
+
+**关键区分：登记给姓名，从不给邮箱。** 正确卡面形态：
+
+```
+info@company.com 【公司邮箱】
+注意事项：Attn: Mr Braun（Gérant，法国 SIRENE 官方登记）
+```
+
+德国法律**不要求公开员工数**（Handelsregister 只有注册资本和法人）——所以德国公司规模标「未知」是正确做法，不是偷懒。
+
+## 导出文件按日期命名：跨天会偷偷多一个
+
+`export_final.py` 输出 `交销售-客户卡-<批次>-<日期>.xlsx`。晚上导出一版、第二天再导，
+会生成**新日期文件**而旧文件还在。
+
+**踩过的坑**：验收脚本扫的是前一天的旧文件，看到「我的修改完全没生效」，实际是扫错了文件。
+
+```python
+# 验收一律按 glob 取最新，不写死日期
+import glob
+f = sorted(glob.glob("02-线索/交销售-客户卡-第二批-*.xlsx"))[-1]
+```
+
+**未交付的旧版要删**（已交付给销售的历史版本不能动）。
+
+## 数据源会突然挂掉：必须多源兜底
+
+已经踩了三次：
+
+| 场景 | 挂的原因 | 兜底 |
+|---|---|---|
+| DoH 解析 MX | `dns.google` SSL 超时、`cloudflare-dns` UNEXPECTED_EOF（境内阻断） | **`dns.alidns.com` 可用** |
+| 网络搜索 | Tavily + Exa 同时 SSL 失败 | 无兜底，等恢复 |
+| Google 全系 | `curl maps.google.com` → 000 | **云端浏览器**可达 |
+
+规则：**失败和「没有」必须分开返回**。`无 MX` 是数据结论，`解析失败` 是工具故障——
+混在一起会浪费一整轮（实测「11 个域全无 MX」就是这么来的）。
+
+## 每周 5 分钟体检
+
+- [ ] 邮箱为空的行
+- [ ] `next_date` 为空的行（= 没人管）
+- [ ] 重复 `domain`
+- [ ] **`industry` 分布：是不是又只在一个行业里挖**
+- [ ] **`source` 分布：是不是 80% 来自一个渠道**
+
+> **S0 越堆越多说明缺的不是名单，是跟进能力；行业越集中说明缺的不是勤奋，是渠道宽度。**
+
+## 对外材料（docs/）
+
+| 文件 | 用途 |
+|---|---|
+| `docs/尖兵蓝图-v2.4.html` | 当前总图（v2.4，2026-12-16 用户更新）；对领导/销售汇报用的系统蓝图，离线单文件可打印 |
+
+> 蓝图里的数字以 `02-线索/leads.db` 为准；改数据后要同步改蓝图，否则对外口径会漂。
+> 2026-12-14 已核对一轮：转化率分母改成前两批 30 家（2/30≈6.7%）、提货 6:4、Reoon 20 条/天。
+
+## 工具索引
+
+**日常主线**：`harvest_daily` `harvest_tavily` `enrich_candidates` `classify`
+`deep_probe` `email_hunt` `verify_api` `apply_daily_fill` `daily_card`
+
+**2026-12 新增**：
+
+| 工具 | 作用 |
+|---|---|
+| `channel_queue` | **渠道轻量快筛队列**（geo/* 专线，每天 4–5 家，`--apply` 写 f_what，`--feetech` 剔除飞特代理） |
+| `channel_probe` | 渠道客观取证：抓首页统计品牌词 / 飞特命中，不靠人眼 |
+| `hunter` | 决策人补全（`count` 免费预检 / `fill` 主次双联系人；`verify` 只给 fill 自带验活 —— 普通验证不走 Hunter 兜底，2026-12-16 晚定；`fill --dry-run` 只列候选不扣积分；2026-12-16 放宽终端准入 + WRONG_WORDS 拦公关岗） |
+| `ownership_check` | 归属核查：被收购 / 国有控股 → 压 P3 |
+| `company_info` | Hunter 公司信息（0 额度）：规模 / 国家（归一化）/ 母公司 |
+| `country_norm` | 国家名归一化（USA→美国、Shenzhen, China→中国…）+ 硬拦截国判定（中国含港澳台/伊朗/朝鲜/俄罗斯） |
+| `mode.json` | **唯一策略真相**（tools/mode.json）：active_mode + fill/steady/scale 三档，含 card（terminal/channel_cap/catch_all_cap/cap）、harvest（term/chan/low_watermark）、watermarks（raw_low/high/verify 系数）、verify（target_remaining/min_loop_trigger）；sources.json 的 ratio 已迁出 |
+| `plan.py` | **当日行动计划（极薄算账口）**：`python tools/plan.py` 读 mode.json + candidates 水位 + verify_api.quota() 实时余额；待验目标按「len(KEYS)×20×系数」算（07:00 daily=0 不归零），追验按实时 daily_left ≥ min_loop_trigger 判断；输出 6 行 |
+| `health_check` | 体检：0x08 退格符 + 编译 + 关键规则自检（cron 第 0 步） |
+| `test_invariants` | **319 条**回归断言（选人优先级 / 额度熔断 / 归属解析 / 出卡门禁 / unknown·location 硬门禁 / 二阶段路由与质检 / 公关邮箱防线 / 渠道规格 / 结尾问号门禁 / 风险词·ccTLD·转写·插队·hook≤3·SKU≤4 / 渠道区域优先 / harvest_daily 403 快速退出 / **[17] 选邮分层·status_map 部门词·suggest_skus·4 道 QA 硬门禁** / **[18] unknown 3 天复验 1 次·坏 key 切换·推箱失败退出码** / **[19] mode.json 切档·plan.py 早班不归零·捞邮池 servo_hits=0 放行** / **[20] score=NULL·域精确匹配·SSRF 拦截·版本号邮箱·连续失败熔断** / **[21] animatronics_cap·新赛道路由·f.last 推导·欧陆头衔·upgrade-role 闭环**） |
+| `harvest_daily` | 每日 GitHub 生态源：读 `GITHUB_TOKEN`（环境变量 / `.env` 自动附带 `Authorization: Bearer`，未配静默匿名）；`X-RateLimit-Remaining=0` / `Retry-After` / 403·429 含 rate limit → 立即抛 `RateLimited`、保存已入库结果并打印 reset 优雅退出（不再 sleep 60s×3；实测 token 下 core.limit=5000） |
+| `report_3d` | 三日报告（含销售反馈闭环板块） |
+| `outreach_route` | **二阶段 · 开发信 5 级硬路由**：当日卡 → `_outreach_todo_YYYYMMDD.json`（drafts 全部出信、通常 10 家；宁缺毋滥时按实数；含 `pr_redirect` 78 词）；**2026-12-18 起**每条输出 `allowed_skus`（1–3 款带 weight/voltage/torque/comm/price_usd/price_tag/waterproof；CEO/pr=[]；SO-101/STS3215/TTL→12V TTL、微舵≤15g/两档配对、防水优先）/ `sku_source_ok`（目录缺失 false）/ `needs_referral_cta`（marketing/press/pr/formazione 等） |
+| `outreach_push` | 开发信硬质检（dispatch 统一 / 结尾问号 / 渠道三件套；`require_private_label` 可按草稿豁免）→ **2026-12-18 加 4 道硬门禁**（SO-101/STS3215 上下文 SKU 必须 TTL+12V；mfr_ceo_large/pr_redirect 正文+tag 禁具体型号；needs_referral_cta 缺转介问句拦；Suzhi Ou at/with 自述语病拦）→ 同批硬锁 hook_type≤3 + **单 SKU≤4** → 写 Sheet → IMAP 推 `suzhi@robotreal.cn` 草稿箱；出口归因 3 标签入 DB + Sheet |
+
+**2026-12-21 升级**：`daily_card` 加 `animatronics_cap` / `--date`；`verify_api` 加 `--upgrade-role` + `phase_a_key` 鬼屋后置；`email_hunt` 加 `f.last/flast` / 欧陆法定头衔 / 法国政府 API / `--upgrade-role`；`classify` 加工业夹爪防撞词；`seed_queue` 默认不 DELETE（仅 `--reset`）；`outreach_route` 加工业夹爪/陪伴/农业/实验室缩圈。
+
+**队列与交付**：`seed_queue`（灌查询）`mark_sent`（登记真实交付）`pack`（安全打包）；**历史零引用脚本已归档 `tools/_archive/`（11 个：probe_* / daily_run 等）**，`tools/status_map.py` 仍被 `verify_api.py` 调用，**严禁归档**
+
+**开发信（二阶段）**：`outreach_route`（路由）→ Agent 写 `02-线索/_outreach_drafts_YYYYMMDD.json` → `outreach_push`（质检 / Excel / 草稿箱）。详见 `00-方案/17-开发信草稿引擎.md`
+
+**门禁与质检**：`check_handoff`（P0/P1/P2 + 红线）`quality_score` `batch_audit` `audit_review`
+`gap_report` `status_map` `verify_v2` `audit_catchall`
+
+**导出**：`export_final` `leaddb`
+
+**缺货雷达**：`stock_watch`
+
+**一次性/诊断（`probe_*` / `_*`）**：历史脚本，依赖当时页面结构，多半跑不通；
+要复现某个检查按思路重写，别改旧的。
+
+## 渠道与方法
+
+**完整版见 `00-方案/10-方法与渠道手册.md`，权威数据在 `leads.db` 的 `channels` 表（69 条）。**
+
+```bash
+python tools/leaddb.py channels -v      # 看全部渠道/方法/坑
+```
+
+### 竞品缺货监控（时机雷达）
+
+```bash
+python tools/stock_watch.py            # 巡检 5 家分销商/竞品站，落库
+python tools/stock_watch.py --report   # 只看本次新增缺货（可直接给销售）
+python tools/stock_watch.py --status   # 覆盖情况 + 历史
+```
+
+只在「上次有 → 这次没有」时报警；首轮只建基线。详见手册第 34 章。
+
+### 日更线索管线（每天 07:00 自动跑）
+
+```bash
+# —— 每天（工作日全流程 / 周末只跑 ①–⑦ 蓄水）——
+python tools/harvest_daily.py            # ① GitHub 生态源
+python tools/plan.py                       # ② 先算账：按 ① 毛坯池提示决定是否 harvest_tavily（默认参数读 mode.json）
+python tools/enrich_candidates.py --limit 60       # ③ 首页取证
+python tools/company_info.py --limit 30 --commit   # ③b 0 积分补国家/规模/母公司（免费补空前置）
+python tools/classify.py --write         # ④ 三桶分流（硬拦截国 / hard_reject 自动同步 status='rejected'）
+python tools/deep_probe.py               # ⑤ L2 深度子页挖邮箱
+python tools/email_hunt.py               # ⑥ L3 搜索旁证挖邮箱
+python tools/verify_api.py               # ⑦ 双 key 轮换验证（验前硬门禁 / 区域优先 / 每家只验最优 1 邮）
+
+# —— 仅工作日 ——
+python tools/apply_daily_fill.py <json>  # ⑨ 合并 agent 背调结果
+python tools/daily_card.py --commit      # ⑩ 出销售卡：**只含可直发**；配比/渠道与 catch_all 上限/总封顶按 mode.json + plan.py ⑤
+                                         #    走表单/待核实的进 form_queue，不进卡
+
+# —— 仅工作日 · 二阶段（2026-12-16 晚拆成独立 cron「尖兵开发信草稿」ac4229ead977，工作日 08:15）——
+python tools/outreach_route.py           # ⑪ 5 级硬路由（N/N 全出信、通常 10 家，含 pr_redirect）→ _outreach_todo_*.json
+#     agent 按 00-方案/17-开发信草稿引擎.md 写 _outreach_drafts_YYYYMMDD.json
+python tools/outreach_push.py --dry-run  # ⑫ 硬质检（必须 N/N 全过）+ 写 Excel「首封开发信」Sheet
+python tools/outreach_push.py            # ⑬ 推 suzhi@robotreal.cn 草稿箱（发件人 Suzhi Ou；幂等，不自动发）
+
+# —— 辅助 ——
+# ⚠ 禁跑 seed_queue.py（会 DELETE 清空历史 done）；补词一律 INSERT OR IGNORE
+python tools/harvest_tavily.py --queue-status   # 看队列水位
+python tools/mark_sent.py <卡.xlsx>      # 确认已发给销售（跨天去重靠它）
+python tools/pack.py                     # 安全打包（自动排除 .env / *.db / 客户卡）
+python tools/report_3d.py --days 3 --write  # 三日复盘报告 → 04-报告/（采集/命中/漏斗/剔除原因）
+python tools/hunter.py count --limit 40 # Hunter 免费预检（0 积分）：哪些域有决策人
+python tools/hunter.py fill  --limit 3  # 决策人补全（先预检，personal=0 不花积分）
+python tools/ownership_check.py --limit 10   # 归属核查：是否被收购/国有控股
+python tools/company_info.py  --limit 30 --commit  # Hunter 公司信息（0 额度）：规模/国家（归一化）/母公司
+python tools/health_check.py                 # 上线前体检：0x08 + 编译 + 规则自检
+python tools/daily_card.py --with-forms  # 内部工作台：额外列出走表单/待核实的（不给销售）
+```
+
+**分两层**：脚本做机械取证（可复现、零 LLM），agent 读官网做背调并写 JSON，
+脚本再合并出卡——agent 绝不直接写 Excel，每步都能 diff。
+
+**实测良率**：GitHub 4%（主源）、PDF 反查 1.5%（周一补充）、众筹走一次性「第三批专项」。
+目标 **5–8 条/工作日**，达不到如实报缺口，**不降门槛凑数**。详见 `00-方案/15-日更10条-设计方案.md`。
+
+**邮箱验证三铁律**：① 必须 `mode=power`（quick 模式随机串也返 valid）；
+② catch-all 用**随机串对照**判定，不要拿 `info@` 当探针；③ `role_account` 记 `email_type=role`，
+破冰句按「问路/转交」写。映射表见 `tools/status_map.py`。
+
+三类要分清：
+
+| 类别 | 数量 | 干什么 | 已验证 |
+|---|---:|---|---|
+| **发现渠道** CH-* | 30 | 找到**公司** | 竞品反查 12 家、融资新闻 10 家、行业搜索 8 家为最高产出 |
+| **补全方法** M-* | 15 | 补齐**人/邮箱/规格** | Impressum、Git 提交、论文通讯作者、隐私政策、**公开文档 BOM**、Google 指令组 |
+| **判断方法** J-* | 12 | 决定**打不打** | SIC 代码、合作新闻、价格倒推、**岗位权重**、**公司存续核查** |
+| **验证方法** V-* | 6 | 验证**邮箱与存活** | SMTP 握手、**随机串判通配**、**archive.org 末档判停更**、退信回流 |
+| **反馈方法** F-* | 6 | 把结果**回流** | 退信、回复、转介绍 |
+
+合计 **69 条**。`python tools/leaddb.py channels -v` 看全部。
+
+**当前主力**：CH-B1 竞品客户反查 + CH-B3 融资新闻，都是零成本、已验证。
+**已排除**：CH-A3 展会名录（JS 反爬 + 会员用工业伺服，行业错配）、CH-C1 提单数据（欧盟无统一进口商库，客户走空运抓不到）。
+
+## 免费核查渠道（德国及部分欧盟）
+
+| 渠道 | 能查什么 | 费用 | 本机可达 |
+|---|---|---|---|
+| handelsregister.de | 注册资本、董事、经营范围、破产裁定 | 完全免费（2022-08 起） | 否（超时） |
+| northdata.com | 上面数据的聚合 + 关联公司 + 状态（✝︎=已注销） | 基础免费 | 是 |
+| unternehmensregister.de | 年报、破产公告 | 多数免费 | 是 |
+| **Companies House（英国）** | **SIC 行业代码**、董事、审计报表、股本变动 | **完全免费** | 是 |
+| **GitHub API** | 开源项目 commit author 邮箱 | 免费 | 是 |
+
+> ⚠️ **North Data 的坑**：详情页会渲染一段**图例**（列出所有可能的登记变更类型和状态词）。
+> 多翻几家公司，如果这段文字完全一样，就是图例不是数据。
+> **真实数据（实体清单、✝︎ 注销标记）在搜索结果列表里。**

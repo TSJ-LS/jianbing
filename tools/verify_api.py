@@ -1,0 +1,873 @@
+"""
+Reoon API 邮箱验证（接进候选库）
+
+两条铁律（都是实测踩出来的）：
+  ① 必须用 mode=power。quick 模式对 catch-all 域会把随机串也判 valid，
+     实测 info@robot-italy.com 与 zz9x8q7w...@robot-italy.com 双双返回 valid。
+  ② 每个域先跑一个随机串做对照。随机串也 valid → 该域 catch-all，
+     此时任何猜测都无意义，直接标记跳过，不浪费额度。
+
+用法：
+    python tools/verify_api.py --phase a      # 验已抓到的邮箱真伪
+    python tools/verify_api.py --phase b --guess   # 对无邮箱域名猜前缀 + 验（默认关闭）
+    python tools/verify_api.py --phase all --budget 60
+    python tools/verify_api.py --report
+"""
+import argparse
+import json
+import sys
+import random
+import re
+import sqlite3
+import string
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+DB = ROOT / "02-线索" / "leads.db"
+BASE = "https://emailverifier.reoon.com/api/v1/verify"
+# Cloudflare 拦默认 "Python-urllib/x" UA：不带头会 SSL EOF / 拒绝连接 → 统一带浏览器 UA
+_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
+
+
+def _open(url, timeout):
+    return urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=timeout)
+
+# 验证结果是这些值才认为「能投进真人信箱」
+GOOD = {"valid", "safe"}
+ROLE = {"role_account"}          # 角色邮箱：能收到，但不是具体某个人
+CATCHALL = {"catch_all", "catchall"}
+BAD = {"invalid", "disposable", "spamtrap", "abuse", "do_not_mail"}
+
+FREE_MAIL = {"gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "qq.com",
+             "163.com", "126.com", "gmx.de", "web.de", "free.fr", "libero.it"}
+
+# ── 2026-12-17：精验升级（验前硬门禁 / 区域优先 / 精选最优 1 邮）────────────
+BANNED_LOC_WORDS = ("中国", "伊朗", "朝鲜", "俄罗斯", "香港", "台湾", "澳门",
+                    "China", "Iran", "Russia", "North Korea")
+TIER1_LOC_WORDS = ("美国", "加拿大", "英国", "德国", "法国", "意大利", "西班牙", "荷兰",
+                   "比利时", "奥地利", "瑞士", "瑞典", "挪威", "芬兰", "丹麦", "爱尔兰",
+                   "波兰", "捷克", "葡萄牙", "希腊", "匈牙利", "罗马尼亚", "克罗地亚",
+                   "澳大利亚", "新西兰", "日本", "韩国", "以色列", "新加坡",
+                   "United States", "USA", "Canada", "United Kingdom", "UK", "Germany",
+                   "France", "Italy", "Spain", "Netherlands", "Australia", "Japan",
+                   "Korea", "Switzerland", "Sweden", "Denmark", "Norway", "Finland",
+                   "Belgium", "Austria", "Ireland", "Poland", "Czech", "Portugal",
+                   "Israel", "Singapore")
+TIER3_LOC_WORDS = ("印度", "印度尼西亚", "越南", "泰国", "菲律宾", "马来西亚",
+                   "巴西", "墨西哥", "土耳其", "阿根廷", "哥伦比亚", "秘鲁", "智利",
+                   "India", "Vietnam", "Thailand", "Indonesia", "Philippines",
+                   "Malaysia", "Brazil", "Mexico", "Turkey", "Argentina")
+# 2026-12-18：后缀分层——HARD_DROP 一律丢；SOFT_DROP 有更好地址时剔除、唯一时保留供转介
+HARD_DROP = {"processing", "press", "media", "pr", "hr", "jobs", "careers",
+             "noreply", "no-reply", "no_reply", "legal", "privacy"}
+SOFT_DROP = {
+    "support", "marketing",
+    "formazione", "formation", "formacion", "training",
+    "buchhaltung", "bewerbung", "redaktion", "datenschutz", "kundenservice",
+    "facturation", "recrutement", "comptabilite", "presse", "prensa",
+    "contabilidad", "education", "events", "shipping", "returns", "warranty",
+    "billing", "accounts", "finance",
+}
+# 兼容旧名（其他脚本/测试可能引用）
+DROP_LOCAL = HARD_DROP
+SOFT_DROP_LOCAL = SOFT_DROP
+BUYER_FUNC = ("purchas", "procure", "buying", "buyer", "supply", "sourcing",
+              "engineer", "engineering", "hardware", "r&d", "rd", "tech",
+              "technical", "design", "development", "manufactur", "production")
+GENERIC_LOCAL = {"info", "sales", "contact", "hello", "admin", "office", "mail",
+                 "marketing", "team", "inquiry", "enquiry", "enquiries", "export",
+                 "orders", "order", "service", "services", "help", "feedback",
+                 "webmaster", "postmaster", "billing", "accounts", "finance",
+                 "general", "customerservice", "customer.service", "sales.team"}
+
+
+def is_banned_location(loc):
+    """location 是否命中硬拦截国（中国含港澳台 / 伊朗 / 朝鲜 / 俄罗斯）"""
+    s = loc or ""
+    return any(w in s for w in BANNED_LOC_WORDS)
+
+
+def _loc_has(s, words):
+    low = (s or "").lower()
+    for w in words:
+        wl = str(w).lower()
+        if re.search(r"[a-z]", wl):
+            if re.search(r"(?<![a-z])" + re.escape(wl) + r"(?![a-z])", low):
+                return True
+        elif w in (s or ""):
+            return True
+    return False
+
+
+def region_rank(loc):
+    """0=欧美日澳英加瑞等高单价市场；2=印度等新兴市场；1=其余"""
+    if _loc_has(loc, TIER3_LOC_WORDS):
+        return 2
+    if _loc_has(loc, TIER1_LOC_WORDS):
+        return 0
+    return 1
+
+
+def _addr_local(a):
+    return (a or "").split("@")[0].strip().lower()
+
+
+def _valid_local(local):
+    """合法 local：字母/数字开头结尾，仅含字母数字 . _ -；拒绝 -smith@ 这类脏地址。"""
+    if not local or "@" not in local:
+        return True  # 给裸 local 的调用方留余地
+    loc = (local.split("@")[0] or "").strip().lower().split("+")[0]
+    if ".." in loc or loc.startswith((".", "_", "-")) or loc.endswith((".", "_", "-")):
+        return False
+    return bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?", loc))
+
+
+def rank_emails(addrs, named=()):
+    """过滤垃圾/脏地址 + 排序（2026-12-18 分层定稿）：
+    0 named 实名 或 合法点/下划线分隔个人邮（bob.smith@）
+    1 采购/工程职能（BUYER_FUNC）
+    2 sales / info / contact 核心业务邮
+    3 未知纯字母单词前缀（不再压过 sales@）
+    4 SOFT_DROP（marketing/support/外语部门词；有更好地址时剔除，唯一时保留供转介）
+    HARD_DROP（press/hr/careers/...）一律丢。
+    """
+    if isinstance(named, str):
+        named = [x.strip() for x in named.split(",") if x.strip()]
+    named_set = {str(x).strip().lower() for x in (named or ()) if x}
+    keep = []
+    for a in addrs:
+        a = (a or "").strip()
+        if not a or "@" not in a:
+            continue
+        loc = _addr_local(a)
+        base = loc.split("+")[0]
+        if not _valid_local(a):
+            continue
+        if base in HARD_DROP:
+            continue
+        keep.append(a)
+    non_soft = [a for a in keep if _addr_local(a).split("+")[0] not in SOFT_DROP]
+    if non_soft:
+        keep = non_soft
+
+    def score(a):
+        loc = _addr_local(a)
+        base = loc.split("+")[0]
+        if a.lower() in named_set:
+            return (0, 0)
+        if any(p in loc for p in BUYER_FUNC):
+            return (1, 0)
+        if base in SOFT_DROP:
+            return (4, 0)
+        if base in GENERIC_LOCAL or base in SOFT_DROP_LOCAL:
+            if base.startswith("sales"):
+                return (2, 0)
+            if base.startswith("info"):
+                return (2, 1)
+            if base.startswith("contact"):
+                return (2, 2)
+            return (3, 0)
+        # 合法点/下划线分隔疑似个人邮（排除通用词后）
+        if re.search(r"[._]", loc):
+            return (0, 1)
+        return (3, 0)
+    return sorted(keep, key=score)
+
+# 两档策略（2026-12-11 按实测调）：
+#   有网页公开邮箱的域 → 只验那 1 个地址（phase_a），不猜
+#   纯表单域           → 1 条随机串对照 + 最多 2 个前缀（info/sales）
+# 依据：MeArm(17)/IoT Design Shop(11)/OpenARM(5)/robocurve(3) 四个前缀全命中 0，
+#       猜满 4 个等于把额度花在已知没结果的路径上。
+GUESSES = ["info", "sales"]
+GUESSES_FULL = ["info", "sales", "hello", "contact"]
+
+DDL = """
+ALTER TABLE candidates ADD COLUMN verify_status TEXT;
+ALTER TABLE candidates ADD COLUMN verified_email TEXT;
+ALTER TABLE candidates ADD COLUMN verify_note TEXT;
+ALTER TABLE candidates ADD COLUMN verified_on TEXT;
+ALTER TABLE candidates ADD COLUMN email_status TEXT;
+ALTER TABLE candidates ADD COLUMN email_type TEXT;
+ALTER TABLE candidates ADD COLUMN inferred_dm TEXT;
+"""
+
+
+def load_keys():
+    """支持多个账号轮换：REOON_API_KEY / REOON_API_KEY_2 / _3 …
+    每个免费账号每天 20 条，双号即 40 条/天。"""
+    p = ROOT / ".env"
+    if not p.exists():
+        raise SystemExit("❌ 缺 .env")
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if line.startswith("REOON_API_KEY"):
+            k = line.split("=", 1)[1].strip()
+            if k and k not in out:
+                out.append(k)
+    if not out:
+        raise SystemExit("❌ .env 里没有 REOON_API_KEY")
+    return out
+
+
+KEYS = load_keys()
+DAILY_LEFT = {}         # key -> 当日剩余（本地记账，避免每验一条查一次余额）
+INSTANT_LEFT = {}       # key -> 一次性余额（仅 --allow-instant 时并入可用池）
+used = 0
+
+
+def pick_key():
+    """取一个还有当日额度的 key；都没有则返回 None"""
+    for k in KEYS:
+        if DAILY_LEFT.get(k, 0) > 0:
+            return k
+    return None
+
+
+def ensure(con):
+    have = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    for line in DDL.strip().split(";"):
+        line = line.strip()
+        if not line:
+            continue
+        c = line.split("ADD COLUMN")[1].split()[0]
+        if c not in have:
+            con.execute(line)
+    con.commit()
+
+
+def rnd(dom):
+    return "".join(random.choices(string.ascii_lowercase + string.digits, k=18)) + "@" + dom
+
+
+def verify(email, budget):
+    """返回 (status, 原始 dict)；额度用完抛额度异常
+
+    2026-12-18：某 key 耗尽重试仍 http_error/error → 本轮 DAILY_LEFT[k]=0，
+    自动切换下一个健康 key；避免坏 key 一直占着 pick_key() 首位把后面的 key 饿死。
+    """
+    global used
+    last = ("error", {})
+    tried_keys = 0
+    while True:
+        if used >= budget:
+            raise Budget()
+        k = pick_key()
+        if k is None:
+            return last
+        tried_keys += 1
+        q = urllib.parse.urlencode({"email": email, "key": k, "mode": "power"})
+        for attempt in range(3):
+            if used >= budget:                  # 每次真实调用都记数：接口故障时预算仍是安全阀
+                raise Budget()
+            used += 1
+            try:
+                with _open(f"{BASE}?{q}", timeout=45) as r:
+                    d = json.loads(r.read())
+                DAILY_LEFT[k] = DAILY_LEFT.get(k, 0) - 1     # 本地扣减
+                # 落账：没有这张表就无法回溯每日额度消耗与命中率
+                try:
+                    dom = email.split("@")[-1] if "@" in email else ""
+                    _con = sqlite3.connect(DB, timeout=30)
+                    try:
+                        _con.execute("INSERT INTO usage_log (email,domain,key_idx,status) VALUES (?,?,?,?)",
+                                     (email, dom, KEYS.index(k) + 1, d.get("status", "unknown")))
+                        _con.commit()
+                    finally:
+                        _con.close()
+                except Exception as exc:
+                    print(f"  ⚠ usage_log 记录失败：{exc}")
+                return d.get("status", "unknown"), d
+            except urllib.error.HTTPError as e:
+                body = e.read()[:160].decode("utf-8", "ignore")
+                if e.code in (429, 503) and attempt < 2:
+                    time.sleep(15 * (attempt + 1))
+                    continue
+                last = ("http_error", {"http_error": e.code, "body": body})
+                break
+            except Exception as e:
+                if attempt < 2:
+                    time.sleep(5)
+                    continue
+                last = ("error", {"error": f"{type(e).__name__}"})
+                break
+        # 该 key 耗尽重试仍失败：本轮停用，切下一个健康 key（无剩余则返回上次错误）
+        DAILY_LEFT[k] = 0
+        if tried_keys >= len(KEYS) or pick_key() is None:
+            return last
+
+
+class Budget(Exception):
+    pass
+
+
+def quota():
+    """查所有 key 的余额并填 DAILY_LEFT：返回 (daily_left 合计, instant_left 合计)"""
+    daily = instant = 0
+    ok_all = True
+    for i, k in enumerate(KEYS, 1):
+        try:
+            q = urllib.parse.urlencode({"key": k})
+            with _open(
+                    f"https://emailverifier.reoon.com/api/v1/check-account-balance/?{q}",
+                    timeout=25) as r:
+                d = json.loads(r.read())
+            dl = int(d.get("remaining_daily_credits", 0))
+            il = int(d.get("remaining_instant_credits", 0))
+        except Exception as e:
+            print(f"  ⚠ key{i} 余额查询失败（{type(e).__name__}），按 0 条处理并跳过该 key")
+            dl, il, ok_all = 0, 0, False
+        DAILY_LEFT[k] = dl
+        INSTANT_LEFT[k] = il
+        daily += dl
+        instant += il
+        print(f"  key{i}: daily={dl}  instant={il}")
+    return daily, instant, ok_all
+
+
+def rec(con, cid, status, email, note, verified=True):
+    """落库时统一走 status_map.map_status，保证 email_status / email_type 口径一致
+
+    verified=False：网络/接口瞬时失败（error / http_error）不写 verified_on，
+    否则下一轮 `verified_on=''` 过滤会把这行永久跳过、永不重验。
+    """
+    from status_map import map_status
+    es, et = map_status(status, email)
+    vo = date.today().isoformat() if verified else None
+    prev = con.execute("SELECT verify_status, verified_on, verify_note FROM candidates WHERE id=?",
+                       (cid,)).fetchone()
+    _recheck = bool(prev and prev[0] == "unknown" and prev[1]
+                    and "[recheck]" not in (prev[2] or ""))
+    if _recheck and verified:
+        note = ((note or "").rstrip() + " [recheck]").strip()
+    con.execute("""UPDATE candidates SET verify_status=?, verified_email=?,
+                   verify_note=?, verified_on=?, email_status=?, email_type=?
+                   WHERE id=?""",
+                (status, email, note, vo, es, et or None, cid))
+    con.commit()
+
+
+def timing_strong(r):
+    """有明确时机信号（f_timing 非空且不含「未见」）"""
+    try:
+        t = (r["f_timing"] or "").strip()
+    except Exception:
+        t = ""
+    return bool(t) and "未见" not in t
+
+
+def has_named(r):
+    """有具名或已推导决策人（f_contact / hunter_name / inferred_dm 非空）"""
+    for k in ("f_contact", "hunter_name", "inferred_dm"):
+        try:
+            v = r[k]
+        except Exception:
+            v = None
+        if v and str(v).strip():
+            return True
+    return False
+
+
+def _is_animatronics(r):
+    """与 daily_card.is_animatronics 同口径（verify 侧轻量副本，不依赖 openpyxl）。"""
+    tree = ""
+    try:
+        tree = r["tree_node_id"] or ""
+    except Exception:
+        pass
+    if tree == "industry/animatronics":
+        return True
+    txt = " ".join(str(r[k] or "") for k in
+                   ("name", "company", "f_what", "f_hook", "f_pain", "industry_tags")
+                   if k in r.keys())
+    return bool(re.search(
+        r"animatronic|\bhaunt(?:ed|s)?\b|鬼屋|人偶|creature|\bpuppet(?:s)?\b|"
+        r"dark\s*ride|暗黑骑乘|橱窗|特效|道具|\bprop(?:s)?\b", txt, re.I))
+
+
+def phase_a_key(r):
+    """2026-12-17 按含金量与时机插队（不是先进先出）：
+    ① terminal + 具名/推导决策人 + 明确时机
+    ② terminal + 欧美日澳英加瑞等高单价区（优先具名/推导人，其次公开业务邮）
+    ③ 沉底：channel_parked / 印度等新兴终端 / 无时机纯 info@
+    2026-12-21：鬼屋/特效类终端排普通终端之后、渠道之前。
+    """
+    b = (r["bucket"] or "").strip()
+    reg = region_rank(r["location"])
+    named = has_named(r)
+    anim = _is_animatronics(r)
+    if b == "terminal":
+        if not anim and named and timing_strong(r):
+            return (0, 0, 0)
+        if not anim and reg == 0:
+            return (1, 0 if named else 1, 0)
+        if not anim:
+            return (2, 0 if named else 1, reg)
+        return (3, 0 if named else 1, reg)      # 鬼屋/特效终端：普通终端之后、渠道之前
+    return (4, 0 if named else 1, reg)
+
+
+def promote_inferred_dm(con, cid, final_email, final_status):
+    """仅当最终 verified_email == inferred_dm.email 且状态 valid/safe 时，
+    才把推导出的 name/title 写进 f_contact / f_contact_title（回退第 2 邮绝不写姓名）。"""
+    if final_status not in GOOD or not final_email:
+        return False
+    row = con.execute("SELECT inferred_dm FROM candidates WHERE id=?", (cid,)).fetchone()
+    raw = row[0] if row else None
+    if not raw:
+        return False
+    try:
+        dm = json.loads(raw)
+    except Exception:
+        return False
+    _cands = [x.strip().lower() for x in (dm.get("emails") or []) if x]
+    if (dm.get("email") or "").strip().lower() not in _cands:
+        _cands.append((dm.get("email") or "").strip().lower())
+    if final_email.strip().lower() not in _cands:
+        return False
+    name = (dm.get("name") or "").strip()
+    if not name:
+        return False
+    con.execute("""UPDATE candidates SET
+                     f_contact=CASE WHEN COALESCE(f_contact,'')='' THEN ? ELSE f_contact END,
+                     f_contact_title=CASE WHEN COALESCE(f_contact_title,'')='' THEN ? ELSE f_contact_title END
+                   WHERE id=?""", (name, (dm.get("title") or "").strip() or None, cid))
+    con.commit()
+    return True
+
+
+def _balance_silent(k):
+    try:
+        q = urllib.parse.urlencode({"key": k})
+        with _open(f"https://emailverifier.reoon.com/api/v1/check-account-balance/?{q}", timeout=20) as r:
+            d = json.loads(r.read())
+        return int(d.get("remaining_daily_credits", 0)), int(d.get("remaining_instant_credits", 0))
+    except Exception:
+        return None, None
+
+
+def funnel_board(con, quota_pairs=None):
+    """6 行漏斗水位看板（只认主表 candidates）。verify_api / gap_report 末尾共用。"""
+    today = date.today().isoformat()
+    if quota_pairs is None:
+        quota_pairs = []
+        for i, k in enumerate(KEYS, 1):
+            if k in DAILY_LEFT:
+                quota_pairs.append((i, DAILY_LEFT[k], INSTANT_LEFT.get(k, 0)))
+            else:
+                dl, il = _balance_silent(k)
+                quota_pairs.append((i, dl, il))
+
+    print()
+    print("━━━━ 6 行漏斗水位看板（candidates）%s ━━━━" % today)
+
+    # ① 今日新进池
+    c1 = {r[0]: r[1] for r in con.execute(
+        "SELECT COALESCE(bucket,''), COUNT(*) FROM candidates WHERE found_on=? GROUP BY 1", (today,))}
+    n1 = sum(c1.values())
+    print("① 今日新进池   %3d 家（终端向 %d / 渠道向 %d / 未定性 %d）"
+          % (n1, c1.get("terminal", 0), c1.get("channel_parked", 0),
+             n1 - c1.get("terminal", 0) - c1.get("channel_parked", 0)))
+
+    # ② 未筛毛坯池
+    c2 = {r[0]: r[1] for r in con.execute(
+        "SELECT COALESCE(bucket,''), COUNT(*) FROM candidates "
+        "WHERE COALESCE(f_what,'')='' AND status NOT IN ('rejected','parked_qdd') GROUP BY 1")}
+    n2 = sum(c2.values())
+    lab2 = "⚠ <60 需开采" if n2 < 60 else ("正常（60–100）" if n2 <= 100 else "⚠ ≥100 停采")
+    print("② 未筛毛坯池   %3d 家（terminal %d / channel %d / unknown %d）｜%s"
+          % (n2, c2.get("terminal", 0), c2.get("channel_parked", 0),
+             n2 - c2.get("terminal", 0) - c2.get("channel_parked", 0), lab2))
+
+    # ③ 干净待验池（过验前硬门禁、已写 f_what、未验活）
+    rows3 = con.execute("""SELECT bucket, location FROM candidates
+        WHERE COALESCE(emails,'')<>'' AND COALESCE(f_what,'')<>''
+          AND COALESCE(verified_on,'')=''
+          AND COALESCE(bucket,'') IN ('terminal','channel_parked')
+          AND TRIM(COALESCE(location,''))<>''
+          AND status NOT IN ('rejected','parked_qdd')""").fetchall()
+    rows3 = [r for r in rows3 if not is_banned_location(r[1])]
+    t3 = sum(1 for r in rows3 if r[0] == "terminal")
+    h3 = sum(1 for r in rows3 if r[0] == "channel_parked")
+    n3 = t3 + h3
+    pct3 = (t3 * 100 // n3) if n3 else 0
+    lab3 = ("⚠ 缺 %d 家 → 13:00 优先补快筛" % (40 - n3) if n3 < 40
+            else ("正常（40–60 / 3 倍）" if n3 <= 60 else "≥60 充足"))
+    print("③ 干净待验池   %3d 家（terminal %d / channel %d）｜目标 40–60，终端占比 %d%%（≥70%%）｜%s"
+          % (n3, t3, h3, pct3, lab3))
+
+    # ④ 今日验活产出 + Reoon 余额
+    v4 = con.execute("""SELECT verify_status, email_type FROM candidates
+                        WHERE verified_on=?""", (today,)).fetchall()
+    named_good = sum(1 for s, et in v4 if s in GOOD and (et in ("person", "personal")))
+    role4 = sum(1 for s, et in v4 if s == "role_account")
+    ca4 = sum(1 for s, et in v4 if s in CATCHALL)
+    bad4 = sum(1 for s, et in v4 if s in BAD or s == "no_guess_hit")
+    other4 = len(v4) - named_good - role4 - ca4 - bad4
+    qtxt = " / ".join("key%d %s" % (i, ("日额%d 即时%d" % (dl, il)) if dl is not None else "余额未查")
+                      for i, dl, il in quota_pairs)
+    print("④ 今日验活产出   %3d 条（valid/safe 具名 %d / role_account %d / catch_all %d / invalid %d / 其他 %d）"
+          % (len(v4), named_good, role4, ca4, bad4, other4))
+    print("                Reoon 余额：%s" % qtxt)
+
+    # ⑤ 成品现货库存（三字段齐 + 已验活 + 未出卡）
+    rows5 = con.execute("""SELECT bucket, COUNT(*) FROM candidates
+        WHERE status NOT IN ('rejected','parked_qdd')
+          AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>''
+          AND COALESCE(verified_email,'')<>''
+          AND verify_status IN ('valid','safe','role_account')
+          AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
+          AND COALESCE(bucket,'') IN ('terminal','channel_parked')
+        GROUP BY 1""").fetchall()
+    c5 = {r[0]: r[1] for r in rows5}
+    n5 = sum(c5.values())
+    ca5 = con.execute("""SELECT COUNT(*) FROM candidates
+        WHERE status NOT IN ('rejected','parked_qdd')
+          AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>''
+          AND COALESCE(verified_email,'')<>'' AND verify_status='catch_all'
+          AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
+          AND COALESCE(bucket,'')='terminal'
+          AND TRIM(COALESCE(location,''))<>''""").fetchone()[0]
+    print("⑤ 成品现货库存 %3d 家（terminal %d / channel %d）｜catch_all 终端候补 %d"
+          % (n5, c5.get("terminal", 0), c5.get("channel_parked", 0), ca5))
+
+    # ⑥ 今日实际出卡
+    rows6 = con.execute("""SELECT verified_email, f_contact, hunter_name FROM candidates
+        WHERE delivered_on=? AND status NOT IN ('rejected','parked_qdd')""", (today,)).fetchall()
+    mail6 = sum(1 for r in rows6 if (r[0] or "").strip())
+    named6 = sum(1 for r in rows6 if (r[1] or "").strip() or (r[2] or "").strip())
+    print("⑥ 今日实际出卡   %3d 家（有邮箱 %d / 其中具名决策人 %d）" % (len(rows6), mail6, named6))
+
+
+def _phase_a_pool(con, today=None):
+    """phase_a 选池：未验过 + unknown 冷却 3 天后允许自动复验 1 次。
+
+    unknown 仍写当日 verified_on（防当天反复死循环）；
+    复验落库时 verify_note 追加 [recheck]，之后永不再进 phase_a（最多复验 1 次）。
+    """
+    cutoff = ((today or date.today()) - timedelta(days=3)).isoformat()
+    return con.execute("""SELECT * FROM candidates
+                          WHERE COALESCE(emails,'')<>''
+                          AND COALESCE(f_what,'')<>''   -- 先背调后验证：未背调不花额度
+                            AND COALESCE(verify_note,'') NOT LIKE '%[recheck]%'
+                            AND (
+                                  COALESCE(verified_on,'')=''
+                                  OR (verify_status='unknown'
+                                      AND COALESCE(verified_on,'')<>''
+                                      AND verified_on <= ?)
+                            )
+                            AND COALESCE(bucket,'') IN ('terminal','channel_parked')
+                            AND TRIM(COALESCE(location,''))<>''
+                            AND status NOT IN ('rejected','parked_qdd')
+                          ORDER BY CASE COALESCE(bucket,'')
+                                     WHEN 'terminal' THEN 0
+                                     WHEN 'channel_parked' THEN 1
+                                     ELSE 2 END,
+                                   COALESCE(servo_hits,0) DESC""", (cutoff,)).fetchall()
+
+
+def _upgrade_pool(con):
+    """2026-12-21：仅筛非鬼屋、role_account、未交付/未发、未尝试过 [upgrade] 的优质终端。
+    必须已有 inferred_dm（由 email_hunt.py --upgrade-role 写好候选）。"""
+    rows = con.execute("""
+        SELECT * FROM candidates
+        WHERE bucket='terminal' AND status NOT IN ('rejected','parked_qdd')
+          AND verify_status='role_account'
+          AND COALESCE(sent_on,'')=''
+          AND COALESCE(delivered_on,'')=''
+          AND COALESCE(verify_note,'') NOT LIKE '%[upgrade]%'
+          AND COALESCE(inferred_dm,'')<>''
+          AND COALESCE(emails,'')<>''
+          AND COALESCE(f_what,'')<>''
+          AND TRIM(COALESCE(location,''))<>''
+    """).fetchall()
+    return [r for r in rows if not is_banned_location(r["location"]) and not _is_animatronics(r)]
+
+
+def phase_upgrade(con, budget):
+    """2026-12-21 独立升级闭环：只验证 inferred_dm 候选，safe/valid 命中才替换主邮箱/联系人。"""
+    rows = _upgrade_pool(con)
+    rows.sort(key=lambda r: (phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
+    print(f"【UPGRADE】role_account 决策人升级：{len(rows)} 条候选\n")
+    for r in rows:
+        try:
+            dm = json.loads(r["inferred_dm"] or "{}")
+        except Exception:
+            dm = {}
+        cands = [x.strip().lower() for x in (dm.get("emails") or []) if x]
+        if dm.get("email"):
+            e0 = str(dm["email"]).strip().lower()
+            if e0 and e0 not in cands:
+                cands.insert(0, e0)
+        cands = list(dict.fromkeys(cands))[:4]
+        if not cands:
+            continue
+        log, best, best_status = [], "", ""
+        for a in cands:
+            try:
+                st, _ = verify(a, budget)
+            except Budget:
+                print("  ⛔ 额度用完，停止")
+                return
+            log.append(f"{a}={st}")
+            if st in GOOD:
+                best, best_status = a, st
+                break
+        note = (" / ".join(log)[:170] + " [upgrade]").strip()
+        if best_status in GOOD and best:
+            rec(con, r["id"], best_status, best, note)
+            promote_inferred_dm(con, r["id"], best, best_status)
+            print(f"  ✅ {r['name'][:22]:<24}{(r['domain'] or '')[:24]:<26}{best_status:<12}{best}")
+        else:
+            # 不修改原 role_account @public 邮箱；只落 [upgrade] 防止重复烧额度
+            con.execute("""UPDATE candidates SET
+                           verify_note=COALESCE(verify_note,'')||? WHERE id=?""",
+                        (" [upgrade]" if "[upgrade]" not in (r["verify_note"] or "") else "",
+                         r["id"]))
+            con.commit()
+            print(f"  ✗ {r['name'][:22]:<24}{(r['domain'] or '')[:24]:<26}{' / '.join(log)[:60]}")
+
+
+def phase_a(con, budget):
+    # 防重验：已验过的（verified_on 非空）不再花额度；
+    # 例外：unknown 满 3 天且未带 [recheck] 的可复验 1 次（见 _phase_a_pool）
+    # 终端优先：terminal > channel_parked > unknown，同档内按舵机信号
+    # 2026-12-17 验前硬门禁：只允许 terminal / channel_parked（禁 unknown 花额度）、
+    # location 非空且不在硬拦截国、status 非 rejected / parked_qdd
+    rows = _phase_a_pool(con)
+    rows = [r for r in rows if not is_banned_location(r["location"])]
+    # 2026-12-17：按含金量与时机插队（有具名/推导人 + 明确时机 > 欧美高单价区 > 沉底缓冲垫）
+    rows.sort(key=lambda r: (phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
+    print(f"【A】验证已抓到的邮箱：{len(rows)} 条候选\n")
+    for r in rows:
+        # 2026-12-18：把实名证据（hunter_email / inferred_dm）传给 rank_emails 排第 0 位
+        _named = []
+        for _k in ("hunter_email", "hunter_email2"):
+            try:
+                _v = r[_k]
+            except Exception:
+                _v = ""
+            if _v:
+                _named.append(_v)
+        try:
+            if r["inferred_dm"]:
+                _idm0 = json.loads(r["inferred_dm"])
+                _named += [x.strip().lower() for x in (_idm0.get("emails") or []) if x]
+                if _idm0.get("email"):
+                    _named.append(str(_idm0["email"]).strip().lower())
+        except Exception:
+            pass
+        addrs = rank_emails([a.strip() for a in r["emails"].split(",") if a.strip()], named=_named)
+        if not addrs:
+            continue
+        # 2026-12-17：inferred_dm 的候选（最多 3 格式）按序先验，全不中再回退第 1 个公开邮箱
+        inf_list = []
+        try:
+            if r["inferred_dm"]:
+                _idm = json.loads(r["inferred_dm"])
+                inf_list = [x.strip().lower() for x in (_idm.get("emails") or []) if x]
+                if not inf_list and _idm.get("email"):
+                    inf_list = [str(_idm["email"]).strip().lower()]
+        except Exception:
+            inf_list = []
+        if inf_list:
+            ordered = []
+            for e in inf_list:
+                if e not in ordered:
+                    ordered.append(e)
+            for a in addrs:               # 回退公共邮箱（只取 1 个，非推导候选）
+                if a.lower() not in inf_list:
+                    ordered.append(a)
+                    break
+            try_addrs, n_inf = ordered, len(inf_list)
+        else:
+            try_addrs, n_inf = addrs[:2], 0
+        best, best_status, log = "", "", []
+        for idx, a in enumerate(try_addrs):
+            try:
+                st, d = verify(a, budget)
+            except Budget:
+                print("  ⛔ 额度用完，停止")
+                return
+            log.append(f"{a}={st}")
+            if st in GOOD:
+                best, best_status = a, st
+                break                 # 命中 valid/safe 立刻停手
+            if st in BAD or st == "no_guess_hit":
+                if n_inf and idx < n_inf:
+                    continue          # 推导候选全不中 → 继续下一个 / 回退公共邮箱
+                if not n_inf and idx == 0:
+                    continue          # 老口径：仅第 1 个 invalid 才顺延验第 2 个
+                break                 # 第 2 个也坏 → 停手
+            # role_account / unknown / catch_all / error：不当命中，立即停手（不烧额度）
+            best, best_status = a, st
+            break
+        st_final = best_status or (log[-1].split("=")[-1] if log else "unknown")
+        _transient = st_final in ("error", "http_error")
+        rec(con, r["id"], st_final, best, " / ".join(log)[:180], verified=not _transient)
+        if best_status in GOOD and best:
+            promote_inferred_dm(con, r["id"], best, best_status)
+        mark = "✅" if best_status in GOOD else ("◐" if best_status in ROLE else "✗")
+        print(f"  {mark} {r['name'][:22]:<24}{(r['domain'] or '')[:24]:<26}{st_final:<14}{' / '.join(log)[:60]}")
+
+
+def phase_b(con, budget):
+    rows = con.execute("""SELECT * FROM candidates
+                          WHERE domain<>'' AND COALESCE(emails,'')=''
+                          AND COALESCE(f_what,'')<>''   -- 先背调后验证
+                            AND COALESCE(verified_on,'')=''
+                            AND COALESCE(bucket,'') IN ('terminal','channel_parked')
+                            AND TRIM(COALESCE(location,''))<>''
+                            AND status NOT IN ('rejected','parked_qdd')
+                          ORDER BY CASE COALESCE(bucket,'')
+                                     WHEN 'terminal' THEN 0
+                                     WHEN 'channel_parked' THEN 1
+                                     ELSE 2 END,
+                                   COALESCE(servo_hits,0) DESC""").fetchall()
+    per = 1 + len(GUESSES)
+    print(f"【B】无邮箱域名，猜 + 验：{len(rows)} 个域"
+          f"（每域上限 {per} 条 = 1 对照 + {len(GUESSES)} 前缀；"
+          f"预计消耗 ≤{len(rows) * per}）\n")
+    for r in rows:
+        if is_banned_location(r["location"]):
+            continue
+        dom = (r["domain"] or "").replace("https://", "").replace("http://", "").strip("/")
+        if not dom or "." not in dom:
+            continue
+        if dom.lower() in FREE_MAIL:
+            continue
+        # ① 随机串对照
+        try:
+            st, _ = verify(rnd(dom), budget)
+        except Budget:
+            print("  ⛔ 额度用完，停止")
+            return
+        if st in GOOD or st in ROLE or st in CATCHALL:
+            rec(con, r["id"], "catch_all", "",
+                f"随机串对照返回 {st} → 该域 catch-all，猜测无意义")
+            print(f"  ⊘ {r['name'][:22]:<24}{dom[:26]:<28}catch-all（随机串也 {st}），跳过")
+            continue
+        if st in ("error", "http_error", "unknown"):
+            # 对照探针本身没结论 → 不猜、不落 verified_on（下次重试）
+            print(f"  ? {r['name'][:22]:<24}{dom[:26]:<28}对照返回 {st}，跳过该域")
+            continue
+        # ② 猜
+        found, flog = "", [f"对照={st}"]
+        for g in GUESSES:
+            addr = f"{g}@{dom}"
+            try:
+                st2, _ = verify(addr, budget)
+            except Budget:
+                print("  ⛔ 额度用完，停止")
+                return
+            flog.append(f"{g}={st2}")
+            if st2 in GOOD or st2 in ROLE:
+                found = addr
+                break
+        if found:
+            rec(con, r["id"], "valid" if flog[-1].split("=")[1] in GOOD else "role_account",
+                found, " / ".join(flog)[:180])
+            print(f"  ✅ {r['name'][:22]:<24}{dom[:26]:<28}{found}")
+        else:
+            # 2026-12-18：猜前缀全部返回瞬时状态（error/http_error/unknown）→ 不落 no_guess_hit，
+            # 避免写 verified_on 把域永久封死；本轮跳过、下次再试
+            _g_states = [x.split("=", 1)[1] for x in flog[1:] if "=" in x]
+            if _g_states and all(x in ("error", "http_error", "unknown") for x in _g_states):
+                print(f"  ? {r['name'][:22]:<24}{dom[:26]:<28}猜测全为瞬时状态，跳过不落 verified_on")
+                continue
+            rec(con, r["id"], "no_guess_hit", "", " / ".join(flog)[:180])
+            print(f"  ✗ {r['name'][:22]:<24}{dom[:26]:<28}{len(GUESSES)} 个常见前缀都没命中")
+
+
+def report(con):
+    print("=== 验证结果汇总 ===")
+    for r in con.execute("""SELECT COALESCE(verify_status,'未验') s, COUNT(*) n
+                            FROM candidates WHERE status NOT IN ('rejected','parked_qdd')
+                            GROUP BY s ORDER BY n DESC"""):
+        print(f"  {r['s']:<20}{r['n']}")
+    print("\n=== 可用地址（valid / safe / role_account）===")
+    for r in con.execute("""SELECT name,domain,verified_email,verify_status,servo_hits
+                            FROM candidates
+                            WHERE verify_status IN ('valid','safe','role_account')
+                            ORDER BY servo_hits DESC"""):
+        print(f"  {r['name'][:24]:<26}{(r['verified_email'] or '')[:34]:<36}"
+              f"{r['verify_status']:<14}舵机词{r['servo_hits']}")
+    funnel_board(con)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--phase", choices=["a", "b", "all"], default="a",
+                    help="默认只跑 a（验已抓到的公开邮箱）；b 是猜前缀，需显式开启")
+    ap.add_argument("--budget", type=int, default=0,
+                    help="0=自动吃满所有 key 汇总的当日免费额度（双 key 即 40）；"
+                         ">0 则取 min(此值, 当日额度)")
+    ap.add_argument("--allow-instant", action="store_true",
+                    help="允许动用一次性 instant 余额（默认绝不动）")
+    ap.add_argument("--guess", action="store_true",
+                    help="开启 phase_b 猜前缀（评估结论：默认关闭，纯表单域不再猜）")
+    ap.add_argument("--full", action="store_true",
+                    help="猜满 4 个前缀（默认只猜 info/sales，省额度）")
+    ap.add_argument("--upgrade-role", action="store_true",
+                    help="2026-12-21 独立流程：只对 role_account + inferred_dm 的终端验证升级候选")
+    ap.add_argument("--report", action="store_true")
+    a = ap.parse_args()
+
+    con = sqlite3.connect(DB, timeout=30)
+    con.row_factory = sqlite3.Row
+    ensure(con)
+
+    if a.report:
+        report(con)
+        con.close()
+        return
+
+    # 日额度硬熔断：免费额度每天重置，绝不拿 instant 垫日常
+    daily, instant, ok = quota()
+    if not ok:
+        print("  ⚠ 有 key 余额查询失败，已按 0 条处理并跳过该 key")
+    if a.allow_instant:
+        # 把一次性额度并入各 key 的可用池，否则 pick_key() 只看 DAILY_LEFT 会立刻判"额度用完"
+        for k in KEYS:
+            DAILY_LEFT[k] = DAILY_LEFT.get(k, 0) + INSTANT_LEFT.get(k, 0)
+    cap = (daily + instant) if a.allow_instant else daily
+    budget = cap if a.budget <= 0 else min(a.budget, cap)
+    print(f"Reoon 余额：今日免费剩 {daily}，instant 剩 {instant}"
+          f"{'（--allow-instant 已允许动用）' if a.allow_instant else '（不会动用）'}")
+    print(f"本次预算：{budget} 条\n")
+    if budget <= 0:
+        print("⛔ 今日免费额度已用完，明天再跑（不消耗 instant）")
+        report(con)
+        con.close()
+        return
+
+    try:
+        if a.upgrade_role:
+            phase_upgrade(con, budget)
+        else:
+            if a.phase in ("a", "all"):
+                phase_a(con, budget)
+            if a.guess:
+                global GUESSES
+                if a.full:
+                    GUESSES = GUESSES_FULL
+                    print("（--full：猜满 4 个前缀）")
+                phase_b(con, budget)
+            elif a.phase in ("b", "all"):
+                print("⊘ phase_b（猜前缀）默认关闭；需要时加 --guess")
+    except KeyboardInterrupt:
+        print("\n中断")
+    con.commit()
+    print(f"\n本次消耗额度：约 {used} 条")
+    report(con)
+    con.close()
+
+
+if __name__ == "__main__":
+    main()
