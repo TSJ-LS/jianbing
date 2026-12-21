@@ -31,6 +31,7 @@ sys.path.insert(0, str(TOOLS_PATH))
 sys.path.insert(0, str(ROOT))
 
 import ai_draft               # noqa: E402
+import daily_card             # noqa: E402
 import llm_client             # noqa: E402
 import outreach_push          # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -1219,6 +1220,117 @@ def test_drafts_has_local_edits():
                       and it2["has_local_edits"] is False, r2.text[:120])
 
 
+def test_priority_override_and_name():
+    print("\n[M2+] P0 插队置顶 / 非法优先级 400 / PATCH name 生效并入审计")
+    with tempfile.TemporaryDirectory(prefix="wb_p0_") as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            with TestClient(wbapp.app) as client:
+                # 列表 + 详情：返回 priority 与 prio_override
+                r = client.get("/api/candidates", params={"page_size": 5})
+                items = r.json()["items"]
+                check("candidates list: 每行返回 priority + prio_override",
+                      r.status_code == 200 and len(items) > 0
+                      and all("priority" in x and "prio_override" in x for x in items),
+                      str({k: items[0].get(k) for k in ("id", "priority", "prio_override")}))
+                det0 = client.get("/api/candidates/%d" % items[0]["id"]).json()["candidate"]
+                check("candidate detail: priority/prio_override 与列表一致",
+                      det0["priority"] == items[0]["priority"]
+                      and det0["prio_override"] == items[0]["prio_override"],
+                      "%s vs %s" % (det0["priority"], items[0]["priority"]))
+
+                # 2026-12-22 预览：找一条当前未入选的终端候选作为插队样本
+                pv0 = client.get("/api/preview-card", params={"date": "2026-12-22"}).json()
+                sel0 = [x["id"] for x in pv0["selected"]]
+                check("preview 2026-12-22: 初始已选 ≥ 2", len(sel0) >= 2, str(sel0))
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                try:
+                    pool = [x for x in daily_card.select(con, 0, "2026-12-22") if daily_card.usable(x)]
+                finally:
+                    con.close()
+                cand = next((x for x in pool if x["id"] not in sel0), None)
+                target = cand["id"] if cand is not None else sel0[1]
+                check("preview: 插队样本就绪（优先取未入选终端候选）", True,
+                      "id=%s in_old=%s" % (target, target in sel0))
+
+                # PATCH prio_override='P0' → 预览置顶
+                r = client.patch("/api/candidates/%d" % target, json={"prio_override": "P0"})
+                check("PATCH prio_override='P0': 200 且 updated=[prio_override]",
+                      r.status_code == 200 and r.json().get("updated") == ["prio_override"], r.text[:120])
+                det = client.get("/api/candidates/%d" % target).json()["candidate"]
+                check("PATCH prio_override='P0': 详情 priority=P0",
+                      det["prio_override"] == "P0" and det["priority"] == "P0",
+                      "%s / %s" % (det["prio_override"], det["priority"]))
+                pv1 = client.get("/api/preview-card", params={"date": "2026-12-22"}).json()
+                sel1 = [x["id"] for x in pv1["selected"]]
+                check("preview-card: P0 置顶（selected[0]）",
+                      sel1[0] == target and pv1["selected"][0]["priority"] == "P0"
+                      and pv1["selected"][0].get("prio_override") == "P0",
+                      "first=%s priority=%s" % (sel1[0], pv1["selected"][0]["priority"]))
+                check("preview-card: 入选数量不变", len(sel1) == len(sel0), "%d -> %d" % (len(sel0), len(sel1)))
+
+                # 非法优先级 → 400，且不落库
+                bad = []
+                for v in ("P9", "p0", "P5", "P00", "P"):
+                    rb = client.patch("/api/candidates/%d" % target, json={"prio_override": v})
+                    bad.append((v, rb.status_code))
+                check("PATCH prio_override 非法值 → 400", all(st == 400 for _, st in bad), str(bad))
+                det_bad = client.get("/api/candidates/%d" % target).json()["candidate"]
+                check("非法 prio_override 未落库（仍为 P0）", det_bad["prio_override"] == "P0", det_bad["prio_override"])
+
+                # 空串清回自动计算 → 预览恢复原顺序
+                r = client.patch("/api/candidates/%d" % target, json={"prio_override": ""})
+                det_clr = client.get("/api/candidates/%d" % target).json()["candidate"]
+                check("PATCH prio_override='' 清回自动计算",
+                      r.status_code == 200 and det_clr["prio_override"] == ""
+                      and det_clr["priority"] in ("P1", "P2", "P3", "P4"),
+                      "auto=%s" % det_clr["priority"])
+                pv2 = client.get("/api/preview-card", params={"date": "2026-12-22"}).json()
+                sel2 = [x["id"] for x in pv2["selected"]]
+                check("清回自动后 preview 与初始完全一致", sel2 == sel0, "first3=%s vs %s" % (sel2[:3], sel0[:3]))
+
+                # PATCH name：去首尾空格生效；空白/非字符串 → 400；写入 _activity.jsonl
+                old_name = det_clr["name"]
+                new_name = (old_name + " Renamed") if len(old_name) < 40 else (old_name[:30] + " Renamed")
+                r = client.patch("/api/candidates/%d" % target, json={"name": "  " + new_name + "  "})
+                det_name = client.get("/api/candidates/%d" % target).json()["candidate"]
+                check("PATCH name: 200 且去首尾空格后生效",
+                      r.status_code == 200 and det_name["name"] == new_name,
+                      "%r -> %r" % (old_name, det_name.get("name")))
+                r_empty = client.patch("/api/candidates/%d" % target, json={"name": "   "})
+                check("PATCH name 空白 → 400", r_empty.status_code == 400, r_empty.text[:100])
+                check("PATCH name 非字符串 → 400",
+                      client.patch("/api/candidates/%d" % target, json={"name": 123}).status_code == 400)
+                lines = [json.loads(x) for x in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+                name_ev = [x for x in lines if x.get("type") == "candidate_updated"
+                           and x.get("entity_id") == target and x.get("field") == "name"]
+                prio_ev = [x for x in lines if x.get("type") == "candidate_updated"
+                           and x.get("entity_id") == target and x.get("field") == "prio_override"]
+                check("_activity.jsonl: PATCH name 记审计（old/new 原文）",
+                      bool(name_ev) and name_ev[-1].get("new_val") == new_name
+                      and name_ev[-1].get("old_val") == old_name,
+                      str(name_ev[-1])[:150] if name_ev else "missing")
+                check("_activity.jsonl: prio_override 变更留痕（P0 + 清空）",
+                      len(prio_ev) >= 2 and any(x.get("new_val") == "P0" for x in prio_ev)
+                      and any(x.get("new_val") == "" for x in prio_ev),
+                      str([(x.get("old_val"), x.get("new_val")) for x in prio_ev]))
+                ra = client.get("/api/activity", params={"since": "2026-12-21", "limit": 500}).json()
+                check("GET /api/activity: 可取到 name 变更事件（detail 含 name）",
+                      any(i.get("type") == "candidate_updated" and i.get("entity_id") == target
+                          and "name:" in (i.get("detail") or "") for i in ra), "n=%d" % len(ra))
+                # 与 daily_card.main() 对齐：P0 终端 → 普通 catch_all 席位 → 其余
+                fake_pool = [{"id": 1, "bucket": "terminal", "prio_override": ""},
+                             {"id": 2, "bucket": "terminal", "prio_override": "P0"}]
+                fake_ca = [{"id": 3, "bucket": "terminal", "prio_override": ""}]
+                order = [r["id"] for r in daily_card.merge_catch_all_seats(fake_pool, fake_ca)]
+                check("merge_catch_all_seats: P0 终端 → catch_all 席位 → 其余",
+                      order == [2, 3, 1], str(order))
+                src_app = (ROOT / "workbench" / "app.py").read_text(encoding="utf-8")
+                check("preview-card 选池与 main() 对齐（用 merge_catch_all_seats，不自定义排序）",
+                      "daily_card.merge_catch_all_seats(term_pool, ca_seats)" in src_app
+                      and "_p0_first" not in src_app)
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -1351,7 +1463,8 @@ def main():
                test_overview_tree_and_no_secret_leak, test_candidates_api, test_drafts_api_and_qa,
                test_ai_rewrite_api, test_save_and_repush_success, test_repush_failure_keeps_old,
                test_mode_api, test_queue_api, test_feedback_api, test_write_endpoints_log_activity,
-               test_drafts_has_local_edits, test_static_page_and_api_alignment, test_launcher_m4):
+               test_drafts_has_local_edits, test_priority_override_and_name,
+               test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

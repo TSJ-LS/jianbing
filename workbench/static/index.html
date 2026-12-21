@@ -97,6 +97,14 @@ h1, h2, h3, p { margin: 0; }
 .badge.err { color: var(--err-text); background: var(--err-bg); }
 .badge.info { color: var(--info-text); background: var(--info-bg); }
 .badge.muted { color: var(--text-secondary); background: var(--bg-subtle); }
+/* 出卡优先级徽章（P0 插队 = 钴蓝实心；P1 绿；P2 蓝；P3/P4 灰） */
+.pr { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 1px 8px; font-size: 11px; line-height: 1.7; font-weight: 650; white-space: nowrap; }
+.pr.p0 { color: #fff; background: var(--accent); box-shadow: 0 0 0 2px rgba(37, 99, 235, .18); }
+.pr.p1 { color: var(--ok-text); background: var(--ok-bg); }
+.pr.p2 { color: var(--accent); background: var(--accent-soft); }
+.pr.p3, .pr.p4 { color: var(--text-secondary); background: var(--bg-subtle); }
+.mscore { font-size: 11px; color: var(--text-muted); margin-top: 3px; white-space: nowrap; cursor: help; }
+.p0-row td { background: var(--accent-soft); }
 
 .input { width: 100%; border: 1px solid var(--border-default); border-radius: 8px; padding: 7px 9px; background: #fff; font-size: 12.5px; line-height: 1.5; }
 .input:focus { outline: 2px solid #BFDBFE; border-color: var(--accent); }
@@ -393,7 +401,7 @@ select.input { padding-right: 6px; }
         <thead>
           <tr>
             <th>ID</th><th>公司</th><th>国家</th><th>节点</th><th>邮箱 / 验证</th>
-            <th>Bucket</th><th>状态</th><th class="num">分</th><th>已发</th>
+            <th>Bucket</th><th>状态</th><th>优先级</th><th>已发</th>
           </tr>
         </thead>
         <tbody id="lead-tbody"></tbody>
@@ -943,8 +951,8 @@ select.input { padding-right: 6px; }
         html += '<div class="empty">该日期没有达标候选</div>';
       } else {
         html += '<table class="table"><thead><tr><th>#</th><th>公司</th><th>国家</th><th>Bucket</th><th>优先级</th><th>邮箱</th></tr></thead><tbody>' +
-          data.selected.map((r, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(r.name) + '<div class="muted">' + esc(r.domain) + '</div></td><td>' + esc(r.country) +
-            '</td><td>' + esc(r.bucket) + '</td><td>' + esc(r.priority) + '</td><td>' + esc(r.email) + '</td></tr>').join('') + '</tbody></table>';
+          data.selected.map((r, i) => '<tr' + (String(r.priority || '').toUpperCase() === 'P0' ? ' class="p0-row"' : '') + '><td>' + (i + 1) + '</td><td>' + esc(r.name) + '<div class="muted">' + esc(r.domain) + '</div></td><td>' + esc(r.country) +
+            '</td><td>' + esc(r.bucket) + '</td><td>' + prioBadge(r.priority, r.prio_override) + '</td><td>' + esc(r.email) + '</td></tr>').join('') + '</tbody></table>';
       }
       openModal({ title: '明日出卡预览（只读 · ' + data.date + '）', wide: true, body: html, actions: [{ label: '关闭', cls: 'primary', onClick: closeModal }] });
     } catch (e) {
@@ -983,6 +991,32 @@ select.input { padding-right: 6px; }
     }
   }
 
+  const PRIO_OPTIONS = [
+    ['', '自动计算'],
+    ['P0', 'P0 · 明天优先插队'],
+    ['P1', 'P1'],
+    ['P2', 'P2'],
+    ['P3', 'P3'],
+    ['P4', 'P4']
+  ];
+
+  function prioClass(p) {
+    const v = String(p || '').toUpperCase();
+    return ['P0', 'P1', 'P2', 'P3', 'P4'].includes(v) ? ('pr ' + v.toLowerCase()) : 'pr p4';
+  }
+
+  function prioBadge(p, override) {
+    const v = String(p || '').toUpperCase();
+    const label = v === 'P0' ? 'P0 · 插队' : (v || '—');
+    const title = override ? ('人工指定 prio_override=' + override + '（覆盖自动计算）') : '自动计算（出卡按优先级排序）';
+    return '<span class="' + prioClass(v) + '" title="' + esc(title) + '">' + esc(label) + '</span>';
+  }
+
+  function machineScore(r) {
+    const s = (r.score == null || r.score === '') ? '—' : r.score;
+    return '<div class="mscore" title="满分 7 分，仅代表初抓网页信号，出卡按优先级排">机打分 ' + esc(s) + '/7</div>';
+  }
+
   function renderLeads() {
     const s = state.leads;
     const tbody = $('#lead-tbody');
@@ -997,7 +1031,7 @@ select.input { padding-right: 6px; }
         '<td>' + esc(r.verified_email || '—') + '<div><span class="badge ' + (['safe', 'valid', 'role_account'].includes(r.verify_status) ? 'ok' : (r.verify_status === 'catch_all' ? 'warn' : 'muted')) + '">' + esc(r.verify_status || '未验') + '</span></div></td>' +
         '<td>' + esc(r.bucket || '—') + '</td>' +
         '<td>' + esc(r.status || '—') + '</td>' +
-        '<td class="num">' + esc(r.score == null ? '' : r.score) + '</td>' +
+        '<td>' + prioBadge(r.priority, r.prio_override) + machineScore(r) + '</td>' +
         '<td>' + esc(r.sent_on || '—') + '</td></tr>').join('');
     }
     const pages = Math.max(1, Math.ceil(s.total / s.page_size));
@@ -1050,7 +1084,15 @@ select.input { padding-right: 6px; }
     const c = data.candidate;
     $('#drawer-title').textContent = c.company || c.name || ('线索 #' + c.id);
     $('#drawer-sub').textContent = '#' + c.id + ' · ' + (c.domain || '') + ' · ' + (c.tree_node_id || '未分节点') + ' · 验证 ' + (c.verify_status || '未验');
-    let html = '<div class="row mb8">' +
+    const prioOpts = PRIO_OPTIONS.map(([v, lab]) => '<option value="' + esc(v) + '"' +
+      ((c.prio_override || '') === v ? ' selected' : '') + '>' + esc(lab) + '</option>').join('');
+    let html = '<div class="two-col mb8">' +
+      '<div class="field"><label>公司名（name）</label><input class="input" data-cfield="name" value="' + esc(c.name || '') + '"></div>' +
+      '<div class="field"><label>出卡优先级 / 插队（prio_override） ' + prioBadge(c.priority, c.prio_override) + '</label>' +
+      '<select class="input" data-cfield="prio_override">' + prioOpts + '</select>' +
+      '<div class="mscore">当前：' + esc(c.priority || '—') + (c.prio_override ? '（手动）' : '（自动）') + ' · P0 = 明日预览置顶</div></div>' +
+      '</div>';
+    html += '<div class="row mb8">' +
       '<span class="chip">邮箱 <b>' + esc(c.verified_email || '—') + '</b></span>' +
       '<span class="chip">email_status <b>' + esc(c.email_status || '—') + '</b></span>' +
       '<span class="chip">sent_on <b>' + esc(c.sent_on || '—') + '</b></span>' +

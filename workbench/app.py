@@ -390,6 +390,7 @@ def _preview_item(r):
         "email": daily_card.email_cell(r),
         "bucket": r["bucket"] or "",
         "priority": daily_card.priority_of(r),
+        "prio_override": daily_card.field(r, "prio_override"),
         "animatronics": daily_card.is_animatronics(r),
     }
 
@@ -426,7 +427,8 @@ def _preview_selection(con, card_date):
         if remain > 0:
             ca_seats += ca_chan[:remain]
     if ca_seats:
-        term_pool = [r for r in ca_seats if (r["bucket"] or "") == "terminal"] + term_pool
+        # 与 daily_card.main() 一致：P0 终端排普通 catch_all 席位之前（B 线 merge_catch_all_seats）
+        term_pool = daily_card.merge_catch_all_seats(term_pool, ca_seats)
     chan_seats = [r for r in ca_seats if (r["bucket"] or "") != "terminal"]
     chan_pool = chan_seats + [r for r in chan_pool if (r["verify_status"] or "") != "catch_all"]
     an_used = 0
@@ -444,6 +446,8 @@ def _preview_selection(con, card_date):
 
     term_pool = _cap_anim(term_pool)
     chan_pool = _cap_anim(chan_pool)
+    _keep_ids = {r["id"] for r in term_pool} | {r["id"] for r in chan_pool}
+    ca_seats = [r for r in ca_seats if r["id"] in _keep_ids]
     main_rows, picked_t, picked_c = daily_card.apply_ratio(term_pool, chan_pool, cfg_term, cfg_chan, cap)
     return {
         "date": card_date, "mode": mode_name, "would_block": False, "blocked": [],
@@ -563,12 +567,17 @@ _STAGE_WHERE = {
 }
 
 CANDIDATE_PATCH_FIELDS = ("f_what", "f_pain", "f_hook", "f_caution", "f_timing", "f_supplier",
-                          "f_contact", "f_contact_title", "bucket", "status", "location", "note")
+                          "f_contact", "f_contact_title", "bucket", "status", "location", "note",
+                          "name", "prio_override")
 
+# 人工出卡优先级：空串 = 清回自动计算（daily_card.priority_of）；P0 = 出卡置顶插队
+PRIO_OVERRIDE_VALUES = ("", "P0", "P1", "P2", "P3", "P4")
+
+# 列表列须覆盖 daily_card.priority_of() 读取的字段（emails / hunter_* / prio_override）
 _CANDIDATE_LIST_COLS = ("id, name, company, domain, website, location, bucket, status, verify_status, "
-                        "verified_email, email_status, email_type, tree_node_id, sent_on, delivered_on, "
-                        "score, servo_hits, f_what, f_pain, f_hook, f_caution, f_timing, f_supplier, "
-                        "f_contact, f_contact_title, note, source, found_on")
+                        "verified_email, emails, email_status, email_type, tree_node_id, sent_on, delivered_on, "
+                        "score, servo_hits, hunter_name, hunter_position, f_what, f_pain, f_hook, f_caution, "
+                        "f_timing, f_supplier, f_contact, f_contact_title, note, prio_override, source, found_on")
 
 
 def _escape_like(s):
@@ -611,8 +620,14 @@ def api_candidates(stage: str = "all", bucket: Optional[str] = None, status: Opt
             "SELECT DISTINCT location FROM candidates WHERE TRIM(COALESCE(location,''))<>'' ORDER BY 1").fetchall()]
     finally:
         con.close()
+    items = []
+    for r in rows:
+        item = dict(r)
+        item["prio_override"] = item.get("prio_override") or ""
+        item["priority"] = daily_card.priority_of(r)
+        items.append(item)
     return {"total": total, "page": page, "page_size": page_size, "countries": countries,
-            "items": [dict(r) for r in rows]}
+            "items": items}
 
 
 @app.get("/api/candidates/{candidate_id}")
@@ -622,6 +637,9 @@ def api_candidate_detail(candidate_id: int):
         row = con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         if not row:
             raise HTTPException(404, detail="线索不存在：id=%s" % candidate_id)
+        cand = dict(row)
+        cand["prio_override"] = cand.get("prio_override") or ""
+        cand["priority"] = daily_card.priority_of(row)
         drafts = [dict(r) for r in con.execute(
             "SELECT id, candidate_id, recipient_email, route_persona, angle, hook_source, hook_type, "
             "sku_price_tag, gate_tag, subject, body, qa_passed, qa_errors, card_date, imap_pushed_on, "
@@ -629,7 +647,7 @@ def api_candidate_detail(candidate_id: int):
             (candidate_id,)).fetchall()]
     finally:
         con.close()
-    return {"candidate": dict(row), "drafts": drafts}
+    return {"candidate": cand, "drafts": drafts}
 
 
 @app.patch("/api/candidates/{candidate_id}")
@@ -651,6 +669,15 @@ def api_patch_candidate(candidate_id: int, payload: dict = Body(...)):
             if v is not None and not isinstance(v, str):
                 raise HTTPException(400, detail="字段 %s 必须是字符串或 null" % k)
             new_val = "" if v is None else v
+            if k == "prio_override":
+                new_val = new_val.strip()
+                if new_val not in PRIO_OVERRIDE_VALUES:
+                    raise HTTPException(400, detail="prio_override 只允许 %s（空串=自动计算）" %
+                                        " / ".join(repr(x) for x in PRIO_OVERRIDE_VALUES))
+            elif k == "name":
+                new_val = new_val.strip()
+                if not new_val:
+                    raise HTTPException(400, detail="name 不能为空（去首尾空格后）")
             old_val = old.get(k)
             old_s = "" if old_val is None else str(old_val)
             if old_s != new_val:
