@@ -1370,6 +1370,52 @@ def main():
     finally:
         _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT, _va._open, _va.used, _va.DB, _va.time.sleep = _orig23
 
+
+    # ── [24] 2026-12-21 出卡优先级 P0–P4 / P0 插队 ──
+    print()
+    print("[24] 2026-12-21 出卡优先级：P0 插队 / P1–P4 分级 / 鬼屋沉底")
+    _base24 = {"bucket": "terminal", "f_hook": "x", "hunter_name": "", "hunter_position": "",
+               "f_contact": "", "f_contact_title": "", "servo_hits": 0, "location": "德国",
+               "verify_status": "safe", "email_type": "generic", "prio_override": None,
+               "name": "X", "company": "", "f_what": "arm", "f_pain": "p",
+               "industry_tags": "", "tree_node_id": "", "score": 1, "id": 1,
+               "verify_status": "safe", "stars": 0}
+    _r24 = lambda **kw: dict(_base24, **kw)
+    check("daily_card: prio_override P0/P1 直接覆盖",
+          dc.priority_of(_r24(prio_override="P0", name="animatronic")) == "P0"
+          and dc.priority_of(_r24(prio_override="P1", name="animatronic")) == "P1")
+    check("daily_card: 鬼屋终端最高 P3（不抢 P1/P2）",
+          dc.priority_of(_r24(name="Halloween animatronic", hunter_name="A",
+                              hunter_position="CEO")) == "P3")
+    check("daily_card: 非鬼屋 + 已深背调 + 具名职位 → P1",
+          dc.priority_of(_r24(hunter_name="A", hunter_position="CEO")) == "P1")
+    check("daily_card: 非鬼屋 + 已深背调 + personal safe/valid → P1",
+          dc.priority_of(_r24(email_type="personal", verify_status="safe")) == "P1"
+          and dc.priority_of(_r24(email_type="personal", verify_status="valid")) == "P1")
+    check("daily_card: 核心区已深背调 / servo_hits>=5 → P2",
+          dc.priority_of(_r24(location="德国")) == "P2"
+          and dc.priority_of(_r24(location="中国", servo_hits=5)) == "P2")
+    check("daily_card: 其余终端 → P3",
+          dc.priority_of(_r24(location="中国", servo_hits=1)) == "P3")
+    check("daily_card: 渠道 核心区已背调 P2 / 次核心区 P3 / 新兴市场 P4",
+          dc.priority_of(_r24(bucket="channel_parked", location="德国")) == "P2"
+          and dc.priority_of(_r24(bucket="channel_parked", location="中国")) == "P3"
+          and dc.priority_of(_r24(bucket="channel_parked", location="印度")) == "P4")
+    _p0low = _r24(id=1, prio_override="P0", score=1)
+    _hi = _r24(id=2, score=99, hunter_name="A", hunter_position="CEO")
+    _ca = _r24(id=3, score=99, verify_status="catch_all")
+    _anim = _r24(id=4, score=99, name="Halloween animatronic")
+    _sorted24 = sorted([_anim, _hi, _ca, _p0low], key=dc.terminal_sort_key)
+    check("daily_card: P0 低 score 终端压过普通高分终端/catch_all，鬼屋沉底",
+          _sorted24[0]["id"] == 1 and _sorted24[-1]["id"] == 4,
+          str([(x["id"], dc.priority_of(x)) for x in _sorted24]))
+    _merged24 = dc.merge_catch_all_seats([_p0low, _hi], [_ca])
+    check("daily_card: P0 终端排在普通 catch_all 席位之前（不被挤出 6 席）",
+          [x["id"] for x in _merged24] == [1, 3, 2],
+          str([x["id"] for x in _merged24]))
+    check("daily_card: prio_rank 映射 P0=0 … P4=4",
+          [dc.prio_rank(_r24(prio_override=p)) for p in ("P0", "P1", "P2", "P3", "P4")] == [0, 1, 2, 3, 4])
+
     return 1 if FAILED else 0
 
 

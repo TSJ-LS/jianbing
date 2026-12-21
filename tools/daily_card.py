@@ -316,26 +316,103 @@ def email_cell(r):
     return NL.join(parts) if parts else "—"
 
 
+def _int_field(r, name):
+    try:
+        return int(r[name] or 0)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return 0
+
+
+def _region_rank_value(r):
+    try:
+        from verify_api import region_rank
+        return region_rank(field(r, "location"))
+    except Exception:
+        return 1
+
+
 def priority_of(r):
-    # 人工覆盖优先（如被上市集团收购、采购已统管 → 手动降到 P3）
-    ov = field(r, "prio_override")
+    """P0–P4 分级（2026-12-21 定向优化）。
+
+    P0 只来自 prio_override（人工插队）；终端与渠道按背调/具名/区域/信号拉开：
+      terminal：鬼屋最高 P3；非鬼屋已深背调 +（具名职位 或 personal+safe/valid）P1；
+                已深背调 +（核心区或 servo_hits>=5）P2；其余 P3
+      channel：核心区已深背调 P2；次核心区 P3；低价新兴市场 P4
+    """
+    ov = field(r, "prio_override").strip().upper()
     if ov:
         return ov
-    # 渠道补位的条目一律 P4，不抢终端优先级
-    if (r["bucket"] if "bucket" in r.keys() else "") == "channel_parked":
-        return "P4"
-    h = r["servo_hits"] or 0
-    verified = bool((field(r, "verified_email") or r["emails"] or "").strip())
-    backed = bool(field(r, "f_hook"))          # 做过真实背调
+    bucket = (r["bucket"] if "bucket" in r.keys() else "") or ""
+    backed = bool(field(r, "f_hook"))
     named = bool(field(r, "hunter_name") or field(r, "f_contact"))
-    named_pos = named and bool(field(r, "hunter_position") or field(r, "f_contact_title"))
-    # P2 两档：① 具名 + 有职位 + 已深背调（最可直接开口）② 舵机信号极强
-    if (named_pos and backed) or (h >= 20 and verified):
-        return "P2"
-    # P3：具名但职位未公开，或信号中等
-    if (named and backed) or ((h >= 5 or backed) and verified):
+    named_pos = bool((field(r, "hunter_name") and field(r, "hunter_position")) or
+                     (field(r, "f_contact") and field(r, "f_contact_title")))
+    h = _int_field(r, "servo_hits")
+    vstat = field(r, "verify_status")
+    etype = field(r, "email_type").lower()
+    reg = _region_rank_value(r)
+
+    if bucket == "channel_parked":
+        if reg == 0 and backed:
+            return "P2"
+        if reg == 1:
+            return "P3"
+        if reg == 2:
+            return "P4"
+        return "P3" if reg == 0 else "P4"
+
+    if is_animatronics(r):
         return "P3"
-    return "P4"
+    if backed and (named_pos or (etype == "personal" and vstat in ("safe", "valid"))):
+        return "P1"
+    if backed and (reg == 0 or h >= 5):
+        return "P2"
+    return "P3"
+
+
+def prio_rank(r):
+    return {"P0": 0, "P1": 1, "P2": 2, "P3": 3, "P4": 4}.get(priority_of(r), 4)
+
+
+def _named_rank(r):
+    """0=具名+职位，1=只有具名，2=无具名。"""
+    if ((field(r, "hunter_name") and field(r, "hunter_position")) or
+            (field(r, "f_contact") and field(r, "f_contact_title"))):
+        return 0
+    if field(r, "hunter_name") or field(r, "f_contact"):
+        return 1
+    return 2
+
+
+def terminal_sort_key(r):
+    """终端/ catch_all 最终排序：非 P0 鬼屋沉底 → 优先级 → 具名 → 区域 → score。"""
+    ov = field(r, "prio_override").strip().upper()
+    anim_sink = 1 if (is_animatronics(r) and ov != "P0") else 0
+    return (anim_sink, prio_rank(r), _named_rank(r), _region_rank_value(r),
+            -_int_field(r, "score"))
+
+
+def channel_sort_key(r):
+    """渠道最终排序：优先级 → 区域 → servo_hits 降序。"""
+    return (prio_rank(r), _region_rank_value(r), -_int_field(r, "servo_hits"))
+
+
+def merge_catch_all_seats(term_pool, ca_seats):
+    """把 catch_all 终端席位并入终端池，但 P0 终端永远排在普通 catch_all 之前。"""
+    if not ca_seats:
+        return list(term_pool)
+    ca_term = [r for r in ca_seats if ((r["bucket"] if "bucket" in r.keys() else "") or "") == "terminal"]
+    p0_term = [r for r in term_pool
+               if ((r["bucket"] if "bucket" in r.keys() else "") or "") == "terminal"
+               and field(r, "prio_override").strip().upper() == "P0"]
+    out, seen = [], set()
+    for r in p0_term + ca_term + list(term_pool):
+        rid = r["id"] if "id" in r.keys() else id(r)
+        if rid in seen:
+            continue
+        seen.add(rid)
+        out.append(r)
+    return out
 
 
 # ⚠ 我们做的是「海外」B2B 获客。中国大陆/香港的公司是本士同行或竞品
@@ -441,8 +518,8 @@ def select(con, min_score, card_date=None):
           (CASE WHEN COALESCE(f_pain,'')<>'' AND COALESCE(f_timing,'')<>'' THEN 1 ELSE 0 END) DESC,
           score DESC, stars DESC""", (card_date, min_score)).fetchall()
     rows = [r for r in rows if not risk_hits(r)]
-    # 鬼屋/特效/展具类沉底（2026-12-21）：保持组内原排序，不误杀，只降优先级
-    rows.sort(key=lambda r: 1 if is_animatronics(r) else 0)
+    # 2026-12-21：非 P0 鬼屋沉底 + P0–P4 分级 + 具名/区域/score 排序
+    rows.sort(key=terminal_sort_key)
     return rows
 
 
@@ -493,12 +570,8 @@ def select_channel_main(con, card_date=None):
             continue
         if usable(r):
             out.append(r)
-    # 2026-12-17 晚：渠道出卡按区域优先（复用 verify_api.region_rank）
-    # 欧美日澳英加瑞 (0) → 其余 (1) → 印度等低价新兴市场 (2)；同区域再按舵机命中/星级降序。
-    from verify_api import region_rank
-    out.sort(key=lambda r: (region_rank(r["location"] or ""),
-                            -int(r["servo_hits"] or 0),
-                            -int(r["stars"] or 0)))
+    # 2026-12-21：渠道最终排序 = prio_rank → region_rank → servo_hits DESC
+    out.sort(key=channel_sort_key)
     return out
 
 
@@ -530,7 +603,7 @@ def select_catch_all_terminal(con, min_score, card_date=None):
           (CASE WHEN COALESCE(f_pain,'')<>'' AND COALESCE(f_timing,'')<>'' THEN 1 ELSE 0 END) DESC,
           score DESC, stars DESC""", (card_date, min_score)).fetchall()
     rows = [r for r in rows if not risk_hits(r)]
-    rows.sort(key=lambda r: 1 if is_animatronics(r) else 0)
+    rows.sort(key=terminal_sort_key)
     return rows
 
 
@@ -740,7 +813,7 @@ def main():
         if remain > 0:
             ca_seats += ca_chan[:remain]
     if ca_seats:
-        term_pool = [r for r in ca_seats if (r["bucket"] or "") == "terminal"] + term_pool
+        term_pool = merge_catch_all_seats(term_pool, ca_seats)
     chan_seats = [r for r in ca_seats if (r["bucket"] or "") != "terminal"]
     chan_pool = chan_seats + [r for r in chan_pool if (r["verify_status"] or "") != "catch_all"]
     # 鬼屋/特效/人偶类硬上限（2026-12-21）：按终端+渠道入选顺序计数；超出跳过，由非鬼屋补位
