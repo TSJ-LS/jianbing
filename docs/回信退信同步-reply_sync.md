@@ -53,10 +53,14 @@
 - 「销售反馈回填」页顶部新增「待确认回信 / 退信」卡片：类型徽章（回信 / 转介 / OOO / 退信）、客户、发件人、主题 + 前 200 字摘要、匹配方式、时间；操作：**确认入账反馈**（退信项附带默认不勾选的「同时标记邮箱退信失效」复选框）、**忽略**。
 - 「最近动态」新增「回信退信」筛选与 `reply_replied / reply_referral / reply_ooo / reply_bounced / reply_sync / reply_confirmed / reply_ignored` 徽章；`activity.GROUPS` 增加 `reply`。
 
-## 6. 低频同步（脚本已就绪，cron 待确认）
+## 6. 后台自动同步（方案 2：工作台内置定时器，不注册 Hermes cron）
 
-- `tools/reply_sync_cron.py`：一次执行 `sync_sent(30) → reply_sync`；内置 07:00 / 08:15 / 13:00 窗口保护（±10~15 分钟）与 `.reply_sync_cron.lock` 防重入；`--force` 可跳过窗口判断。
-- 建议频率：每 60 分钟、每小时第 35 分（`35 * * * *`），不做 2–5 分钟高频轮询。**目前未注册 Hermes cron**，等业主确认后接入。
+- 调度：`workbench/app.py` 用 FastAPI `lifespan` 起守护线程 `reply-auto-sync`，本地时间每小时第 35 分（00:35 / 01:35 / …）触发一轮；用 `threading.Event.wait(到下一个 :35 的秒数)` 阻塞，停机（lifespan 关闭 / Ctrl+C）毫秒级退出。
+- 开关：模块默认关闭（需 `JIANBING_REPLY_AUTO_SYNC=1`），防止 `TestClient` / 普通 `import` 误连真实 IMAP；`tools/workbench.py` 启动时默认置 1 并打印「✅ 自动同步回信 / 退信：已开启（每小时 :35，下次 HH:MM）」；`--no-auto-sync` 可关（多 worker 部署或外部 cron 时用）。
+- 复用与互斥：到点调 `tools/reply_sync_cron.run_once(days=30)`（沿用 07:00 / 08:15 / 13:00 窗口保护 + `file_lock`）；与手动 `POST /api/replies/sync`（及 `/api/drafts/sync-sent`）共用进程内 `_REPLY_SYNC_MUTEX`：手动在跑 → 后台当次跳过；后台或另一次手动在跑 → 手动 POST 返回 409（不并发连 IMAP）。
+- 异常隔离：单轮异常（IMAP 网络 / 解析 / 写库）不杀线程；状态记 `last_error`，`_activity.jsonl` 记 `reply_auto_sync` / `reply_auto_sync_failed`（actor=`scheduler`，不含敏感信息）。
+- 状态可见：`GET /api/replies` 返回 `scheduler`：`enabled / minute / next_run_at / last_run_at / last_ok / last_error / last_summary / running / busy`；反馈页「待确认回信 / 退信」卡片标题旁显示小字 `自动同步运行中 :35 · 上次 10:35 · 下次 11:35`（未开启显示「自动同步未开启」）。
+- 独立脚本仍可用：`python tools/reply_sync_cron.py [--days 30] [--force]`（单次执行；退出码 0=成功 / 跳过，1=失败），无界面场景或外部 cron 备选。
 
 ## 7. 首次真实只读联调（2026-12-22 09:54）
 
@@ -68,5 +72,6 @@
 
 ## 8. 回归
 
-- `python workbench/test_workbench.py` —— M6 段覆盖：迁移/备份/幂等/UNIQUE；`sync_sent` UUID Message-ID 回填（含已有 `sent_on` 历史）、Date 解析、主题微调兜底、幂等与 2 参兼容、readonly + PEEK；`reply_sync` 五类分类与匹配、snippet 规则、游标增量、UIDVALIDITY 变更按 message_id 去重、审计；`/api/replies` 过滤/counts、confirm 入账、退信 mark_invalid 才改状态、ignore、409/400/404；前端静态断言 + `node --check`。
+- `python workbench/test_workbench.py` —— M6 段覆盖：迁移/备份/幂等/UNIQUE；`sync_sent` UUID Message-ID 回填（含已有 `sent_on` 历史）、Date 解析、主题微调兜底、幂等与 2 参兼容、readonly + PEEK；`reply_sync` 五类分类与匹配、snippet 规则、游标增量、UIDVALIDITY 变更按 message_id 去重、审计；`/api/replies` 过滤/counts、confirm 入账、退信 mark_invalid 才改状态、ignore、409/400/404；前端静态断言 + `node --check`。 调度器（`test_reply_auto_scheduler`）：默认关闭不启线程、:35 计算、tick 成功 / 异常隔离不死线程、`stop_event` 优雅退出、手动互斥（后台跳过 / 手动 409）、`GET /api/replies` scheduler 字段、`run_once` 窗口 / 锁 / 异常分支、`--no-auto-sync` 启动冒烟。
 - 基线：`tools/test_invariants.py`、`tools/health_check.py` 全绿。
+- 当前总计：`workbench/test_workbench.py` **362 通过 / 0 失败**（2026-12-22 收尾后）。

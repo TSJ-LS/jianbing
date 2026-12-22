@@ -63,7 +63,7 @@
 12-21 B 线收口   pib f_contact 回填 + f_contact 直推 → shota.okujava@pib.rocks safe（耗 1 条，daily 52→51）；digitec.ch 标 rejected（大型综合电商）；sources/classify 域名级拦截；verify 预算语义 / 退避 / 重试队列；email_hunt 默认 limit 20 + 每家 commit；成品 25 终端 / 47 渠道
 12-21 出卡分级   priority_of 重构 P0–P4；终端/ catch_all 最终排序：非 P0 鬼屋沉底 → prio_rank → 具名职位 → 区域 → score；渠道 prio_rank → 区域 → servo_hits；P0 终端强制排在普通 catch_all 前；#1100 name 改为 pib (isento GmbH)；test_invariants 338 条
 12-22 卡   10 条（终端 6 + 渠道 4）；07:00 出卡 10/10（终端：Hdairstudio catch_all / pib / Vstone / Trossen / Husarion / Mo-sys；渠道：Automatedsolutions / Bastelgarage / Kostkamodelcentrum / Tronbots）；08:15 开发信 10/10 推草稿箱，QA 10/10；路由 mfr_pragmatic 6 + channel 4；自审回写 8 家（Automatedsolutions 去 DYNAMIXEL、Mo-sys/Hdairstudio 非舵机条件句、Trossen 9 舵机、Vstone V-SERVO、Husarion MG90S、Tronbots HV Servo、Bastelgarage ST3215）
-12-22 回信同步  工作台 reply_sync 上线：sync_sent(30) 补 `sent_message_id/sent_at`（12-15 10/10、12-21 10/10、12-16 1/10、12-22 1/10）→ reply_sync 只读扫 INBOX + 垃圾邮件（INBOX 2 封系统通知 / 垃圾 0 → 0 回信）→ `reply_events` 待确认卡片；`/api/replies*` + `reply_sync_cron.py`（未注册 cron）；库迁移前备份 `before-reply-sync`；workbench 测试 335 条
+12-22 回信同步  工作台 reply_sync 上线：sync_sent(30) 补 `sent_message_id/sent_at`（12-15 10/10、12-21 10/10、12-16 1/10、12-22 1/10）→ reply_sync 只读扫 INBOX + 垃圾邮件（INBOX 2 封系统通知 / 垃圾 0 → 0 回信）→ `reply_events` 待确认卡片；`/api/replies*` + 工作台内置后台定时器 `:35`（lifespan；`--no-auto-sync` 可关）；库迁移前备份 `before-reply-sync`；workbench 测试 335 条
 12-22 早班    harvest_tavily +80 新域名（队列剩 38；Tavily 用尽后 web_search 接力）；enrich 93；classify --write 7；快筛通过 4（terminal forgemotionlabs / channel 3）/ 判死 72；渠道固定名额 3 通过 1 剔；ownership 0/10（网络失败）；email_hunt 3 域命中 + forgemotionlabs info@；verify 4（role 2 / catch_all 2，耗 6 条，daily 51→45）；apply_daily_fill 4；候选库 1275；成品 65（terminal 20 / channel 45）
 自动化     cron 7:00 出卡（宁缺毋滥；开工先跑 plan.py，按 mode.json/水位/实时额度执行）→ 独立 cron 8:15（ac4229ead977）二阶段：outreach_route（产出 allowed_skus / sku_source_ok / needs_referral_cta）→ 写信（优先用 allowed_skus.price_tag；needs_referral_cta=true 必用转介问句；自述统一 I'm Suzhi Ou at / Suzhi Ou here at；主题 5–7 词 + 2 专属特征）→ 反向挑刺自审（改事实必须同步回写 leads.db + 客户卡 Sheet1，列清单）→ outreach_push（代码硬门禁：SO-101 12V/TTL、CEO/pr 禁推型号、转介 CTA、自述语病 + hook≤3/单 SKU≤4）推 suzhi@robotreal.cn 草稿箱；Prompt 3993 字；13:00 班 A/B 分档背调 + 有 Reoon 盈余时跑 email_hunt --upgrade-role + verify_api --upgrade-role
 下午班     13:00「下午加工蓄水班」（97c0d3eaa287, agent）：先跑 plan.py → enrich → 快筛（3 条一票否决）→ deep_probe --write / email_hunt / --infer-dm → verify_api（按实时额度循环到 ≤ target_remaining）→ 有盈余则 email_hunt --upgrade-role + verify_api --upgrade-role → 深背调 A/B 分档（A 档 5–6 家真深挖）；给次日 07:00 攒成品库存（默认不跑 harvest_tavily）
@@ -782,7 +782,7 @@ f = sorted(glob.glob("02-线索/交销售-客户卡-第二批-*.xlsx"))[-1]
 | `outreach_route` | **二阶段 · 开发信 5 级硬路由**：当日卡 → `_outreach_todo_YYYYMMDD.json`（drafts 全部出信、通常 10 家；宁缺毋滥时按实数；含 `pr_redirect` 78 词）；**2026-12-18 起**每条输出 `allowed_skus`（1–3 款带 weight/voltage/torque/comm/price_usd/price_tag/waterproof；CEO/pr=[]；SO-101/STS3215/TTL→12V TTL、微舵≤15g/两档配对、防水优先）/ `sku_source_ok`（目录缺失 false）/ `needs_referral_cta`（marketing/press/pr/formazione 等） |
 | `outreach_push` | 开发信硬质检（dispatch 统一 / 结尾问号 / 渠道三件套；`require_private_label` 可按草稿豁免）→ **2026-12-18 加 4 道硬门禁**（SO-101/STS3215 上下文 SKU 必须 TTL+12V；mfr_ceo_large/pr_redirect 正文+tag 禁具体型号；needs_referral_cta 缺转介问句拦；Suzhi Ou at/with 自述语病拦）→ 同批硬锁 hook_type≤3 + **单 SKU≤4** → 写 Sheet → IMAP 推 `suzhi@robotreal.cn` 草稿箱；出口归因 3 标签入 DB + Sheet |
 
-| `reply_sync` | **2026-12-22 回信 / 退信只读同步**：IMAP `readonly` + `BODY.PEEK` 扫 INBOX / 垃圾箱（/Archive），UIDVALIDITY + last_uid 增量；`bounced / ooo / replied / referral` 匹配 `outreach_drafts.sent_message_id`；只写 `reply_events` 待人工确认（工作台反馈页 / `/api/replies`）；低频脚本 `reply_sync_cron.py`（60min，建议 :35）。见 `docs/回信退信同步-reply_sync.md` |
+| `reply_sync` | **2026-12-22 回信 / 退信只读同步**：IMAP `readonly` + `BODY.PEEK` 扫 INBOX / 垃圾箱（/Archive），UIDVALIDITY + last_uid 增量；`bounced / ooo / replied / referral` 匹配 `outreach_drafts.sent_message_id`；只写 `reply_events` 待人工确认（工作台反馈页 / `/api/replies`）；工作台内置后台定时器每小时 `:35`（复用 `reply_sync_cron.run_once`；`--no-auto-sync` 可关）。见 `docs/回信退信同步-reply_sync.md` |
 **2026-12-21 升级**：`daily_card` 加 `animatronics_cap` / `--date`；`verify_api` 加 `--upgrade-role` + `phase_a_key` 鬼屋后置；`email_hunt` 加 `f.last/flast` / 欧陆法定头衔 / 法国政府 API / `--upgrade-role`；`classify` 加工业夹爪防撞词；`seed_queue` 默认不 DELETE（仅 `--reset`）；`outreach_route` 加工业夹爪/陪伴/农业/实验室缩圈。
 
 **队列与交付**：`seed_queue`（灌查询）`mark_sent`（登记真实交付）`pack`（安全打包）；**历史零引用脚本已归档 `tools/_archive/`（11 个：probe_* / daily_run 等）**，`tools/status_map.py` 仍被 `verify_api.py` 调用，**严禁归档**
@@ -887,10 +887,11 @@ python tools/daily_card.py --with-forms  # 内部工作台：额外列出走表�
 
 ```powershell
 cd C:\Users\Administrator\Desktop\外贸获客
-python tools/workbench.py              # http://127.0.0.1:8787/（--port 8788 可改端口）
+python tools/workbench.py                  # http://127.0.0.1:8787/（--port 8788 可改端口；默认开启后台自动同步）
+python tools/workbench.py --no-auto-sync   # 关闭内置后台回信/退信自动同步（多 worker / 外部 cron 时用）
 ```
 
-启动时会先做只读体检（DB 存在 / WAL / 只读查询 / feedback 迁移就位 / DeepSeek Key 尾号）并打印访问地址；`GET /` 即单页工作台（`workbench/static/index.html`，零外链、零构建）。
+启动时会先做只读体检（DB 存在 / WAL / 只读查询 / feedback 迁移就位 / DeepSeek Key 尾号）、打印内置后台同步开关与下次运行时间（默认开启，每小时第 35 分；`--no-auto-sync` 可关）并打印访问地址；`GET /` 即单页工作台（`workbench/static/index.html`，零外链、零构建）。
 
 **5 个页面**
 
@@ -918,7 +919,7 @@ python tools/workbench.py              # http://127.0.0.1:8787/（--port 8788 �
 - **链路**：已发箱只读（`sync_sent(days=30)`，`readonly + BODY.PEEK`）→ 回填 `outreach_drafts.sent_message_id / sent_at`（Sent 最终 Message-ID；Date 头转本地日期，失败回落 today；**`candidates.sent_on` 已有值也照样补 Message-ID**）→ `tools/reply_sync.py` 只读扫 INBOX + 垃圾箱（`\Junk` / modified-UTF7「垃圾邮件」）+ `\Archive`，按 UIDVALIDITY + last_uid 增量 → `bounced / ooo / replied / referral` 写入 `reply_events(confirmed=0)` → 工作台反馈页「待确认回信 / 退信」人工确认才入账 `feedback`（退信可选显式勾选才标 `verify_status='invalid'`）。
 - **接口**：`POST /api/replies/sync`（先补已发 Message-ID 再拉回信 / 退信）· `GET /api/replies?status=pending|confirmed|ignored|all&event_type=` · `POST /api/replies/{id}/confirm`（`action=confirm|ignore`、`mark_invalid`）；`POST /api/drafts/sync-sent` 保持兼容并返回 `sent_message_id_filled`。
 - **红线**：邮箱只 readonly + BODY.PEEK，不改未读态；不自动改 `candidates.status / verify_status`；`_activity.jsonl` 不记正文。
-- **低频脚本**：`tools/reply_sync_cron.py`（`sync_sent → reply_sync`，内置 07:00 / 08:15 / 13:00 窗口保护 + 文件锁），建议每小时第 35 分；当前未注册 Hermes cron，待确认。
+- **后台自动同步（方案 2，不注册 Hermes cron）**：工作台启动后由 FastAPI `lifespan` 起守护线程 `reply-auto-sync`，每小时第 35 分跑一轮 `sync_sent(30) → reply_sync`（复用 `tools/reply_sync_cron.run_once`，沿用 07:00 / 08:15 / 13:00 窗口保护 + 文件锁）；`tools/workbench.py` 默认开启、`--no-auto-sync` 可关；模块默认关闭（需 `JIANBING_REPLY_AUTO_SYNC=1`，防 `TestClient` / 普通 import 误连真实 IMAP）；`threading.Event.wait(到下一个 :35 的秒数)` 停机毫秒级退出；与手动「同步已发与回信」共用进程内互斥（手动在跑 → 后台当次跳过；后台占用 → 手动 409），不并发连 IMAP；单轮异常只记 `scheduler.last_error` 与 `_activity.jsonl`（`reply_auto_sync_failed`），不杀线程；`GET /api/replies` 附带 `scheduler` 状态（enabled / minute / next_run_at / last_run_at / last_ok / last_error / last_summary），反馈页「待确认回信 / 退信」卡片标题旁显示 `自动同步运行中 :35 · 上次 10:35 · 下次 11:35`。
 - **首次真扫（2026-12-22 09:54，已先备份 `leads-20261222-095318-516510-before-reply-sync.db`）**：Sent 22 封全量回填（12-15 10/10、12-21 10/10、12-16 1/10、12-22 1/10），`sent_on` 新填 2 家；INBOX 30 天 2 封均为阿里系统通知、垃圾邮件 0 封 → 回信 / 转介 / OOO / 退信 0 条。
 - 完整手册见 `docs/回信退信同步-reply_sync.md`。
 

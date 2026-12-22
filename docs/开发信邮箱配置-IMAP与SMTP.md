@@ -274,7 +274,7 @@ python tools/outreach_push.py --sync-sent
 # 只读扫描回信 / 退信（INBOX + 垃圾邮件 + Archive；readonly + BODY.PEEK）
 python tools/reply_sync.py --days 30
 
-# 低频合并同步（sync_sent → reply_sync；内置 07:00/08:15/13:00 窗口保护 + 文件锁；建议每小时第 35 分）
+# 单次执行（sync_sent → reply_sync；07:00/08:15/13:00 窗口保护 + 文件锁；工作台后台定时器复用同一个 run_once）
 python tools/reply_sync_cron.py
 ```
 
@@ -293,6 +293,7 @@ python tools/reply_sync_cron.py
 - **分类**：bounced（DSN `Final-Recipient` / `Original-Recipient`）→ ooo（Auto-Submitted 等）→ replied / referral（`In-Reply-To` 命中 `outreach_drafts.sent_message_id` → 发件人邮箱 → 同主域 + 剥前缀主题）。
 - **落库**：`reply_events(confirmed=0)` 待人工确认（工作台「销售反馈回填 → 待确认回信 / 退信」）；确认才写 `feedback`；退信只有显式勾选 `mark_invalid` 才标 `verify_status='invalid'`。
 - **文件夹（阿里企业邮实测名称）**：`INBOX`（uidvalidity 2）、`垃圾邮件`（uidvalidity 3，0 封）、`已发送`、`草稿`、`已删除邮件`；无 `\Archive`。
+- **后台自动同步（工作台内置，不注册 Hermes cron）**：`python tools/workbench.py` 启动时默认开启（FastAPI lifespan 守护线程，每小时第 35 分调 `reply_sync_cron.run_once`；`--no-auto-sync` 可关）；模块默认关闭（`JIANBING_REPLY_AUTO_SYNC=1` 才启）；与手动「同步已发与回信」共用进程内互斥（不并发连 IMAP）；`GET /api/replies` 带 `scheduler` 状态，反馈页「待确认回信 / 退信」卡片标题旁显示 `自动同步运行中 :35 · 上次 · 下次`。
 - **完整手册**：`docs/回信退信同步-reply_sync.md`。
 
 ---
@@ -485,7 +486,7 @@ IMAP 协议对非 ASCII 文件夹名使用 modified UTF-7 编码。代码通过 
 | 内容 | 位置 |
 |---|---|
 | IMAP 连接 / 草稿推送 / 已发送回填（sent_on + sent_message_id） | `tools/outreach_push.py` |
-| 回信 / 退信只读同步（INBOX + 垃圾邮件 + Archive） | `tools/reply_sync.py`（低频脚本 `tools/reply_sync_cron.py`；手册 `docs/回信退信同步-reply_sync.md`） |
+| 回信 / 退信只读同步（INBOX + 垃圾邮件 + Archive） | `tools/reply_sync.py`（单次脚本 `tools/reply_sync_cron.py`；工作台内置后台定时器见 `workbench/app.py`；手册 `docs/回信退信同步-reply_sync.md`） |
 | 邮件配置项 | `.env`（不入文档、不截图、不转发） |
 | 开发信草稿引擎说明 | `00-方案/17-开发信草稿引擎.md` |
 | 日更管线说明 | `00-方案/14-日更管线.md` |
