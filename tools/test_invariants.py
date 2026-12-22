@@ -541,8 +541,9 @@ def main():
           "COALESCE(bucket,'') IN ('terminal','channel_parked')" in _va_src)
     check("verify_api 排除了 parked_qdd", "parked_qdd" in _va_src)
     _cl_src = (Path(__file__).resolve().parent / "classify.py").read_text(encoding="utf-8")
-    check("classify hard_reject 强制同步 rejected",
-          'if bucket == "hard_reject":' in _cl_src and 'new_status = "rejected"' in _cl_src)
+    check("classify 未交付 hard_reject 仍强制同步 rejected（已交付行除外）",
+          'if bucket == "hard_reject" and not _delivered_fact:' in _cl_src
+          and 'new_status = "rejected"' in _cl_src)
     check("classify 跳过 parked_qdd 隔离区", 'parked_qdd' in _cl_src)
 
     # ── [13] OCR 修复回归（2026-12-17）──
@@ -1537,6 +1538,98 @@ def main():
           _eh26.merge_learned_emails("shop@pib.rocks", ["shota@pib.rocks", "s.okujava@pib.rocks"], "hunter_name") == ["shop@pib.rocks"])
     check("email_hunt: 普通 --infer-dm 仍保留候选人+原公开邮箱",
           _eh26.merge_learned_emails("info@x.com", ["jane@x.com"], "tavily") == ["jane@x.com", "info@x.com"])
+
+
+    # ── [27] 2026-12-22 下午班修复：已交付单保护 / enrich 逐行提交 + busy_timeout ──
+    print()
+    print("[27] 2026-12-22 下午班修复：已交付单不覆写 status / enrich 逐行提交")
+    import tempfile, sqlite3
+    import classify as _cl27
+    import enrich_candidates as _ec27
+    with tempfile.TemporaryDirectory(prefix="t_", ignore_cleanup_errors=True) as _td27:
+        # --- classify: 已 delivered / sent_on 行只改 bucket + note，不覆写 status ---
+        _db_cl27 = Path(_td27) / "cl.db"
+        _cc27 = sqlite3.connect(str(_db_cl27))
+        _cc27.executescript("""
+            CREATE TABLE candidates (
+              id INTEGER PRIMARY KEY, name TEXT, domain TEXT, title TEXT, summary TEXT,
+              bio TEXT, f_what TEXT, f_supplier TEXT, note TEXT, suppliers TEXT,
+              emails TEXT, verified_email TEXT, bucket TEXT, status TEXT,
+              delivered_on TEXT, sent_on TEXT, location TEXT, servo_hits INTEGER,
+              company TEXT, industry_tags TEXT, tree_node_id TEXT, f_hook TEXT, f_pain TEXT
+            );
+            INSERT INTO candidates (id,name,domain,summary,bucket,status,delivered_on,sent_on)
+              VALUES (1,'DeliveredCo','x1.test','FANUC system integrator','channel_parked','delivered','2026-12-22','');
+            INSERT INTO candidates (id,name,domain,summary,bucket,status,delivered_on,sent_on)
+              VALUES (2,'SentCo','x2.test','FANUC system integrator','terminal','delivered','','2026-12-21');
+            INSERT INTO candidates (id,name,domain,summary,bucket,status,delivered_on,sent_on)
+              VALUES (3,'NormalCo','x3.test','FANUC system integrator','channel_parked','new','','');
+        """)
+        _cc27.commit(); _cc27.close()
+        _old_db27, _old_argv27 = _cl27.DB, sys.argv[:]
+        try:
+            _cl27.DB = _db_cl27
+            sys.argv = ["classify.py", "--write"]
+            _cl27.main()
+        finally:
+            _cl27.DB = _old_db27
+            sys.argv = _old_argv27
+        _cc27 = sqlite3.connect(str(_db_cl27))
+        _r1 = _cc27.execute("select status,bucket,note from candidates where id=1").fetchone()
+        _r2 = _cc27.execute("select status,bucket,note from candidates where id=2").fetchone()
+        _r3 = _cc27.execute("select status,bucket from candidates where id=3").fetchone()
+        _cc27.close()
+        check("classify: delivered_on 行命中 hard_reject 只改 bucket/note，status 保 delivered",
+              _r1[0] == "delivered" and _r1[1] == "hard_reject" and "集成" in (_r1[2] or ""), str(_r1[:2]))
+        check("classify: sent_on 行同样不覆写 status",
+              _r2[0] == "delivered" and _r2[1] == "hard_reject", str(_r2[:2]))
+        check("classify: 未交付行仍正常判 rejected",
+              _r3[0] == "rejected" and _r3[1] == "hard_reject", str(_r3))
+
+        # --- enrich: 网络抓取在事务外，逐行 UPDATE + commit；busy_timeout=30000 ---
+        _db_en27 = Path(_td27) / "enr.db"
+        _ce27 = sqlite3.connect(str(_db_en27))
+        _ce27.executescript("""
+            CREATE TABLE candidates (
+              id INTEGER PRIMARY KEY, name TEXT, domain TEXT, location TEXT, status TEXT,
+              stars INTEGER DEFAULT 0, fetched INTEGER DEFAULT 0, title TEXT, summary TEXT,
+              servo_hits INTEGER DEFAULT 0, suppliers TEXT, emails TEXT,
+              score INTEGER DEFAULT 0, enriched_on TEXT, note TEXT
+            );
+            INSERT INTO candidates (id,name,domain,location,status) VALUES (1,'A','a.test','','new');
+            INSERT INTO candidates (id,name,domain,location,status) VALUES (2,'B','b.test','','new');
+        """)
+        _ce27.commit(); _ce27.close()
+        _old_db27e, _old_en27, _old_sleep27 = _ec27.DB, _ec27.enrich_one, _ec27.time.sleep
+        _conc27 = []
+        def _fake_enrich27(rec):
+            c2 = sqlite3.connect(str(_db_en27), timeout=1)
+            c2.execute("PRAGMA busy_timeout=1500")
+            c2.execute("BEGIN IMMEDIATE")
+            c2.execute("UPDATE candidates SET note='concurrent_ok' WHERE id=?", (rec["id"],))
+            c2.commit(); c2.close()
+            _conc27.append(rec["id"])
+            return {"title": "T", "summary": "S", "servo_hits": 0, "suppliers": "",
+                    "emails": "", "score": 1, "ok_pages": 1}
+        try:
+            _ec27.DB = _db_en27
+            _ec27.enrich_one = _fake_enrich27
+            _ec27.time.sleep = lambda *a: None
+            _ec27.run(limit=2)
+            _cbt27 = _ec27.connect()
+            _bt27 = _cbt27.execute("PRAGMA busy_timeout").fetchone()[0]
+            _cbt27.close()
+            _ce27 = sqlite3.connect(str(_db_en27))
+            _rows27 = _ce27.execute("select id,fetched,note from candidates order by id").fetchall()
+            _ce27.close()
+        finally:
+            _ec27.DB, _ec27.enrich_one, _ec27.time.sleep = _old_db27e, _old_en27, _old_sleep27
+        check("enrich: HTTP 期间不持写锁（并发 BEGIN IMMEDIATE 可写）",
+              len(_conc27) == 2, str(_conc27))
+        check("enrich: 逐行 commit（两家都落盘 fetched=1）",
+              len(_rows27) == 2 and all(r[1] == 1 for r in _rows27), str(_rows27))
+        check("enrich: 连接 PRAGMA busy_timeout=30000",
+              _bt27 == 30000, str(_bt27))
 
     return 1 if FAILED else 0
 

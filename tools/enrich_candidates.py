@@ -108,6 +108,14 @@ def cctld_country(domain):
     return ""
 
 
+def connect():
+    """短连接：WAL 模式保持原样，所有语句级等待统一 30s，避免并发写立刻 locked。"""
+    con = sqlite3.connect(DB, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=30000")
+    return con
+
+
 def fill_cc_tld(con):
     """只给 location 为空的候选补国别（已有值一律不动）"""
     rows = con.execute("""SELECT id, domain FROM candidates
@@ -216,8 +224,7 @@ def enrich_one(rec):
 
 
 def run(limit=200, domains=None):
-    con = sqlite3.connect(DB, timeout=30)
-    con.row_factory = sqlite3.Row
+    con = connect()
     ensure_cols(con)
     if domains:
         ph = ",".join("?" * len(domains))
@@ -230,24 +237,28 @@ def run(limit=200, domains=None):
                               WHERE status='new' AND COALESCE(fetched,0)=0
                               ORDER BY (domain<>'') DESC, stars DESC LIMIT ?""",
                            (limit,)).fetchall()
+    rows = [dict(r) for r in rows]
     n_cc = fill_cc_tld(con)
     if n_cc:
         print(f"ccTLD 自动补国家：{n_cc} 条（仅补空 location）")
     print(f"待富化 {len(rows)} 条\n")
     done = junk = err = 0
     for r in rows:
+        # 网络抓取必须在事务外；连接此时没有未提交写事务
         res = enrich_one(r)
         if res is None:
             continue
         if res.get("junk"):
             con.execute("UPDATE candidates SET status='rejected',note=? ,fetched=1 WHERE id=?",
                         ("非公司域名（代码托管/视频/学术/社交）", r["id"]))
+            con.commit()          # 单行短事务：立刻释放写锁
             junk += 1
             print(f"  ✗ {r['name'][:26]:<28}{r['domain']:<26}非公司域名")
             continue
         if res.get("error"):
             con.execute("UPDATE candidates SET note=?,fetched=1 WHERE id=?",
                         (res["error"], r["id"]))
+            con.commit()          # 单行短事务：立刻释放写锁
             err += 1
             print(f"  ⚠ {r['name'][:26]:<28}{r['domain']:<26}{res['error']}")
             continue
@@ -260,6 +271,7 @@ def run(limit=200, domains=None):
             if _cn:
                 con.execute("""UPDATE candidates SET location=? WHERE id=?
                                AND TRIM(COALESCE(location,''))=''""", (_cn, r["id"]))
+        con.commit()              # 单家成功立刻提交，不把整批写事务挂着
         done += 1
         flag = "✅" if res["servo_hits"] >= 5 and res["emails"] else ("△" if res["servo_hits"] else "·")
         print(f"  {flag} {r['name'][:26]:<28}{(r['domain'] or '')[:26]:<28}"
@@ -272,8 +284,7 @@ def run(limit=200, domains=None):
 
 
 def report():
-    con = sqlite3.connect(DB, timeout=30)
-    con.row_factory = sqlite3.Row
+    con = connect()
     ensure_cols(con)
     print("=== 富化结果（按分数）===")
     for r in con.execute("""SELECT * FROM candidates WHERE COALESCE(fetched,0)=1
@@ -300,8 +311,7 @@ if __name__ == "__main__":
     ap.add_argument("--cc-tld", action="store_true", help="只做 ccTLD 免费补国家（location 为空才填）")
     a = ap.parse_args()
     if a.cc_tld:
-        con = sqlite3.connect(DB, timeout=30)
-        con.row_factory = sqlite3.Row
+        con = connect()
         ensure_cols(con)
         n = fill_cc_tld(con)
         print(f"ccTLD 自动补国家：{n} 条")

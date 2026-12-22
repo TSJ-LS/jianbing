@@ -376,9 +376,14 @@ def main():
 
         need = (r["bucket"] or "") != bucket
 
-        # 2026-12-17：hard_reject 必须强制同步 status='rejected'，不留漏网行
+        # 2026-12-17：hard_reject 原本强制同步 status='rejected'；
+        # 2026-12-22 保护历史事实：已交付/已发单（delivered_on/sent_on/status=delivered）
+        # 只改 bucket + note，不覆盖 status（否则今日实出 10 家会被抹成 9 家）。
+        _delivered_fact = bool((r["delivered_on"] or "").strip()
+                               or (r["sent_on"] or "").strip()
+                               or (r["status"] or "") == "delivered")
 
-        if bucket == "hard_reject" and (r["status"] or "") != "rejected":
+        if bucket == "hard_reject" and (r["status"] or "") != "rejected" and not _delivered_fact:
 
             need = True
 
@@ -404,8 +409,7 @@ def main():
 
         for bucket, status, why, rid in updates:
 
-            cur = con.execute("SELECT status,bucket,note,f_what FROM candidates WHERE id=?",
-
+            cur = con.execute("SELECT status,bucket,note,f_what,delivered_on,sent_on FROM candidates WHERE id=?",
                               (rid,)).fetchone()
 
             if not cur:
@@ -415,11 +419,19 @@ def main():
             locked = (cur["status"] in LOCKED
                       or bool((cur["f_what"] or "").strip()))  # 已有手工背调/快筛结果的 f_what 行，不覆盖 bucket
 
-            if bucket == "hard_reject":
+            _delivered_fact = bool((cur["delivered_on"] or "").strip()
+                                   or (cur["sent_on"] or "").strip()
+                                   or (cur["status"] or "") == "delivered")
+            if bucket == "hard_reject" and not _delivered_fact:
 
                 # 2026-12-17：硬剔除强制 rejected（含 locked 行），不留漏网行
 
                 new_status = "rejected"
+
+            elif bucket == "hard_reject" and _delivered_fact:
+
+                # 2026-12-22：已交付/已发单是历史事实，只更新 bucket + note，status 保持
+                new_status = cur["status"] or "delivered"
 
             else:
 
