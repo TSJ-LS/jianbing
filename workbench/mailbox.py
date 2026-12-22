@@ -49,15 +49,24 @@ class ImapSession:
     def __init__(self, mailbox_id=DEFAULT_MAILBOX_ID):
         self.mailbox_id = mailbox_id
         self.env = load_env(mailbox_id)
-        self.M = outreach_push.imap_connect(self.env)
-        self.folder = outreach_push.find_folder(self.M, "\\Drafts", ("drafts",))
-        if not self.folder:
-            self.close()
-            raise MailboxError("找不到草稿箱（\\Drafts）")
+        self.M = None
+        self.folder = None
+        try:
+            self.M = outreach_push.imap_connect(self.env)
+            self.folder = outreach_push.find_folder(self.M, "\\Drafts", ("drafts",))
+            if not self.folder:
+                raise MailboxError("找不到草稿箱（\\Drafts）")
+        except Exception:
+            self.close()                     # 初始化失败也要 logout，不泄漏 IMAP 连接
+            raise
 
     def close(self):
+        M = self.M
+        self.M = None
+        if M is None:
+            return
         try:
-            self.M.logout()
+            M.logout()
         except Exception:
             pass
 

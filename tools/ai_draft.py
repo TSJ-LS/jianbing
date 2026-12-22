@@ -138,7 +138,7 @@ def _batch_entries(con, card_date, drafts_json):
 
 def _candidate_payload(con, candidate_id, todo_item):
     row = con.execute(
-        "SELECT id, company, name, location, website, root_domain, verified_email, email_status, "
+        "SELECT id, company, name, location, website, root_domain, email_status, "
         "verify_status, f_what, f_pain, f_hook, f_caution, f_timing, f_supplier "
         "FROM candidates WHERE id=?", (candidate_id,)).fetchone()
     if not row:

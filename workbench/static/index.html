@@ -642,10 +642,10 @@ select.input { padding-right: 6px; }
     tree: null,
     activityFilter: 'all',
     leads: { stage: 'all', tree_node_id: '', country: '', verify_status: '', q: '', page: 1, page_size: 25, total: 0, items: [], countries: [] },
-    drafts: { dates: [], card_date: '', list: [], currentId: null, qa: null, rewrite: null },
+    drafts: { dates: [], card_date: '', list: [], currentId: null, qa: null, rewrite: null, qaSeq: 0, rewriteSeq: 0, listSeq: 0 },
     queue: { tree_node_id: '', status: '' },
     feedback: { data: null, picks: {}, notes: {} },
-    drawer: { candidateId: null, data: null },
+    drawer: { candidateId: null, data: null, seq: 0 },
     mode: null
   };
 
@@ -721,18 +721,45 @@ select.input { padding-right: 6px; }
       }
     });
   }
-  function closeModal() { const root = $('#modal-root'); if (root) root.innerHTML = ''; }
+  // 挂起中的 confirmDialog 取消回调：背板 / 右上「关闭」 / Esc 关闭弹窗时也要 resolve(false)
+  let modalDismiss = null;
+
+  function closeModal(silent) {
+    const root = $('#modal-root');
+    if (root) root.innerHTML = '';
+    if (silent !== true && modalDismiss) {
+      const fn = modalDismiss;
+      modalDismiss = null;
+      fn();
+    }
+  }
 
   function confirmDialog(opts) {
     return new Promise((resolve) => {
+      let done = false;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        if (modalDismiss === onDismiss) modalDismiss = null;
+        closeModal(true);
+        resolve(v);
+      };
+      const onDismiss = () => {
+        if (done) return;
+        done = true;
+        modalDismiss = null;
+        closeModal(true);
+        resolve(false);
+      };
       openModal({
         title: opts.title || '请确认',
         body: opts.html || '',
         actions: [
-          { label: opts.cancelText || '取消', onClick: () => { closeModal(); resolve(false); } },
-          { label: opts.confirmText || '确认', cls: opts.danger ? 'danger' : 'primary', onClick: () => { closeModal(); resolve(true); } }
+          { label: opts.cancelText || '取消', onClick: () => finish(false) },
+          { label: opts.confirmText || '确认', cls: opts.danger ? 'danger' : 'primary', onClick: () => finish(true) }
         ]
       });
+      modalDismiss = onDismiss;
     });
   }
 
@@ -947,11 +974,11 @@ select.input { padding-right: 6px; }
       if (data.would_block && data.blocked && data.blocked.length) {
         html += '<div class="heading-sm">被拦截的候选（bucket 未定性或 location 为空）</div><table class="table"><thead><tr><th>ID</th><th>公司</th><th>域名</th><th>Bucket</th></tr></thead><tbody>' +
           data.blocked.map(r => '<tr><td>' + esc(r.id) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.domain) + '</td><td>' + esc(r.bucket || '空') + '</td></tr>').join('') + '</tbody></table>';
-      } else if (!data.selected.length) {
+      } else if (!(data.selected || []).length) {
         html += '<div class="empty">该日期没有达标候选</div>';
       } else {
         html += '<table class="table"><thead><tr><th>#</th><th>公司</th><th>国家</th><th>Bucket</th><th>优先级</th><th>邮箱</th></tr></thead><tbody>' +
-          data.selected.map((r, i) => '<tr' + (String(r.priority || '').toUpperCase() === 'P0' ? ' class="p0-row"' : '') + '><td>' + (i + 1) + '</td><td>' + esc(r.name) + '<div class="muted">' + esc(r.domain) + '</div></td><td>' + esc(r.country) +
+          (data.selected || []).map((r, i) => '<tr' + (String(r.priority || '').toUpperCase() === 'P0' ? ' class="p0-row"' : '') + '><td>' + (i + 1) + '</td><td>' + esc(r.name) + '<div class="muted">' + esc(r.domain) + '</div></td><td>' + esc(r.country) +
             '</td><td>' + esc(r.bucket) + '</td><td>' + prioBadge(r.priority, r.prio_override) + '</td><td>' + esc(r.email) + '</td></tr>').join('') + '</tbody></table>';
       }
       openModal({ title: '明日出卡预览（只读 · ' + data.date + '）', wide: true, body: html, actions: [{ label: '关闭', cls: 'primary', onClick: closeModal }] });
@@ -1061,14 +1088,17 @@ select.input { padding-right: 6px; }
 
   async function openCandidate(id) {
     state.drawer.candidateId = id;
+    const seq = ++state.drawer.seq;       // 递增序号：只认最后一次点击的回包
     $('#candidate-drawer').classList.add('open');
     $('#candidate-drawer').setAttribute('aria-hidden', 'false');
     $('#drawer-backdrop').classList.remove('hidden');
     try {
       const data = await api('/api/candidates/' + id);
+      if (seq !== state.drawer.seq) return;
       state.drawer.data = data;
       renderDrawer(data);
     } catch (e) {
+      if (seq !== state.drawer.seq) return;
       $('#drawer-body').innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
     }
   }
@@ -1078,6 +1108,7 @@ select.input { padding-right: 6px; }
     $('#candidate-drawer').setAttribute('aria-hidden', 'true');
     $('#drawer-backdrop').classList.add('hidden');
     state.drawer.candidateId = null;
+    state.drawer.seq += 1;                // 关抽屉后到达的在途回包一律丢弃
   }
 
   function renderDrawer(data) {
@@ -1122,9 +1153,10 @@ select.input { padding-right: 6px; }
       const res = await api('/api/candidates/' + id, { method: 'PATCH', body: changes });
       toast(okMsg || ('已保存：' + (res.updated || []).join(', ')));
       const data = await api('/api/candidates/' + id);
+      loadLeads();
+      if (state.drawer.candidateId !== id) return;   // 期间切到别的线索 / 关抽屉 → 不覆盖当前抽屉
       state.drawer.data = data;
       renderDrawer(data);
-      loadLeads();
     } catch (e) { showErrorModal('保存线索失败', e); }
   }
 
@@ -1159,8 +1191,10 @@ select.input { padding-right: 6px; }
   }
 
   async function loadDraftsForDate(date) {
+    const seq = ++state.drafts.listSeq;   // 日期切换竞态守卫：只认最后一次请求
     try {
       const data = await api('/api/drafts?date=' + encodeURIComponent(date));
+      if (seq !== state.drafts.listSeq) return;
       state.drafts.card_date = data.card_date;
       state.drafts.list = data.drafts || [];
       state.drafts.qa = null;
@@ -1170,7 +1204,7 @@ select.input { padding-right: 6px; }
       }
       renderDraftList();
       if (state.drafts.currentId != null) selectDraft(state.drafts.currentId); else clearDraftEditor();
-    } catch (e) { toast('草稿加载失败：' + e.message, 'err'); }
+    } catch (e) { if (seq === state.drafts.listSeq) toast('草稿加载失败：' + e.message, 'err'); }
   }
 
   function currentDraft() {
@@ -1241,7 +1275,14 @@ select.input { padding-right: 6px; }
     state.drafts.currentId = id;
     state.drafts.qa = null;
     state.drafts.rewrite = null;
+    state.drafts.qaSeq += 1;              // 作废上一封在途的 QA 回包
+    state.drafts.rewriteSeq += 1;         // 作废上一封在途的改写回包
+    $('#qa-lights').innerHTML = '';
+    $('#qa-errors').classList.add('hidden');
+    $('#qa-errors').innerHTML = '';
+    $('#qa-status').textContent = '';
     $('#rewrite-box').classList.add('hidden');
+    $('#rewrite-box').innerHTML = '';
     renderDraftList();
     renderDraftContext(d);
     $('#draft-editor-card').classList.remove('hidden');
@@ -1324,32 +1365,39 @@ select.input { padding-right: 6px; }
   async function runQA() {
     const d = currentDraft();
     if (!d) return;
+    const seq = ++state.drafts.qaSeq;     // 只认最新一次校验的回包
     try {
       const res = await api('/api/drafts/' + d.id + '/qa', { method: 'POST', body: editorPayload() });
+      if (seq !== state.drafts.qaSeq || state.drafts.currentId !== d.id) return;
       state.drafts.qa = res;
       renderQA(res);
     } catch (e) {
+      if (seq !== state.drafts.qaSeq || state.drafts.currentId !== d.id) return;
       state.drafts.qa = null;
       renderQA(null, e.message);
     }
   }
 
+  let aiBtnIdleHtml = null;
+
   async function runRewrite(instruction) {
     const d = currentDraft();
     if (!d) return;
+    const seq = ++state.drafts.rewriteSeq; // 只认最新一次改写的回包（切草稿/再点一次都会作废旧回包）
     const btn = $('#btn-ai');
+    if (aiBtnIdleHtml === null) aiBtnIdleHtml = btn.innerHTML;
     btn.disabled = true;
-    const oldHtml = btn.innerHTML;
     btn.textContent = '改写中…';
     try {
       const res = await api('/api/drafts/' + d.id + '/ai-rewrite', { method: 'POST', body: { instruction: instruction || '' } });
+      if (seq !== state.drafts.rewriteSeq || state.drafts.currentId !== d.id) return;
       state.drafts.rewrite = res;
       renderRewrite(res);
     } catch (e) {
-      showErrorModal('AI 改写失败', e);
+      if (seq === state.drafts.rewriteSeq && state.drafts.currentId === d.id) showErrorModal('AI 改写失败', e);
     } finally {
       btn.disabled = false;
-      btn.innerHTML = oldHtml;
+      btn.innerHTML = aiBtnIdleHtml;
     }
   }
 
@@ -1392,15 +1440,21 @@ select.input { padding-right: 6px; }
     if (!d) return;
     try {
       await api('/api/drafts/' + d.id, { method: 'PUT', body: editorPayload() });
-      toast('草稿已保存到本地 JSON 工作副本');
+    } catch (e) { showErrorModal('保存草稿失败', e); return; }
+    toast('草稿已保存到本地 JSON 工作副本');
+    try {
       await reloadDraftsKeepSelection();
-    } catch (e) { showErrorModal('保存草稿失败', e); }
+    } catch (e) {
+      toast('草稿已保存，但刷新列表失败：' + e.message, 'err');
+    }
   }
 
   async function reloadDraftsKeepSelection() {
+    const seq = ++state.drafts.listSeq;
     const cur = state.drafts.currentId;
     const date = state.drafts.card_date;
     const data = await api('/api/drafts?date=' + encodeURIComponent(date));
+    if (seq !== state.drafts.listSeq) return;
     state.drafts.card_date = data.card_date;
     state.drafts.list = data.drafts || [];
     if (!state.drafts.list.some(d => d.id === cur)) state.drafts.currentId = state.drafts.list.length ? state.drafts.list[0].id : null;
@@ -1525,17 +1579,28 @@ select.input { padding-right: 6px; }
   function collectModeForm() {
     const out = JSON.parse(JSON.stringify(state.mode));
     out.active_mode = $('#mode-active').value;
+    const blanks = [];
     $$('#mode-editor [data-mode]').forEach(inp => {
       const m = inp.getAttribute('data-mode'), sec = inp.getAttribute('data-sec'), k = inp.getAttribute('data-key');
-      if (out.modes[m] && out.modes[m][sec]) out.modes[m][sec][k] = Number(inp.value);
+      const raw = String(inp.value == null ? '' : inp.value).trim();
+      if (raw === '' || !Number.isFinite(Number(raw))) {
+        const lb = inp.closest('.field') ? inp.closest('.field').querySelector('label') : null;
+        blanks.push((lb ? lb.textContent : k) + '（' + m + '）');
+        return;
+      }
+      if (out.modes[m] && out.modes[m][sec]) out.modes[m][sec][k] = Number(raw);
     });
-    return out;
+    return { payload: out, blanks: blanks };
   }
 
   async function saveMode() {
+    const form = collectModeForm();
+    if (form.blanks.length) {
+      showErrorModal('保存策略失败', { message: '以下输入框为空或不是数字，未保存：' + form.blanks.join('、') });
+      return;
+    }
     try {
-      const payload = collectModeForm();
-      await api('/api/mode', { method: 'PUT', body: payload });
+      await api('/api/mode', { method: 'PUT', body: form.payload });
       toast('策略已保存（mode.json.bak 已备份）');
       await loadMode();
     } catch (e) { showErrorModal('保存策略失败', e); }
@@ -1632,14 +1697,15 @@ select.input { padding-right: 6px; }
     }).join('');
   }
 
-  async function saveFeedback(cid) {
-    const c = (state.feedback.data.customers || []).find(x => x.id === cid);
-    if (!c) return;
+  async function saveFeedback(rawCid) {
+    const cid = String(rawCid);          // DOM data-cid 是字符串，/api/feedback 的 id 是数字 → 统一成字符串比较
+    const c = (state.feedback.data.customers || []).find(x => String(x.id) === cid);
+    if (!c) { toast('找不到该客户记录，请刷新列表', 'err'); return; }
     const result = state.feedback.picks[cid] || '';
     if (!result) { toast('请先点选一个结果标签', 'warn'); return; }
     const noteEl = $('#fb-tbody .fb-note[data-cid="' + cid + '"]');
     const note = noteEl ? noteEl.value : '';
-    const body = { candidate_id: cid, result: result, note: note };
+    const body = { candidate_id: c.id, result: result, note: note };
     if (c.draft_id != null) body.draft_id = c.draft_id;
     if (c.recipient_email) body.email = c.recipient_email;
     try {

@@ -8,6 +8,7 @@
 
 未配置 Key 时抛 LLMConfigError（明确报错，不静默降级到模板）。
 """
+import http.client
 import json
 import os
 import socket
@@ -43,6 +44,8 @@ def _read_dotenv(path=None):
             line = line[len("export "):].strip()
         key, _, val = line.partition("=")
         val = val.strip()
+        if not (len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"')) and " #" in val:
+            val = val.split(" #", 1)[0].rstrip()      # 未加引号的值：剥掉行内注释
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
         env[key.strip()] = val
@@ -66,6 +69,8 @@ def get_config():
         timeout = int(raw_timeout)
     except ValueError:
         raise LLMConfigError("LLM_TIMEOUT 必须是整数秒（当前 %r）" % raw_timeout)
+    if timeout <= 0:
+        raise LLMConfigError("LLM_TIMEOUT 必须是正整数秒（当前 %r）" % raw_timeout)
     return {
         "api_key": api_key,
         "base_url": (_get_env("LLM_BASE_URL") or DEFAULT_BASE_URL).rstrip("/"),
@@ -123,7 +128,8 @@ def chat_json(system_prompt, user_prompt, model=None, temperature=0.4):
         except Exception:
             pass
         raise LLMError("DeepSeek HTTP %s：%s" % (e.code, detail or e.reason)) from None
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError,
+            http.client.HTTPException) as e:
         raise LLMError("DeepSeek 请求失败：%s" % e) from None
     try:
         data = json.loads(raw)

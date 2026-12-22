@@ -802,6 +802,16 @@ def api_draft_qa(draft_id: int, payload: dict = Body(...)):
             "card_date": ctx["card_date"]}
 
 
+def _payload_text(payload, key, fallback, strip=True):
+    """取写接口的文本字段：缺省或显式 null → 用 fallback；非字符串 → 400（杜绝 str(None)=='None'）。"""
+    v = payload.get(key)
+    if v is None:
+        v = fallback
+    if not isinstance(v, str):
+        raise HTTPException(400, detail="字段 %s 必须是字符串或 null" % key)
+    return v.strip() if strip else v
+
+
 @app.put("/api/drafts/{draft_id}")
 def api_draft_save(draft_id: int, payload: dict = Body(...)):
     """仅保存草稿（不推 IMAP）：5 项校验通过才写 _outreach_drafts_<date>.json 与 outreach_drafts。"""
@@ -812,17 +822,21 @@ def api_draft_save(draft_id: int, payload: dict = Body(...)):
         row = con.execute("SELECT * FROM outreach_drafts WHERE id=?", (draft_id,)).fetchone()
         if not row:
             raise HTTPException(404, detail="草稿不存在：id=%s" % draft_id)
+        # 先 stat 再读 JSON：若旧 cron 在读后改了文件，后续 mtime 校验才能发现（与 save-and-repush 一致）
+        json_before = _mtime_ns(_drafts_json_path(row["card_date"] or ""))
         ctx = _draft_context(con, row)
-        json_before = _mtime_ns(_drafts_json_path(ctx["card_date"]))
     finally:
         con.close()
-    old_subject = str((ctx["entry"] or {}).get("subject") or ctx["row"].get("subject") or "")
+    entry = ctx["entry"] or {}
+    rowd = ctx["row"]
+    old_subject = str(entry.get("subject") or rowd.get("subject") or "")
     raw = {
-        "subject": str(payload.get("subject", old_subject)).strip(),
-        "body": str(payload.get("body", (ctx["entry"] or {}).get("body") or ctx["row"].get("body") or "")),
-        "hook_type": str(payload.get("hook_type", (ctx["entry"] or {}).get("hook_type") or ctx["row"].get("hook_type") or "")).strip(),
-        "sku_price_tag": str(payload.get("sku_price_tag", (ctx["entry"] or {}).get("sku_price_tag") or ctx["row"].get("sku_price_tag") or "")).strip(),
-        "gate_tag": str(payload.get("gate_tag", (ctx["entry"] or {}).get("gate_tag") or ctx["row"].get("gate_tag") or "")).strip(),
+        "subject": _payload_text(payload, "subject", old_subject),
+        "body": _payload_text(payload, "body", entry.get("body") or rowd.get("body") or "", strip=False),
+        "hook_type": _payload_text(payload, "hook_type", entry.get("hook_type") or rowd.get("hook_type") or ""),
+        "sku_price_tag": _payload_text(payload, "sku_price_tag",
+                                       entry.get("sku_price_tag") or rowd.get("sku_price_tag") or ""),
+        "gate_tag": _payload_text(payload, "gate_tag", entry.get("gate_tag") or rowd.get("gate_tag") or ""),
         "rationale": "",
     }
     result, errors = ai_draft._validate(raw, candidate_id=ctx["candidate_id"], card_date=ctx["card_date"],
@@ -1046,11 +1060,12 @@ def api_save_and_repush(draft_id: int, payload: dict = Body(default={})):
     old_subject = str(entry.get("subject") or row.get("subject") or "")
     old_pushed_subject = str(row.get("subject") or entry.get("subject") or "")
     raw = {
-        "subject": str(payload.get("subject", old_subject)).strip(),
-        "body": str(payload.get("body", entry.get("body") or row.get("body") or "")),
-        "hook_type": str(payload.get("hook_type", entry.get("hook_type") or row.get("hook_type") or "")).strip(),
-        "sku_price_tag": str(payload.get("sku_price_tag", entry.get("sku_price_tag") or row.get("sku_price_tag") or "")).strip(),
-        "gate_tag": str(payload.get("gate_tag", entry.get("gate_tag") or row.get("gate_tag") or "")).strip(),
+        "subject": _payload_text(payload, "subject", old_subject),
+        "body": _payload_text(payload, "body", entry.get("body") or row.get("body") or "", strip=False),
+        "hook_type": _payload_text(payload, "hook_type", entry.get("hook_type") or row.get("hook_type") or ""),
+        "sku_price_tag": _payload_text(payload, "sku_price_tag",
+                                       entry.get("sku_price_tag") or row.get("sku_price_tag") or ""),
+        "gate_tag": _payload_text(payload, "gate_tag", entry.get("gate_tag") or row.get("gate_tag") or ""),
         "rationale": str(payload.get("rationale") or ""),
     }
     draft_rule = {"require_private_label": entry.get("require_private_label", True)}

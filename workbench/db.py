@@ -2,11 +2,12 @@
 
 - get_conn(): SQLite 连接统一开启 WAL + busy_timeout=30000
 - backup_db(): 用 sqlite3.Connection.backup() 生成在线一致快照，保留最近 20 份
-- file_lock(): Windows 兼容的跨平台文件锁（os.O_CREAT | os.O_EXCL + 超时重试 + finally 清理）
+- file_lock(): Windows 兼容的跨平台文件锁（os.O_CREAT | os.O_EXCL + pid/token + 超时重试 + 仅删自己的锁）
 - migrate_feedback(): feedback 表一次性加 candidate_id / draft_id 列并回填历史行
 - feedback_attribution(): 归因读取，对 candidate_id 仍为 NULL 的旧行做 email/company fallback
 """
 import contextlib
+import json
 import os
 import re
 import sqlite3
@@ -30,16 +31,74 @@ def get_conn(db_path=DB):
     return con
 
 
+def _pid_alive(pid):
+    """判断 pid 是否仍存活；无法确认时保守返回 True（绝不误删活进程持有的锁）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        h = k32.OpenProcess(0x1000, 0, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            # 5=ACCESS_DENIED（进程存在但无权查询 → 当存活）；87=参数无效（PID 不存在 → 已死）
+            return ctypes.get_last_error() != 87
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return True
+            return code.value == 259               # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def _read_lock_info(path):
+    """读锁文件里的 {pid, token}；兼容旧格式 pid=123；读不到返回 {}。"""
+    try:
+        raw = Path(path).read_text(encoding="ascii", errors="replace").strip()
+    except OSError:
+        return {}
+    if not raw:
+        return {}
+    if raw.startswith("{"):
+        try:
+            info = json.loads(raw)
+            return info if isinstance(info, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    m = re.match(r"pid=(\d+)", raw)
+    return {"pid": int(m.group(1))} if m else {}
+
+
 @contextlib.contextmanager
 def file_lock(path, timeout=15.0, poll=0.05, stale_after=300.0):
     """跨平台文件锁 context manager。
 
-    os.open(O_CREAT | O_EXCL) 原子创建锁文件；超时抛 TimeoutError；退出时删锁文件。
-    超过 stale_after 秒的陈旧锁（进程崩溃残留）会被清掉后重试。
+    os.open(O_CREAT | O_EXCL) 原子建锁，锁文件写入 {"pid", "token"}；超时抛 TimeoutError。
+    只有「超过 stale_after 且持有 pid 已死（或旧格式无 pid）」才接管陈旧锁；
+    退出时仅在锁文件 token 仍属于本进程时才 unlink，绝不误删别人的锁。
     """
     lock_path = Path(path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
+    token = os.urandom(12).hex()
+    payload = json.dumps({"pid": os.getpid(), "token": token, "time": time.time()})
     fd = None
     while True:
         try:
@@ -47,26 +106,30 @@ def file_lock(path, timeout=15.0, poll=0.05, stale_after=300.0):
             break
         except FileExistsError:
             try:
-                if stale_after and (time.time() - lock_path.stat().st_mtime) > stale_after:
-                    lock_path.unlink()
-                    continue
+                age = time.time() - lock_path.stat().st_mtime
+                if stale_after and age > stale_after:
+                    info = _read_lock_info(lock_path)
+                    holder = info.get("pid")
+                    if holder is None or not _pid_alive(holder):
+                        lock_path.unlink()
+                        continue
             except OSError:
                 pass
             if time.monotonic() >= deadline:
                 raise TimeoutError("等待文件锁超时：%s（%.0fs）" % (lock_path, timeout))
             time.sleep(poll)
     try:
-        os.write(fd, ("pid=%d\n" % os.getpid()).encode("ascii"))
+        os.write(fd, payload.encode("utf-8"))
         yield
     finally:
         try:
             os.close(fd)
         finally:
             try:
-                lock_path.unlink()
+                if _read_lock_info(lock_path).get("token") == token:
+                    lock_path.unlink()
             except OSError:
                 pass
-
 
 def _prune_backups(out_dir, keep):
     """只清理本模块生成的 leads-<ts>-<tag>.db，按文件名（时间戳前缀）保留最新 keep 份。"""
@@ -92,12 +155,19 @@ def backup_db(tag="manual", db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
     with file_lock(out_dir / ".backup.lock"):
         src = get_conn(db_path)
         dst = sqlite3.connect(str(dest))
+        ok = False
         try:
             # 必须走 SQLite Backup API：WAL 模式下 shutil.copy 可能拿到坏快照
             src.backup(dst)
+            ok = True
         finally:
             dst.close()
             src.close()
+            if not ok:                       # 备份失败不留半成品，避免占 keep 名额
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
         _prune_backups(out_dir, keep)
     return dest
 
@@ -190,7 +260,7 @@ def _unique(ids):
 
 
 def _resolve_candidate(row, lookup):
-    """按 email（草稿收件人/候选人邮箱/联系人邮箱）→ contact_id → lead_id → company 反查，歧义即跳过。"""
+    """按 草稿收件人邮箱 / 候选人邮箱 → contact_id → lead_id → company 反查，歧义即跳过。"""
     email = (row.get("email") or "").strip().lower()
     if email:
         for bucket in ("draft_cids_by_email", "cand_by_email"):

@@ -8,7 +8,7 @@
 import json
 import re
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 from workbench.db import feedback_attribution, file_lock
@@ -78,20 +78,26 @@ def log_activity(entity, entity_id, action, company="", field="", old_val="", ne
     return rec
 
 
-def read_activity(path=None):
+def read_activity(path=None, since=None):
+    """逐行流式读取审计 JSONL（不整文件读入）；给了 since 时边读边按日期过滤。"""
     p = Path(path) if path else ACTIVITY_FILE
     out = []
     if not p.is_file():
         return out
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(rec, dict):
+    since_day = str(since)[:10] if since else ""
+    with open(p, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if since_day and str(rec.get("time") or "")[:10] < since_day:
+                continue
             out.append(rec)
     return out
 
@@ -197,7 +203,7 @@ def _record_event(rec):
 
 
 def build_timeline(con, since=None, limit=100, type_filter=None, activity_path=None):
-    events = [_record_event(r) for r in read_activity(activity_path)] + _db_events(con, since)
+    events = [_record_event(r) for r in read_activity(activity_path, since=since)] + _db_events(con, since)
     if since:
         events = [e for e in events if (e.get("time") or "")[:10] >= since]
     if type_filter and type_filter != "all":

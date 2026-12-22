@@ -4,6 +4,7 @@
 用法：python workbench/test_workbench.py
 """
 import contextlib
+import http.client
 import importlib.util
 import inspect
 import json
@@ -122,8 +123,46 @@ def test_file_lock():
         old = time.time() - 1000
         os.utime(lock, (old, old))
         with wdb.file_lock(lock, timeout=1, stale_after=300):
-            check("file_lock: 陈旧锁可被接管", True)
+            check("file_lock: 旧格式陈旧锁（无 pid）可被接管", True)
         check("file_lock: 陈旧锁退出后清理", not lock.exists())
+
+        # A9：pid + token 锁
+        with wdb.file_lock(lock, timeout=1):
+            info = json.loads(lock.read_text(encoding="utf-8"))
+            check("file_lock: 锁文件写入 pid + 随机 token",
+                  info.get("pid") == os.getpid() and bool(info.get("token")), str(info)[:90])
+        check("file_lock: 正常退出后自己的锁被删除", not lock.exists())
+
+        # 死 PID 的陈旧锁 → 接管
+        lock.write_text(json.dumps({"pid": 999999, "token": "dead-holder"}), encoding="utf-8")
+        os.utime(lock, (old, old))
+        with wdb.file_lock(lock, timeout=1, stale_after=300):
+            info = json.loads(lock.read_text(encoding="utf-8"))
+            check("file_lock: 死 PID 的 stale 锁被接管（换新 token）",
+                  info.get("token") != "dead-holder" and info.get("pid") == os.getpid())
+        check("file_lock: 接管后的锁退出即清理", not lock.exists())
+
+        # 活 PID（自己）的陈旧锁 → 绝不被抢占
+        lock.write_text(json.dumps({"pid": os.getpid(), "token": "alive-holder"}), encoding="utf-8")
+        os.utime(lock, (old, old))
+        try:
+            with wdb.file_lock(lock, timeout=0.4, stale_after=300):
+                stolen = True
+        except TimeoutError:
+            stolen = False
+        check("file_lock: 活 PID 的 stale 锁不被抢占（超时）", stolen is False)
+        check("file_lock: 活 PID 锁文件原样保留",
+              json.loads(lock.read_text(encoding="utf-8")).get("token") == "alive-holder")
+        lock.unlink()
+
+        # token 不匹配时 finally 不删别人的锁
+        cm = wdb.file_lock(lock, timeout=1)
+        cm.__enter__()
+        lock.write_text(json.dumps({"pid": os.getpid(), "token": "someone-else"}), encoding="utf-8")
+        cm.__exit__(None, None, None)
+        check("file_lock: token 不匹配时 finally 不删别人的锁",
+              lock.exists() and json.loads(lock.read_text(encoding="utf-8")).get("token") == "someone-else")
+        lock.unlink()
 
 
 def test_wal_concurrency():
@@ -189,6 +228,25 @@ def test_backup_db():
         con.close()
         check("backup_db: 快照可打开且数据完整", ok, "candidates=%s" % src_count)
         check("backup_db: 不残留锁文件", not (bdir / ".backup.lock").exists())
+
+        # P2：backup() 失败时不留半成品文件
+        class _BadSrc:
+            def backup(self, dst):
+                raise sqlite3.OperationalError("simulated backup failure")
+            def close(self):
+                pass
+        before_n = len(list(bdir.glob("leads-*.db")))
+        with patch.object(wdb, "get_conn", lambda db_path=None: _BadSrc()):
+            try:
+                wdb.backup_db("fail-tag", db_path=dst, backup_dir=bdir)
+                raised = False
+            except sqlite3.OperationalError:
+                raised = True
+        after_n = len(list(bdir.glob("leads-*.db")))
+        check("backup_db: backup 失败会抛错", raised)
+        check("backup_db: 失败不留半成品文件（不占备份额）",
+              after_n == before_n and not list(bdir.glob("*fail-tag*")), "%d -> %d" % (before_n, after_n))
+        check("backup_db: 失败后锁已释放", not (bdir / ".backup.lock").exists())
 
 
 def test_feedback_migration():
@@ -1331,6 +1389,299 @@ def test_priority_override_and_name():
                       and "_p0_first" not in src_app)
 
 
+def test_activity_streaming_since():
+    print("\n[M2+ / P2] activity.read_activity 流式读取 + since 边读边滤")
+    with tempfile.TemporaryDirectory(prefix="wb_as_") as tmp:
+        path = Path(tmp) / "_activity.jsonl"
+        rows = [
+            {"time": "2026-12-19T10:00:00", "precision": "second", "type": "mode_updated", "group": "config",
+             "entity_id": 0, "company": "", "detail": "old"},
+            {"time": "2026-12-21T10:00:00", "precision": "second", "type": "mode_updated", "group": "config",
+             "entity_id": 0, "company": "", "detail": "new"},
+            {"time": "2026-12-22T00:00:00", "precision": "second", "type": "mode_updated", "group": "config",
+             "entity_id": 0, "company": "", "detail": "fut"},
+        ]
+        path.write_text("\n".join([json.dumps(rows[0]), "{not json", json.dumps(rows[1]), json.dumps(rows[2])]) + "\n",
+                        encoding="utf-8")
+        allr = wbact.read_activity(path)
+        filt = wbact.read_activity(path, since="2026-12-21")
+        check("activity: 流式读取全部有效行（坏行跳过）", len(allr) == 3, "n=%d" % len(allr))
+        check("activity: since 在读取时过滤",
+              [r["time"][:10] for r in filt] == ["2026-12-21", "2026-12-22"], str([r["time"] for r in filt]))
+        src_act = (ROOT / "workbench" / "activity.py").read_text(encoding="utf-8")
+        check("activity: read_activity 为逐行流式（无 read_text().splitlines()）",
+              "for line in f:" in src_act and "read_text(encoding=\"utf-8\", errors=\"replace\").splitlines()" not in src_act)
+        check("activity: 去掉未用 import date/timedelta", "timedelta" not in src_act and "from datetime import datetime\n" in src_act)
+
+
+def test_llm_client_and_cleanups():
+    print("\n[M1+ / P2] llm_client 加固（.env 注释 / timeout>0 / HTTPException）+ 清理项")
+    saved = {k: os.environ.pop(k, None) for k in
+             ("DEEPSEEK_API_KEY", "LLM_API_KEY", "LLM_MODEL", "LLM_BASE_URL", "LLM_TIMEOUT")}
+    try:
+        with tempfile.TemporaryDirectory(prefix="wb_llm_") as tmp:
+            envf = Path(tmp) / ".env"
+            envf.write_text("DEEPSEEK_API_KEY=test-deepseek-key-eeee5555\n"
+                            "LLM_MODEL=deepseek-chat # inline comment\n"
+                            "LLM_BASE_URL=\"https://api.deepseek.com\"\n"
+                            "LLM_TIMEOUT=45\n", encoding="utf-8")
+            with patch.object(llm_client, "ENV_FILE", envf):
+                cfg = llm_client.get_config()
+                check("llm_client: .env 行内注释被剥离", cfg["model"] == "deepseek-chat", cfg["model"])
+                check("llm_client: 引号值正确去引号", cfg["base_url"] == "https://api.deepseek.com", cfg["base_url"])
+                envf.write_text('DEEPSEEK_API_KEY="abc # def"\nLLM_MODEL=x # c\n', encoding="utf-8")
+                d = llm_client._read_dotenv(envf)
+                check("llm_client: 引号内的 ' # ' 原样保留",
+                      d.get("DEEPSEEK_API_KEY") == "abc # def" and d.get("LLM_MODEL") == "x", str(d))
+                bad = []
+                for v in ("-5", "0", "abc"):
+                    envf.write_text("DEEPSEEK_API_KEY=test-deepseek-key-eeee5555\nLLM_TIMEOUT=%s\n" % v, encoding="utf-8")
+                    try:
+                        llm_client.get_config()
+                        bad.append((v, "no-error"))
+                    except llm_client.LLMConfigError:
+                        bad.append((v, "LLMConfigError"))
+                check("llm_client: LLM_TIMEOUT<=0 / 非数字 → LLMConfigError",
+                      all(x[1] == "LLMConfigError" for x in bad), str(bad))
+                envf.write_text("DEEPSEEK_API_KEY=test-deepseek-key-eeee5555\nLLM_TIMEOUT=10\n", encoding="utf-8")
+                with patch.object(llm_client.urllib.request, "urlopen",
+                                  side_effect=http.client.IncompleteRead(b"partial")):
+                    try:
+                        llm_client.chat_json("sys", "user")
+                        wrapped = "no-error"
+                    except llm_client.LLMError as e:
+                        wrapped = "LLMError: %s" % e
+                    except Exception as e:  # noqa: BLE001
+                        wrapped = "OTHER %s" % type(e).__name__
+                check("llm_client: http.client.HTTPException 被包装为 LLMError",
+                      wrapped.startswith("LLMError"), wrapped[:120])
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+    src_ai = (ROOT / "tools" / "ai_draft.py").read_text(encoding="utf-8")
+    check("ai_draft: 查询不再多选未用列 verified_email",
+          "root_domain, verified_email" not in src_ai and "root_domain, email_status" in src_ai)
+
+
+def test_draft_payload_null_guards():
+    print("\n[M2+] 写接口显式 null 守卫 / 非字符串 400 / 空串仍被校验拦")
+    with tempfile.TemporaryDirectory(prefix="wb_null_") as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            jpath = out / "_outreach_drafts_20261221.json"
+            base = json.loads(jpath.read_text(encoding="utf-8"))
+            b840 = [x for x in base if x["candidate_id"] == 840][0]
+            with TestClient(wbapp.app) as client:
+                r = client.put("/api/drafts/583", json={"subject": None, "body": None, "hook_type": None,
+                                                       "sku_price_tag": None, "gate_tag": None})
+                check("PUT draft: 显式 null → 回落旧值 200",
+                      r.status_code == 200 and r.json().get("subject") == b840["subject"]
+                      and r.json().get("hook_type") == b840["hook_type"], r.text[:160])
+                e = [x for x in json.loads(jpath.read_text(encoding="utf-8")) if x["candidate_id"] == 840][0]
+                check("PUT draft: JSON 未写入字面量 'None'",
+                      all(str(e.get(k)) != "None" for k in ("subject", "body", "hook_type", "sku_price_tag", "gate_tag"))
+                      and e["subject"] == b840["subject"] and e["body"] == b840["body"]
+                      and e["sku_price_tag"] == b840["sku_price_tag"] and e["gate_tag"] == b840["gate_tag"],
+                      "gate_tag=%r" % e.get("gate_tag"))
+                bad = []
+                for k in ("subject", "body", "hook_type", "sku_price_tag", "gate_tag"):
+                    rb = client.put("/api/drafts/583", json={k: 123})
+                    bad.append((k, rb.status_code))
+                check("PUT draft: 非字符串字段 → 400", all(st == 400 for _, st in bad), str(bad))
+                rb2 = client.put("/api/drafts/583", json={"subject": ""})
+                check("PUT draft: 空串 subject 仍被校验拦（不被 or 吞掉）", rb2.status_code == 400, rb2.text[:100])
+            # repush 同一守卫
+            fake = FakeImapSession(drafts=[_old_840()])
+            with patch.object(wbmailbox, "ImapSession", lambda mailbox_id="default": fake), \
+                    TestClient(wbapp.app) as client:
+                r2 = client.post("/api/drafts/583/save-and-repush",
+                                 json={"subject": None, "body": None, "hook_type": None,
+                                       "sku_price_tag": None, "gate_tag": None})
+                check("repush: 显式 null → 回落旧值并 200", r2.status_code == 200, r2.text[:200])
+                check("repush: 推上去的 subject 是旧主题，不是 'None'",
+                      bool(fake.appended) and fake.appended[-1]["subject"] == b840["subject"],
+                      str(fake.appended[-1]["subject"]) if fake.appended else "no append")
+                e2 = [x for x in json.loads(jpath.read_text(encoding="utf-8")) if x["candidate_id"] == 840][0]
+                check("repush: JSON 字段无字面量 'None'",
+                      all(str(e2.get(k)) != "None" for k in ("subject", "body", "hook_type", "sku_price_tag", "gate_tag")),
+                      "gate_tag=%r" % e2.get("gate_tag"))
+                r3 = client.post("/api/drafts/583/save-and-repush", json={"gate_tag": 123})
+                check("repush: 非字符串字段 → 400 且未再 push",
+                      r3.status_code == 400 and len(fake.appended) == 1, "%s appended=%d" % (r3.status_code, len(fake.appended)))
+
+
+def test_draft_save_mtime_before_read():
+    print("\n[M2+] api_draft_save 先 stat 再读 JSON（读后文件被并发改写 → 409 不覆盖）")
+    with tempfile.TemporaryDirectory(prefix="wb_mt_") as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            jpath = out / "_outreach_drafts_20261221.json"
+            real_ctx = wbapp._draft_context
+
+            def racing_ctx(con, row):
+                ctx = real_ctx(con, row)
+                data = json.loads(jpath.read_text(encoding="utf-8"))
+                data.append({"candidate_id": 999999, "subject": "concurrent writer", "body": "x"})
+                jpath.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+                return ctx
+
+            with patch.object(wbapp, "_draft_context", racing_ctx), TestClient(wbapp.app) as client:
+                r = client.put("/api/drafts/583", json=valid_response(840))
+            check("api_draft_save: 读 JSON 后文件被并发改写 → 409 拒写", r.status_code == 409, r.text[:160])
+            jd_after = json.loads(jpath.read_text(encoding="utf-8"))
+            check("api_draft_save: 并发写入内容未被旧数据覆盖", any(x.get("candidate_id") == 999999 for x in jd_after))
+            seg = (ROOT / "workbench" / "app.py").read_text(encoding="utf-8").split("def api_draft_save")[1].split("@app.")[0]
+            check("api_draft_save: 源码顺序 stat 在 _draft_context 之前",
+                  seg.index("json_before = _mtime_ns") < seg.index("_draft_context(con, row)"))
+
+
+def test_mailbox_init_cleanup():
+    print("\n[M2+] mailbox: find_folder 初始化异常时不泄漏 IMAP 连接")
+    logged = []
+
+    class _FakeM:
+        def logout(self):
+            logged.append("logout")
+
+    with patch.object(wbmailbox, "load_env", lambda mailbox_id="default": {"MAIL_USER": "x"}), \
+            patch.object(wbmailbox.outreach_push, "imap_connect", lambda env: _FakeM()), \
+            patch.object(wbmailbox.outreach_push, "find_folder", side_effect=RuntimeError("模拟 LIST 失败")):
+        try:
+            wbmailbox.ImapSession()
+            raised = None
+        except RuntimeError as e:
+            raised = e
+    check("mailbox: find_folder 抛异常会向上抛", isinstance(raised, RuntimeError))
+    check("mailbox: 初始化异常时已 logout（不泄漏连接）", logged == ["logout"], str(logged))
+    logged2 = []
+
+    class _FakeM2:
+        def logout(self):
+            logged2.append("logout")
+
+    with patch.object(wbmailbox, "load_env", lambda mailbox_id="default": {"MAIL_USER": "x"}), \
+            patch.object(wbmailbox.outreach_push, "imap_connect", lambda env: _FakeM2()), \
+            patch.object(wbmailbox.outreach_push, "find_folder", lambda M, *a: None):
+        try:
+            wbmailbox.ImapSession()
+            raised2 = None
+        except wbmailbox.MailboxError as e:
+            raised2 = e
+    check("mailbox: 找不到草稿箱 → MailboxError 且已 logout",
+          isinstance(raised2, wbmailbox.MailboxError) and logged2 == ["logout"], str(logged2))
+
+
+def test_confirm_dialog_js():
+    """node 最小 DOM stub 行为测试：背板 / 右上关闭 / closeModal()（Esc）都 resolve(false)，按钮 resolve(true|false)。"""
+    print("\n[M3+] confirmDialog 行为（node stub DOM：非按钮关闭也必须 resolve(false)）")
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    seg = html[html.index("function openModal(opts) {"):html.index("  // ─────────── 导航 ───────────")]
+    harness = r"""
+function mkEl(tag) {
+  const el = { tag: tag, className: '', id: '', _html: '', children: [], handlers: {},
+    appendChild(c) { this.children.push(c); }, addEventListener(ev, fn) { this.handlers[ev] = fn; } };
+  Object.defineProperty(el, 'innerHTML', { get() { return this._html; },
+    set(v) { this._html = v; if (v === '') this.children = []; } });
+  return el;
+}
+const root = mkEl('div');
+const document = { querySelector(sel) { return sel === '#modal-root' ? root : null; }, createElement(tag) { return mkEl(tag); } };
+const $ = (sel) => document.querySelector(sel);
+const esc = (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+__CODE__
+const latestWrap = () => root.children[root.children.length - 1];
+const wait = () => new Promise((r) => setTimeout(r, 0));
+(async () => {
+  const out = [];
+  let got;
+  let w;
+  got = 'PENDING';
+  confirmDialog({ title: 't', html: '<p>x</p>' }).then((v) => { got = v; });
+  w = latestWrap();
+  w.handlers.click({ target: w });                       // 1) 背板
+  await wait();
+  out.push('backdrop=' + got);
+
+  got = 'PENDING';
+  confirmDialog({ title: 't', html: '' }).then((v) => { got = v; });
+  closeModal();                                          // 2) Esc / 其它路径调用 closeModal()
+  await wait();
+  out.push('closeModal=' + got);
+
+  got = 'PENDING';
+  confirmDialog({ title: 't', html: '' }).then((v) => { got = v; });
+  w = latestWrap();
+  w.handlers.click({ target: { getAttribute: (k) => (k === 'data-mclose' ? '1' : null) } });  // 3) 右上关闭
+  await wait();
+  out.push('mclose=' + got);
+
+  got = 'PENDING';
+  confirmDialog({ title: 't', html: '' }).then((v) => { got = v; });
+  w = latestWrap();
+  w.handlers.click({ target: { getAttribute: (k) => (k === 'data-mi' ? '0' : null) } });     // 4) 取消
+  await wait();
+  out.push('cancel=' + got);
+
+  got = 'PENDING';
+  confirmDialog({ title: 't', html: '' }).then((v) => { got = v; });
+  w = latestWrap();
+  w.handlers.click({ target: { getAttribute: (k) => (k === 'data-mi' ? '1' : null) } });     // 5) 确认
+  await wait();
+  out.push('confirm=' + got);
+
+  console.log(out.join(' '));
+})();
+"""
+    harness = harness.replace("__CODE__", seg)
+    tjs = Path(tempfile.gettempdir()) / "wb_confirm_dialog_test.js"
+    tjs.write_text(harness, encoding="utf-8")
+    nr = subprocess.run(["node", str(tjs)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    out = (nr.stdout or "").strip()
+    check("confirmDialog: 背板 / closeModal() / 右上关闭 → resolve(false)",
+          "backdrop=false" in out and "closeModal=false" in out and "mclose=false" in out, (out or nr.stderr or "")[:200])
+    check("confirmDialog: 取消 → false，确认 → true", "cancel=false" in out and "confirm=true" in out, out[:160])
+
+
+def test_frontend_guards():
+    print("\n[M3+ / P1-P2] 前端：feedback id 归一 / confirmDialog 关闭 resolve / seq 竞态守卫 / 清 QA / mode 空值")
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("前端 A0: saveFeedback 用 String(x.id) 比较并提交数字 id",
+          "const cid = String(rawCid);" in html and "find(x => String(x.id) === cid)" in html
+          and "candidate_id: c.id" in html)
+    check("前端 A1: closeModal(silent) 触发 modalDismiss，confirmDialog resolve(false)",
+          "let modalDismiss = null;" in html and "function closeModal(silent)" in html
+          and "silent !== true && modalDismiss" in html
+          and "resolve(false)" in html.split("function confirmDialog")[1][:1400])
+    check("前端 A1: 取消/确认按钮走 finish，避免 closeModal 抢先 resolve(false)",
+          "onClick: () => finish(false)" in html and "onClick: () => finish(true)" in html)
+    check("前端 A2: openCandidate 带 seq 守卫 + closeDrawer 作废在途回包",
+          "const seq = ++state.drawer.seq" in html and "if (seq !== state.drawer.seq) return;" in html
+          and "state.drawer.seq += 1;" in html)
+    check("前端 A3: runQA 带 qaSeq 守卫", "const seq = ++state.drafts.qaSeq" in html
+          and "if (seq !== state.drafts.qaSeq || state.drafts.currentId !== d.id) return;" in html)
+    check("前端 A4: runRewrite 带 rewriteSeq 守卫 + 稳定按钮文案",
+          "const seq = ++state.drafts.rewriteSeq" in html
+          and "if (seq !== state.drafts.rewriteSeq || state.drafts.currentId !== d.id) return;" in html
+          and "aiBtnIdleHtml" in html)
+    check("前端 A5: loadDraftsForDate 带 listSeq 守卫", "const seq = ++state.drafts.listSeq" in html
+          and "if (seq !== state.drafts.listSeq) return;" in html)
+    seg_sel = html.split("function selectDraft")[1].split("function editorPayload")[0]
+    check("前端 A3: selectDraft 立刻清空 QA 红绿灯 / 词数 / 改写预览并 bump 序号",
+          "state.drafts.qaSeq += 1;" in seg_sel and "state.drafts.rewriteSeq += 1;" in seg_sel
+          and "$('#qa-lights').innerHTML = '';" in seg_sel and "$('#qa-errors').innerHTML = '';" in seg_sel
+          and "$('#rewrite-box').innerHTML = '';" in seg_sel)
+    check("前端 P2: mode 空/非数字输入拒绝保存",
+          "const blanks = [];" in html and "Number.isFinite(Number(raw))" in html
+          and "if (form.blanks.length)" in html and "showErrorModal('保存策略失败'" in html)
+    check("前端 P2: preview 判空 (data.selected || [])",
+          "(data.selected || []).length" in html and "(data.selected || []).map(" in html)
+    check("前端 P2: 保存草稿与刷新列表失败分提示", "草稿已保存，但刷新列表失败：" in html)
+    js = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    tjs = Path(tempfile.gettempdir()) / "wb_index_check_tests.js"
+    tjs.write_text(js, encoding="utf-8")
+    nr = subprocess.run(["node", "--check", str(tjs)], capture_output=True, text=True)
+    check("前端: 内联 JS 语法通过 node --check", nr.returncode == 0, (nr.stderr or "")[:160])
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -1464,6 +1815,9 @@ def main():
                test_ai_rewrite_api, test_save_and_repush_success, test_repush_failure_keeps_old,
                test_mode_api, test_queue_api, test_feedback_api, test_write_endpoints_log_activity,
                test_drafts_has_local_edits, test_priority_override_and_name,
+               test_activity_streaming_since, test_llm_client_and_cleanups,
+               test_draft_payload_null_guards, test_draft_save_mtime_before_read,
+               test_mailbox_init_cleanup, test_confirm_dialog_js, test_frontend_guards,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
