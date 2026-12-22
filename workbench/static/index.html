@@ -261,6 +261,49 @@ select.input { padding-right: 6px; }
 .fb-table td { vertical-align: middle; }
 .fb-note { min-width: 150px; }
 
+
+/* ── v3.2：二级子标签 / 行动卡 / Touch 2 / 图谱 / 侧边抽屉 ── */
+.seg { display: inline-flex; gap: 2px; background: var(--bg-subtle); border: 1px solid var(--border-default); border-radius: 10px; padding: 3px; margin-bottom: 12px; }
+.seg-btn { border: 0; background: transparent; padding: 6px 14px; border-radius: 8px; font-size: 12.5px; color: var(--text-secondary); display: inline-flex; align-items: center; gap: 6px; }
+.seg-btn:hover { color: var(--text-primary); }
+.seg-btn.active { background: var(--bg-surface); color: var(--text-primary); font-weight: 600; box-shadow: 0 1px 2px rgba(15,23,42,.08); }
+.kpi.kpi-click { cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+.kpi.kpi-click:hover { border-color: var(--accent); box-shadow: 0 4px 14px rgba(37,99,235,.10); }
+.kpi-arrow { float: right; color: var(--text-muted); font-size: 12px; }
+.leads-table td { padding: 12px 10px; }
+.leads-table th { padding: 10px 10px; }
+.t2-layout { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 14px; align-items: start; }
+.t2-list { max-height: calc(100vh - 280px); }
+.t2-item { display: flex; flex-direction: column; gap: 3px; padding: 9px 10px; border-radius: 9px; border: 1px solid transparent; cursor: pointer; margin-bottom: 2px; }
+.t2-item:hover { background: var(--bg-subtle); }
+.t2-item.active { background: var(--accent-soft); border-color: #BFDBFE; }
+.t2-item .di-top { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; flex-wrap: wrap; }
+.t2-item .di-sub { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fold { border: 1px solid var(--border-default); border-radius: 10px; padding: 8px 12px; background: var(--bg-subtle); }
+.fold summary { cursor: pointer; font-size: 12px; color: var(--text-secondary); font-weight: 600; }
+.fold .rewrite-body { margin-top: 8px; max-height: 220px; }
+.angle-pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.graph-card { padding: 12px 14px; }
+.graph-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.graph-wrap { position: relative; height: calc(100vh - 250px); min-height: 520px; border: 1px solid var(--border-default); border-radius: 10px; background: #FBFDFF; overflow: hidden; cursor: grab; }
+.graph-wrap.dragging { cursor: grabbing; }
+#tree-graph { width: 100%; height: 100%; display: block; user-select: none; }
+.graph-legend { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; font-size: 11px; color: var(--text-secondary); padding: 8px 2px 0; }
+.graph-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: -1px; }
+.graph-legend i.dash { border: 1px dashed #94A3B8; background: #F1F5F9; }
+.gnode { cursor: pointer; }
+.gnode:hover .gcard { stroke-width: 2.2; }
+.gnode text { font-family: var(--font-sans); pointer-events: none; }
+.gtree-title { font-size: 13px; font-weight: 600; fill: var(--text-primary); }
+.gsub { font-size: 10.5px; fill: var(--text-secondary); }
+.groot-title { font-size: 14px; font-weight: 650; fill: #F8FAFC; }
+.groot-sub { font-size: 10.5px; fill: #CBD5E1; }
+.funnel-row { display: grid; grid-template-columns: 70px minmax(0, 1fr) 60px; gap: 10px; align-items: center; margin-bottom: 8px; font-size: 12px; }
+.funnel-bar { height: 12px; border-radius: 6px; background: var(--bg-subtle); overflow: hidden; }
+.funnel-bar > i { display: block; height: 100%; border-radius: 6px; background: var(--accent); }
+.drawer.wide-drawer { width: 640px; }
+.drawer .mode-grid { grid-template-columns: 1fr 1fr; }
+
 @media (max-width: 1180px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-2, .drafts-layout { grid-template-columns: 1fr; }
@@ -323,49 +366,54 @@ select.input { padding-right: 6px; }
 
   <!-- ═══════════ 1. 总控驾驶舱 ═══════════ -->
   <section class="tab active" id="view-overview">
-    <div class="kpi-grid" id="kpi-grid"></div>
-    <div class="card">
-      <div class="card-title"><span>今日行动建议 <span class="sub">plan.py 6 行</span></span>
-        <span class="row">
-          <button class="btn sm" id="btn-refresh-quota">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.7 2.6v2.9h-2.9"/></svg>
-            刷新实时额度
-          </button>
-          <button class="btn sm" id="btn-preview-card">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8 11.9 12.2 8 12.2 1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.8"/></svg>
-            预览明日出卡
-          </button>
-        </span>
-      </div>
-      <ol class="plan-list" id="plan-lines"></ol>
+    <div class="kpi-grid" id="overview-actions"></div>
+    <div class="seg" id="overview-subtabs">
+      <button class="seg-btn active" data-osub="today">今日行动与动态</button>
+      <button class="seg-btn" data-osub="quota">额度与 3 日报告</button>
     </div>
-
-    <div class="grid-2 mt12">
+    <div id="ov-pane-today">
       <div class="card">
-        <div class="card-title"><span>近 7 天 Reoon 额度余额</span><span class="sub" id="balance-sub"></span></div>
-        <div id="balance-chart"></div>
-        <div class="divider"></div>
-        <div class="card-title"><span>API Key 状态</span><span class="sub">仅显示尾号（脱敏）</span></div>
-        <div class="key-list" id="api-keys"></div>
+        <div class="card-title"><span>今日行动建议 <span class="sub">plan.py 6 行</span></span>
+          <span class="row">
+            <button class="btn sm" id="btn-preview-card">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8 11.9 12.2 8 12.2 1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.8"/></svg>
+              预览明日出卡
+            </button>
+          </span>
+        </div>
+        <ol class="plan-list" id="plan-lines"></ol>
       </div>
-      <div class="card">
-        <div class="card-title"><span>最新 3 日报告</span><span class="sub" id="report-name"></span></div>
-        <div class="report-md" id="report-content"></div>
+      <div class="card mt12">
+        <div class="card-title"><span>最近动态 <span class="sub">_activity.jsonl + 库内事件 · 按时间倒序</span></span>
+          <span class="pill-group" id="activity-filters">
+            <button class="pill active" data-afilter="all">全部</button>
+            <button class="pill" data-afilter="candidate">线索变更</button>
+            <button class="pill" data-afilter="draft">草稿与发信</button>
+            <button class="pill" data-afilter="config">策略配置</button>
+            <button class="pill" data-afilter="feedback">销售反馈</button>
+            <button class="pill" data-afilter="reply">回信退信</button>
+            <button class="pill" data-afilter="followup">二次跟进</button>
+          </span>
+        </div>
+        <div class="tl" id="activity-timeline"></div>
       </div>
     </div>
-
-    <div class="card mt12">
-      <div class="card-title"><span>最近动态 <span class="sub">_activity.jsonl + 库内事件 · 按时间倒序</span></span>
-        <span class="pill-group" id="activity-filters">
-          <button class="pill active" data-afilter="all">全部</button>
-          <button class="pill" data-afilter="candidate">线索变更</button>
-          <button class="pill" data-afilter="draft">草稿与发信</button>
-          <button class="pill" data-afilter="config">策略配置</button>
-          <button class="pill" data-afilter="feedback">销售反馈</button>
-          <button class="pill" data-afilter="reply">回信退信</button>
-        </span>
+    <div id="ov-pane-quota" class="hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>近 7 天 Reoon 额度余额</span>
+            <span class="row"><span class="sub" id="balance-sub"></span>
+              <button class="btn sm" id="btn-refresh-quota">刷新实时额度</button></span></div>
+          <div id="balance-chart"></div>
+          <div class="divider"></div>
+          <div class="card-title"><span>API Key 状态</span><span class="sub">仅显示尾号（脱敏）</span></div>
+          <div class="key-list" id="api-keys"></div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>最新 3 日报告</span><span class="sub" id="report-name"></span></div>
+          <div class="report-md" id="report-content"></div>
+        </div>
       </div>
-      <div class="tl" id="activity-timeline"></div>
     </div>
   </section>
 
@@ -398,11 +446,10 @@ select.input { padding-right: 6px; }
       </div>
     </div>
     <div class="card table-wrap">
-      <table class="table" id="lead-table">
+      <table class="table leads-table" id="lead-table">
         <thead>
           <tr>
-            <th>ID</th><th>公司</th><th>国家</th><th>节点</th><th>邮箱 / 验证</th>
-            <th>Bucket</th><th>状态</th><th>优先级</th><th>已发</th>
+            <th>优先级</th><th>公司与国家</th><th>邮箱与状态</th><th>树节点</th><th>阶段</th><th>详情</th>
           </tr>
         </thead>
         <tbody id="lead-tbody"></tbody>
@@ -417,6 +464,11 @@ select.input { padding-right: 6px; }
 
   <!-- ═══════════ 3. 开发信审稿台 ═══════════ -->
   <section class="tab" id="view-drafts">
+    <div class="seg" id="draft-subtabs">
+      <button class="seg-btn active" data-dsub="first">首封审稿</button>
+      <button class="seg-btn" data-dsub="t2">Touch 2 跟进 <span class="badge muted" id="t2-tab-badge">待跟进 0 · 冷却中 0</span></button>
+    </div>
+    <div id="dsub-first">
     <div class="toolbar">
       <div class="toolbar-row">
         <label class="field-inline">卡片日期
@@ -503,49 +555,204 @@ select.input { padding-right: 6px; }
         </div>
       </div>
     </div>
+
+    </div>
+    <div id="dsub-t2" class="hidden">
+      <div class="t2-layout">
+        <div>
+          <div class="card">
+            <div class="pill-group mb8" id="t2-filters">
+              <button class="pill active" data-t2filter="eligible">待跟进</button>
+              <button class="pill" data-t2filter="followups">已生成与已推</button>
+              <button class="pill" data-t2filter="upcoming">冷却中预览</button>
+              <button class="pill" data-t2filter="blocked">免打扰已拦</button>
+            </div>
+            <div class="muted mb8" id="t2-list-note"></div>
+            <div class="draft-list t2-list" id="t2-list"></div>
+          </div>
+        </div>
+        <div>
+          <div class="card" id="t2-detail-empty"><div class="empty">左侧选择一位待跟进客户，或先在「已生成与已推」里打开草稿</div></div>
+          <div id="t2-panel" class="hidden">
+            <div class="card" id="t2-parent"></div>
+            <div class="card mt12" id="t2-editor-card">
+              <div class="card-title"><span>Touch 2 轻跟进草稿 <span class="sub">5 类新筹码 · 去签名 ≤55 词 · 禁止改价 / 新 SKU</span></span><span class="sub" id="t2-status-tag"></span></div>
+              <div class="heading-sm">5 类新筹码角度</div>
+              <div class="row" id="t2-angles">
+                <button class="pill angle-pill" data-angle="step_cad">3D STEP 图纸</button>
+                <button class="pill angle-pill" data-angle="wire_custom">线长 / 端子定制</button>
+                <button class="pill angle-pill" data-angle="sample_spec">样机实测 / 规格</button>
+                <button class="pill angle-pill" data-angle="referral_nudge">轻转介</button>
+                <button class="pill angle-pill" data-angle="moq_restock">渠道 7 天混批</button>
+              </div>
+              <div class="row mt8">
+                <input class="input" id="t2-instruction" placeholder="可选补充指令，例如：强调 3D STEP 可直接进装配评审" style="flex:1;min-width:220px">
+                <button class="btn primary sm" id="t2-generate">DeepSeek 生成 / 重写</button>
+              </div>
+              <div class="field mt8">
+                <label for="t2-subject">Re: 主题</label>
+                <input class="input" id="t2-subject" maxlength="200">
+              </div>
+              <div class="field">
+                <label for="t2-body">正文（纯 ASCII · 落款 Best, / Suzhi Ou）</label>
+                <textarea class="input" id="t2-body" rows="10" spellcheck="false"></textarea>
+              </div>
+              <div class="row" style="justify-content:space-between">
+                <span class="mono" id="t2-words">0 / 55 词</span>
+                <span id="t2-qa-status"></span>
+              </div>
+              <div class="lights" id="t2-qa-lights"></div>
+              <ul class="err-list hidden" id="t2-qa-errors"></ul>
+              <div class="draft-actions">
+                <button class="btn" id="t2-save">保存草稿</button>
+                <button class="btn primary" id="t2-push">安全推入草稿箱</button>
+                <button class="btn ghost" id="t2-skip">跳过本条</button>
+                <span class="muted" id="t2-tag"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
 
   <!-- ═══════════ 4. 获客树 · 渠道 · 策略配置 ═══════════ -->
   <section class="tab" id="view-tree">
-    <div class="card">
-      <div class="card-title"><span>动态获客树 <span class="sub">来自 candidates + query_queue 节点（点击节点跳到线索池筛选）</span></span></div>
-      <div id="tree-groups"></div>
+    <div class="card graph-card">
+      <div class="graph-toolbar">
+        <div class="pill-group" id="graph-status-filter">
+          <button class="pill active" data-gstatus="all">全部</button>
+          <button class="pill" data-gstatus="core">高良率主力</button>
+          <button class="pill" data-gstatus="active">活跃现货</button>
+          <button class="pill" data-gstatus="stopped">已止损</button>
+          <button class="pill" data-gstatus="sandbox">活水沙盒</button>
+          <button class="pill" data-gstatus="pending_approval">待审批</button>
+        </div>
+        <span class="spacer"></span>
+        <span class="badge warn" id="living-water-badge" title="阶段 3 活水批次与审批入口（当前预留）">活水待审批（0）</span>
+        <button class="btn sm" id="btn-graph-fit">自适应居中</button>
+        <button class="btn sm" id="btn-open-strategy">策略设置</button>
+        <button class="btn sm" id="btn-open-library">词库与台账全表</button>
+      </div>
+      <div class="graph-wrap" id="graph-wrap">
+        <svg id="tree-graph" role="img" aria-label="获客树左到右分层节点连线知识图谱"></svg>
+      </div>
+      <div class="graph-legend" id="graph-legend"></div>
     </div>
+  </section>
+
+  <!-- ═══════════ 5. 销售反馈回填 ═══════════ -->
+  <section class="tab" id="view-feedback">
     <div class="card">
-      <div class="card-title"><span>现有渠道与方法全景 <span class="sub">tools/sources.json</span></span></div>
+      <div class="card-title"><span>待确认回信 / 退信 <span class="sub">IMAP 只读同步（readonly + BODY.PEEK）· 需人工确认后才入账 feedback / 标失效</span></span><span class="sub"><span id="reply-count"></span> · <span id="reply-sched"></span></span></div>
       <div class="table-wrap table-scroll">
-        <table class="table" id="sources-table">
-          <thead><tr><th>ID</th><th>名称</th><th>树</th><th>节点</th><th>优先级</th><th>预期</th><th>说明</th></tr></thead>
-          <tbody id="sources-tbody"></tbody>
+        <table class="table" id="reply-table">
+          <thead><tr><th>类型</th><th>客户</th><th>发件人</th><th>主题 / 摘要（前 200 字）</th><th>匹配方式</th><th>时间</th><th>操作</th></tr></thead>
+          <tbody id="reply-tbody"></tbody>
         </table>
       </div>
     </div>
+    <div class="seg" id="fb-subtabs">
+      <button class="seg-btn active" data-fsub="fill">客户反馈回填</button>
+      <button class="seg-btn" data-fsub="summary">归因统计</button>
+    </div>
+    <div id="fb-sub-summary" class="hidden">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>归因统计 · 按 tree_node_id</span><span class="sub">实发 / 回复 / 要样 / 成单</span></div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>tree_node_id</th><th class="num">实发</th><th class="num">回复</th><th class="num">要样</th><th class="num">成单</th><th class="num">回复率</th></tr></thead>
+            <tbody id="fb-sum-tree"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>归因统计 · 按 hook_type</span><span class="sub">按 draft_id 精确 join（旧行 fallback）</span></div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>hook_type</th><th class="num">实发</th><th class="num">回复</th><th class="num">要样</th><th class="num">成单</th><th class="num">回复率</th></tr></thead>
+            <tbody id="fb-sum-hook"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    </div>
+    <div id="fb-sub-fill">
     <div class="card">
-      <div class="card-title"><span>采集渠道台账 <span class="sub">channels 表</span></span><span class="sub" id="channels-count"></span></div>
+      <div class="card-title"><span>已出卡 / 已发信客户 <span class="sub">点选结果标签 + 备注后保存</span></span><span class="sub" id="fb-count"></span></div>
       <div class="table-wrap table-scroll">
-        <table class="table" id="channels-table">
-          <thead><tr><th>ID</th><th>名称</th><th>类型</th><th>方法</th><th>范围</th><th>状态</th><th>产出</th></tr></thead>
-          <tbody id="channels-tbody"></tbody>
+        <table class="table fb-table" id="fb-table">
+          <thead><tr><th>客户</th><th>tree_node_id</th><th>发信 / 邮箱</th><th>最近草稿</th><th>结果标签</th><th>备注</th><th></th></tr></thead>
+          <tbody id="fb-tbody"></tbody>
         </table>
       </div>
     </div>
-    <div class="card">
-      <div class="card-title"><span>策略与配额（tools/mode.json）</span>
-        <span class="row">
-          <label class="field-inline">当前策略
-            <select class="input" id="mode-active" style="min-width:110px"></select>
-          </label>
-          <button class="btn primary sm" id="btn-mode-save">保存策略</button>
-        </span>
-      </div>
-      <div class="mode-grid" id="mode-editor"></div>
-      <div class="muted mt8">保存前会校验结构与数值范围；写入前备份为 mode.json.bak 并原子替换（mtime 冲突会拒绝写入）。</div>
     </div>
-    <div class="card">
+  </section>
+</main>
+
+<!-- 线索背调抽屉 -->
+<div class="backdrop hidden" id="drawer-backdrop"></div>
+<aside class="drawer" id="candidate-drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <h2 id="drawer-title">线索详情</h2>
+      <div class="muted" id="drawer-sub"></div>
+    </div>
+    <button class="btn ghost sm" id="drawer-close">关闭</button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+  <div class="drawer-foot">
+    <button class="btn primary" id="drawer-save">保存修改</button>
+    <button class="btn danger" id="drawer-reject">判死（rejected）</button>
+    <button class="btn ghost" id="drawer-park">转关节电机（parked_qdd）</button>
+  </div>
+</aside>
+
+<!-- 策略设置抽屉（mode.json，从获客树页瘦身迁入） -->
+<aside class="drawer wide-drawer" id="strategy-drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <h2>策略设置</h2>
+      <div class="muted">tools/mode.json · 保存前校验结构与数值范围，写入前备份 .bak 并原子替换</div>
+    </div>
+    <button class="btn ghost sm side-close" data-close-side="1">关闭</button>
+  </div>
+  <div class="drawer-body">
+    <div class="row mb8">
+      <label class="field-inline">当前策略
+        <select class="input" id="mode-active" style="min-width:140px"></select>
+      </label>
+    </div>
+    <div class="mode-grid" id="mode-editor"></div>
+    <div class="muted mt8">保存前会校验结构与数值范围；写入前备份为 mode.json.bak 并原子替换（mtime 冲突会拒绝写入）。</div>
+  </div>
+  <div class="drawer-foot">
+    <button class="btn primary" id="btn-mode-save">保存策略</button>
+    <button class="btn ghost side-close" data-close-side="1">关闭</button>
+  </div>
+</aside>
+
+<!-- 词库与台账全表抽屉（query_queue / sources.json / channels） -->
+<aside class="drawer wide-drawer" id="library-drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <h2>词库与台账全表</h2>
+      <div class="muted">query_queue 查询词 · sources.json 渠道方法 · channels 采集台账</div>
+    </div>
+    <button class="btn ghost sm side-close" data-close-side="1">关闭</button>
+  </div>
+  <div class="drawer-body">
+    <div class="seg" id="library-subtabs">
+      <button class="seg-btn active" data-lsub="queue">查询词库</button>
+      <button class="seg-btn" data-lsub="sources">来源与台账</button>
+    </div>
+    <div id="lib-pane-queue">
       <div class="card-title"><span>查询词库（query_queue）</span><span class="sub" id="queue-count"></span></div>
       <div class="toolbar-row mb8">
-        <select class="input" id="q-node-filter" style="min-width:200px"></select>
-        <select class="input" id="q-status-filter" style="min-width:120px">
+        <select class="input" id="q-node-filter" style="min-width:180px"></select>
+        <select class="input" id="q-status-filter" style="min-width:110px">
           <option value="">全部状态</option>
           <option value="pending">pending</option>
           <option value="done">done</option>
@@ -569,66 +776,64 @@ select.input { padding-right: 6px; }
         </table>
       </div>
     </div>
-  </section>
-
-  <!-- ═══════════ 5. 销售反馈回填 ═══════════ -->
-  <section class="tab" id="view-feedback">
-    <div class="card">
-      <div class="card-title"><span>待确认回信 / 退信 <span class="sub">IMAP 只读同步（readonly + BODY.PEEK）· 需人工确认后才入账 feedback / 标失效</span></span><span class="sub"><span id="reply-count"></span> · <span id="reply-sched"></span></span></div>
+    <div id="lib-pane-sources" class="hidden">
+      <div class="card-title"><span>现有渠道与方法全景 <span class="sub">tools/sources.json</span></span></div>
       <div class="table-wrap table-scroll">
-        <table class="table" id="reply-table">
-          <thead><tr><th>类型</th><th>客户</th><th>发件人</th><th>主题 / 摘要（前 200 字）</th><th>匹配方式</th><th>时间</th><th>操作</th></tr></thead>
-          <tbody id="reply-tbody"></tbody>
+        <table class="table" id="sources-table">
+          <thead><tr><th>ID</th><th>名称</th><th>树</th><th>节点</th><th>优先级</th><th>预期</th><th>说明</th></tr></thead>
+          <tbody id="sources-tbody"></tbody>
+        </table>
+      </div>
+      <div class="divider"></div>
+      <div class="card-title"><span>采集渠道台账 <span class="sub">channels 表</span></span><span class="sub" id="channels-count"></span></div>
+      <div class="table-wrap table-scroll">
+        <table class="table" id="channels-table">
+          <thead><tr><th>ID</th><th>名称</th><th>类型</th><th>方法</th><th>范围</th><th>状态</th><th>产出</th></tr></thead>
+          <tbody id="channels-tbody"></tbody>
         </table>
       </div>
     </div>
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-title"><span>归因统计 · 按 tree_node_id</span><span class="sub">实发 / 回复 / 要样 / 成单</span></div>
-        <div class="table-wrap">
-          <table class="table">
-            <thead><tr><th>tree_node_id</th><th class="num">实发</th><th class="num">回复</th><th class="num">要样</th><th class="num">成单</th><th class="num">回复率</th></tr></thead>
-            <tbody id="fb-sum-tree"></tbody>
-          </table>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>归因统计 · 按 hook_type</span><span class="sub">按 draft_id 精确 join（旧行 fallback）</span></div>
-        <div class="table-wrap">
-          <table class="table">
-            <thead><tr><th>hook_type</th><th class="num">实发</th><th class="num">回复</th><th class="num">要样</th><th class="num">成单</th><th class="num">回复率</th></tr></thead>
-            <tbody id="fb-sum-hook"></tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-    <div class="card mt12">
-      <div class="card-title"><span>已出卡 / 已发信客户 <span class="sub">点选结果标签 + 备注后保存</span></span><span class="sub" id="fb-count"></span></div>
-      <div class="table-wrap table-scroll">
-        <table class="table fb-table" id="fb-table">
-          <thead><tr><th>客户</th><th>tree_node_id</th><th>发信 / 邮箱</th><th>最近草稿</th><th>结果标签</th><th>备注</th><th></th></tr></thead>
-          <tbody id="fb-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-  </section>
-</main>
+  </div>
+</aside>
 
-<!-- 线索背调抽屉 -->
-<div class="backdrop hidden" id="drawer-backdrop"></div>
-<aside class="drawer" id="candidate-drawer" aria-hidden="true">
+<!-- 节点溯源抽屉（漏斗 / 查询词 / 活水血缘） -->
+<aside class="drawer wide-drawer" id="node-drawer" aria-hidden="true">
   <div class="drawer-head">
     <div>
-      <h2 id="drawer-title">线索详情</h2>
-      <div class="muted" id="drawer-sub"></div>
+      <h2 id="node-drawer-title">节点溯源</h2>
+      <div class="muted" id="node-drawer-sub"></div>
     </div>
-    <button class="btn ghost sm" id="drawer-close">关闭</button>
+    <button class="btn ghost sm side-close" data-close-side="1">关闭</button>
   </div>
-  <div class="drawer-body" id="drawer-body"></div>
-  <div class="drawer-foot">
-    <button class="btn primary" id="drawer-save">保存修改</button>
-    <button class="btn danger" id="drawer-reject">判死（rejected）</button>
-    <button class="btn ghost" id="drawer-park">转关节电机（parked_qdd）</button>
+  <div class="drawer-body">
+    <div class="seg" id="node-drawer-tabs">
+      <button class="seg-btn active" data-ntab="funnel">节点漏斗</button>
+      <button class="seg-btn" data-ntab="queries">查询词明细</button>
+      <button class="seg-btn" data-ntab="living">活水血缘与溯源日志</button>
+    </div>
+    <div id="node-tab-funnel">
+      <div id="node-funnel"></div>
+      <div class="row mt12">
+        <button class="btn primary sm" id="btn-node-goleads">去线索池看该节点客户</button>
+      </div>
+    </div>
+    <div id="node-tab-queries" class="hidden">
+      <div class="table-wrap table-scroll">
+        <table class="table" id="node-query-table">
+          <thead><tr><th>ID</th><th>查询词</th><th>渠道</th><th>状态</th><th class="num">发现</th><th>操作</th></tr></thead>
+          <tbody id="node-query-tbody"></tbody>
+        </table>
+      </div>
+      <div class="heading-sm">就地新增该节点查询词</div>
+      <div class="row">
+        <select class="input" id="node-q-bucket" style="width:110px"><option value="terminal">terminal</option><option value="channel">channel</option></select>
+        <input class="input" id="node-q-text" placeholder="查询词（单条）" style="flex:1;min-width:200px">
+        <button class="btn primary sm" id="node-q-add">新增</button>
+      </div>
+    </div>
+    <div id="node-tab-living" class="hidden">
+      <div id="node-living"></div>
+    </div>
   </div>
 </aside>
 
@@ -650,14 +855,21 @@ select.input { padding-right: 6px; }
     tab: 'overview',
     overview: null,
     tree: null,
+    tg: null,
+    tgFilter: 'all',
+    graphView: { k: 1, tx: 0, ty: 0 },
     activityFilter: 'all',
     leads: { stage: 'all', tree_node_id: '', country: '', verify_status: '', q: '', page: 1, page_size: 25, total: 0, items: [], countries: [] },
-    drafts: { dates: [], card_date: '', list: [], currentId: null, qa: null, rewrite: null, qaSeq: 0, rewriteSeq: 0, listSeq: 0 },
+    drafts: { dates: [], card_date: '', list: [], currentId: null, qa: null, rewrite: null, qaSeq: 0, rewriteSeq: 0, listSeq: 0, subtab: 'first' },
+    t2: { filter: 'eligible', eligible: null, followups: null, selected: null, parent: null, followup: null, angle: '', qaSeq: 0, genSeq: 0, qaTimer: null },
     queue: { tree_node_id: '', status: '' },
     feedback: { data: null, picks: {}, notes: {} },
     replies: { items: [], counts: {} },
     drawer: { candidateId: null, data: null, seq: 0 },
-    mode: null
+    nodeDrawer: { nodeId: null, tab: 'funnel' },
+    sideDrawer: null,
+    mode: null,
+    _enterDraftSub: null
   };
 
   function toast(msg, kind) {
@@ -776,11 +988,11 @@ select.input { padding-right: 6px; }
 
   // ─────────── 导航 ───────────
   const TABS = {
-    overview: { title: '总控驾驶舱', sub: '毛坯 / 待验 / 现货水位 · 行动建议 · 额度消耗 · 最近动态', load: loadOverviewTab },
-    leads: { title: '线索与背调池', sub: '业务阶段筛选 · 动态节点 · 右侧 560px 背调抽屉', load: loadLeadsTab },
-    drafts: { title: '开发信审稿台', sub: '人工审稿 + 后端 5 项硬校验 + DeepSeek 重写预览 · 只推草稿箱', load: loadDraftsTab },
-    tree: { title: '获客树、渠道方法与策略配置', sub: '动态节点 · sources.json · mode.json · query_queue', load: loadTreeTab },
-    feedback: { title: '销售反馈回填', sub: '快捷状态标签 + 备注 · 按节点与 hook_type 归因', load: loadFeedbackTab }
+    overview: { title: '总控驾驶舱', sub: '4 张行动卡 · 今日行动与动态 / 额度与 3 日报告', load: loadOverviewTab },
+    leads: { title: '线索与背调池', sub: '业务阶段筛选 · 动态节点 · 右侧 560px 背调抽屉（含来源血缘）', load: loadLeadsTab },
+    drafts: { title: '开发信审稿台', sub: '首封审稿（原样） + Touch 2 二次轻跟进 · 只推草稿箱、不代发', load: loadDraftsTab },
+    tree: { title: '获客树、渠道方法与策略配置', sub: '左→右分层知识图谱 · 策略设置 / 词库与台账收进抽屉', load: loadTreeTab },
+    feedback: { title: '销售反馈回填', sub: '待确认回信 · 客户反馈回填 / 归因统计', load: loadFeedbackTab }
   };
 
   function showTab(tab) {
@@ -792,6 +1004,11 @@ select.input { padding-right: 6px; }
     $('#page-sub').textContent = TABS[tab].sub;
     if (location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);
     TABS[tab].load();
+  }
+
+  function goTab(tab) {
+    if (!TABS[tab]) return;
+    if (state.tab === tab) showTab(tab); else location.hash = tab;
   }
 
   // ─────────── 通用：树数据 ───────────
@@ -839,15 +1056,16 @@ select.input { padding-right: 6px; }
     if (!d) return;
     const wm = (d.mode && d.mode.cfg && d.mode.cfg.watermarks) || {};
     const q = d.quota || {};
-    $('#kpi-grid').innerHTML =
-      '<div class="kpi"><div class="kpi-label">毛坯池水位</div><div class="kpi-value">' + num(d.pools.raw) + '</div>' +
-      '<div class="kpi-sub">目标 ' + esc(wm.raw_low != null ? wm.raw_low : '-') + '–' + esc(wm.raw_high != null ? wm.raw_high : '-') + ' 家</div></div>' +
-      '<div class="kpi"><div class="kpi-label">待验池水位</div><div class="kpi-value">' + num(d.pools.verify) + '</div>' +
-      '<div class="kpi-sub">理论日容 ' + num(q.key_count) + '×20 · 每日回补</div></div>' +
-      '<div class="kpi"><div class="kpi-label">成品现货</div><div class="kpi-value">' + num(d.pools.inv_terminal) + ' <span class="kpi-unit">终端</span> / ' + num(d.pools.inv_channel) + ' <span class="kpi-unit">渠道</span></div>' +
-      '<div class="kpi-sub">catch_all 终端候补 ' + num(d.pools.catch_all_terminal) + ' 家</div></div>' +
-      '<div class="kpi"><div class="kpi-label">Reoon 实时额度</div><div class="kpi-value">' + num(q.daily) + ' <span class="kpi-unit">日额</span> / ' + num(q.instant) + ' <span class="kpi-unit">即时</span></div>' +
-      '<div class="kpi-sub">' + (q.ok ? '余额正常' : '余额查询失败') + ' · ' + (q.cached ? '60s 缓存' : '刚刚刷新') + ' · ' + esc(q.fetched_at || '') + '</div></div>';
+    const pools = d.pools || {};
+    $('#overview-actions').innerHTML =
+      '<div class="kpi kpi-click" data-go="drafts-first" title="点击进入首封审稿"><div class="kpi-label">待审首封 <span class="kpi-arrow">→</span></div>' +
+        '<div class="kpi-value">' + num(d.drafts_pending_review_count) + '</div><div class="kpi-sub">草稿箱待审 / 待销售确认发送</div></div>' +
+      '<div class="kpi kpi-click" data-go="drafts-t2" title="点击进入 Touch 2 跟进"><div class="kpi-label">待跟进 Touch 2 <span class="kpi-arrow">→</span></div>' +
+        '<div class="kpi-value">' + num(d.touch2_eligible_count) + '</div><div class="kpi-sub">冷却中 ' + num(d.touch2_upcoming_count) + ' 封尚未满 5 工作日</div></div>' +
+      '<div class="kpi kpi-click" data-go="feedback" title="点击进入销售反馈回填"><div class="kpi-label">待确认回信 <span class="kpi-arrow">→</span></div>' +
+        '<div class="kpi-value">' + num(d.replies_pending_count) + '</div><div class="kpi-sub">回信 / 转介 / OOO / 退信 · 人工确认才入账</div></div>' +
+      '<div class="kpi kpi-click" data-go="leads-terminal" title="点击看非鬼屋终端现货"><div class="kpi-label">非鬼屋终端现货 <span class="kpi-arrow">→</span></div>' +
+        '<div class="kpi-value">' + num(d.non_anim_terminal_stock) + '</div><div class="kpi-sub">已深背调可出卡 · 全部终端现货 ' + num(pools.inv_terminal) + ' 家</div></div>';
 
     $('#plan-lines').innerHTML = (d.plan || []).map(line => '<li>' + esc(line) + '</li>').join('');
 
@@ -952,9 +1170,10 @@ select.input { padding-right: 6px; }
     mode_updated: '策略配置', queue_added: '词库新增', queue_paused: '词库暂停', queue_deleted: '词库删除', feedback_added: '销售反馈',
     reply_replied: '新回信', reply_referral: '转介回信', reply_ooo: 'OOO 自动回复', reply_bounced: '退信',
     reply_sync: '回信同步', reply_confirmed: '回信入账', reply_ignored: '回信忽略',
-    reply_auto_sync: '自动同步', reply_auto_sync_failed: '自动同步失败'
+    reply_auto_sync: '自动同步', reply_auto_sync_failed: '自动同步失败',
+    followup_generated: 'Touch 2 生成', followup_edited: 'Touch 2 修改', followup_pushed: 'Touch 2 推草稿箱', followup_skipped: 'Touch 2 跳过'
   };
-  const GROUP_BADGE = { candidate: 'info', draft: 'ok', config: 'warn', feedback: 'muted', reply: 'info' };
+  const GROUP_BADGE = { candidate: 'info', draft: 'ok', config: 'warn', feedback: 'muted', reply: 'info', followup: 'warn' };
 
   async function loadActivity() {
     try {
@@ -1061,19 +1280,17 @@ select.input { padding-right: 6px; }
   function renderLeads() {
     const s = state.leads;
     const tbody = $('#lead-tbody');
-    if (!s.items.length) { tbody.innerHTML = '<tr><td colspan="9"><div class="empty">没有符合条件的线索</div></td></tr>'; }
+    if (!s.items.length) { tbody.innerHTML = '<tr><td colspan="6"><div class="empty">没有符合条件的线索</div></td></tr>'; }
     else {
       tbody.innerHTML = s.items.map(r =>
         '<tr class="clickable" data-cid="' + r.id + '">' +
-        '<td class="muted">' + r.id + '</td>' +
-        '<td><strong>' + esc(r.company || r.name || '—') + '</strong><div class="muted">' + esc(r.domain || '') + '</div></td>' +
-        '<td>' + esc(r.location || '—') + '</td>' +
-        '<td><span class="chip">' + esc(r.tree_node_id || '—') + '</span></td>' +
-        '<td>' + esc(r.verified_email || '—') + '<div><span class="badge ' + (['safe', 'valid', 'role_account'].includes(r.verify_status) ? 'ok' : (r.verify_status === 'catch_all' ? 'warn' : 'muted')) + '">' + esc(r.verify_status || '未验') + '</span></div></td>' +
-        '<td>' + esc(r.bucket || '—') + '</td>' +
-        '<td>' + esc(r.status || '—') + '</td>' +
         '<td>' + prioBadge(r.priority, r.prio_override) + machineScore(r) + '</td>' +
-        '<td>' + esc(r.sent_on || '—') + '</td></tr>').join('');
+        '<td><strong>' + esc(r.company || r.name || '—') + '</strong><div class="muted">' + esc(r.location || '—') + ' · ' + esc(r.domain || '') + '</div></td>' +
+        '<td>' + esc(r.verified_email || '—') + '<div><span class="badge ' + (['safe', 'valid', 'role_account'].includes(r.verify_status) ? 'ok' : (r.verify_status === 'catch_all' ? 'warn' : 'muted')) + '">' + esc(r.verify_status || '未验') + '</span>' +
+          (r.sent_on ? ' <span class="badge info">已发 ' + esc(r.sent_on) + '</span>' : '') + '</div></td>' +
+        '<td><span class="chip">' + esc(r.tree_node_id || '—') + '</span></td>' +
+        '<td>' + esc(r.bucket || '—') + '<div class="muted">' + esc(r.status || '—') + '</div></td>' +
+        '<td><button class="btn sm lead-detail" data-cid="' + r.id + '">详情</button></td></tr>').join('');
     }
     const pages = Math.max(1, Math.ceil(s.total / s.page_size));
     $('#lead-page-info').textContent = '共 ' + s.total + ' 条 · 第 ' + s.page + ' / ' + pages + ' 页';
@@ -1101,6 +1318,7 @@ select.input { padding-right: 6px; }
   }
 
   async function openCandidate(id) {
+    openSideDrawer(null);
     state.drawer.candidateId = id;
     const seq = ++state.drawer.seq;       // 递增序号：只认最后一次点击的回包
     $('#candidate-drawer').classList.add('open');
@@ -1142,7 +1360,9 @@ select.input { padding-right: 6px; }
       '<span class="chip">email_status <b>' + esc(c.email_status || '—') + '</b></span>' +
       '<span class="chip">sent_on <b>' + esc(c.sent_on || '—') + '</b></span>' +
       '<span class="chip">delivered_on <b>' + esc(c.delivered_on || '—') + '</b></span>' +
-      '</div><div class="two-col mb8">' +
+      '</div>' +
+      '<div class="row mb8"><span class="chip">来源血缘 <b>' + esc(c.tree_node_id || '未分节点') + ' · ' + esc(c.source || '—') + '</b></span>' +
+      '<span class="chip">活水批次 <b>预留（阶段 3）</b></span></div><div class="two-col mb8">' +
       '<div class="field"><label>bucket</label><select class="input" data-cfield="bucket">' + selectOptions(['terminal', 'channel_parked', 'unknown', 'hard_reject'], c.bucket || '') + '</select></div>' +
       '<div class="field"><label>status</label><select class="input" data-cfield="status">' + selectOptions(['new', 'enriched', 'delivered', 'rejected', 'parked_qdd', 'channel_parked'], c.status || '') + '</select></div>' +
       '</div>';
@@ -1190,6 +1410,9 @@ select.input { padding-right: 6px; }
 
   // ═════════════════════════ 3. 开发信审稿台 ═════════════════════════
   async function loadDraftsTab() {
+    const wantSub = state._enterDraftSub || state.drafts.subtab || 'first';
+    state._enterDraftSub = null;
+    showDraftsSub(wantSub);
     try {
       const data = await api('/api/drafts');
       state.drafts.dates = data.dates || [];
@@ -1525,29 +1748,526 @@ select.input { padding-right: 6px; }
     finally { btn.disabled = false; }
   }
 
+  // ─── Touch 2 二次轻跟进（v3.2 阶段 2：纯前端接入，不改首封审稿区逻辑） ───
+  const T2_ANGLE_LABELS = { step_cad: '3D STEP 图纸', wire_custom: '线长 / 端子定制', sample_spec: '样机实测 / 规格', referral_nudge: '轻转介', moq_restock: '渠道 7 天混批' };
+  const T2_STATUS_META = { draft: { label: '草稿', cls: 'info' }, pushed: { label: '已推草稿箱', cls: 'ok' }, sent: { label: '已发', cls: 'ok' }, skipped: { label: '已跳过', cls: 'muted' } };
+  const T2_BLOCK_LABELS = {
+    'reply_event:replied': '已有回信', 'reply_event:referral': '已有转介回信', 'reply_event:bounced': '硬退信',
+    feedback: '已有销售反馈', 'unsubscribe:email': '邮箱在退订黑名单', 'unsubscribe:domain': '域名在退订黑名单',
+    'verify_status:invalid': '邮箱验证 invalid', 'verify_status:spamtrap': '邮箱 spamtrap',
+    'candidate_status:rejected': '线索已判死 rejected', 'candidate_status:parked_qdd': '已转关节电机储备',
+    'followup_status:pushed': '已有跟进已推草稿箱', 'followup_status:sent': '已有跟进已发', 'followup_status:skipped': '已有跟进已跳过',
+    out_of_window: '超出 30 天窗口', not_sent: '首封缺真实发信 ID / sent_at', sent_at_unparseable: 'sent_at 无法解析'
+  };
+
+  function showDraftsSub(sub) {
+    const s = (sub === 't2') ? 't2' : 'first';
+    state.drafts.subtab = s;
+    $$('#draft-subtabs .seg-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-dsub') === s));
+    const first = $('#dsub-first'); const t2 = $('#dsub-t2');
+    if (first) first.classList.toggle('hidden', s !== 'first');
+    if (t2) t2.classList.toggle('hidden', s !== 't2');
+    if (s === 't2') loadT2(true).catch(e => toast('Touch 2 加载失败：' + e.message, 'err'));
+  }
+
+  async function loadT2(force) {
+    if (force || !state.t2.eligible) state.t2.eligible = await api('/api/followups/eligible');
+    if (force || !state.t2.followups) state.t2.followups = await api('/api/followups?status=all');
+    const el = state.t2.eligible || {};
+    const badge = $('#t2-tab-badge');
+    if (badge) badge.textContent = '待跟进 ' + num(el.eligible_count) + ' · 冷却中 ' + num(el.upcoming);
+    renderT2List();
+    if (state.t2.selected) {
+      if (state.t2.selected.kind === 'followup') {
+        const fu = ((state.t2.followups && state.t2.followups.items) || []).find(f => f.id === state.t2.selected.id);
+        if (fu) { state.t2.followup = fu; renderT2Panel(); }
+      } else {
+        const list = state.t2.selected.kind === 'eligible' ? (el.eligible || []) : (el.upcoming_items || []);
+        const it = list.find(x => x.parent_draft_id === state.t2.selected.parentId);
+        if (it && it.existing_followup_id) {
+          const fu = ((state.t2.followups && state.t2.followups.items) || []).find(f => f.id === it.existing_followup_id);
+          if (fu) { state.t2.followup = fu; state.t2.angle = fu.angle || state.t2.angle; renderT2Panel(); }
+        }
+      }
+    }
+  }
+
+  function renderT2List() {
+    const box = $('#t2-list'); if (!box) return;
+    const flt = state.t2.filter; const el = state.t2.eligible || {}; const fus = (state.t2.followups && state.t2.followups.items) || [];
+    let html = ''; let note = '';
+    const cur = state.t2.selected || {};
+    if (flt === 'eligible') {
+      const items = el.eligible || [];
+      note = '满 5 工作日 · 通过免打扰硬锁 · 可生成 Touch 2 草稿（' + items.length + ' 条）';
+      html = items.map(n => {
+        const ex = n.existing_followup_id ? (fus.find(f => f.id === n.existing_followup_id) || null) : null;
+        const st = ex ? (T2_STATUS_META[ex.status] || { label: ex.status, cls: 'muted' }) : null;
+        return '<div class="t2-item' + (cur.kind === 'eligible' && cur.parentId === n.parent_draft_id ? ' active' : '') + '" data-t2kind="eligible" data-t2id="' + n.parent_draft_id + '">' +
+          '<div class="di-top">' + esc(n.company || ('#' + n.candidate_id)) + (n.had_ooo ? ' <span class="badge warn">曾收 OOO</span>' : '') +
+          (st ? ' <span class="badge ' + st.cls + '">' + esc(st.label) + '</span>' : ' <span class="badge muted">未生成</span>') + '</div>' +
+          '<div class="di-sub">' + esc(n.country || '—') + ' · ' + esc(n.recipient_email || '') + '</div>' +
+          '<div class="di-sub">首封已发 ' + num(n.biz_days) + ' 个工作日 · 推荐 ' + esc(T2_ANGLE_LABELS[n.recommended_angle] || n.recommended_angle) + '</div></div>';
+      }).join('') || '<div class="empty">暂无待跟进客户</div>';
+    } else if (flt === 'followups') {
+      note = '已生成 / 已推 / 已发 / 已跳过（' + fus.length + ' 条）';
+      html = fus.map(f => {
+        const st = T2_STATUS_META[f.status] || { label: f.status, cls: 'muted' };
+        return '<div class="t2-item' + (cur.kind === 'followup' && cur.id === f.id ? ' active' : '') + '" data-t2kind="followup" data-t2id="' + f.id + '">' +
+          '<div class="di-top">' + esc(f.company || ('#' + f.candidate_id)) + ' <span class="badge ' + st.cls + '">' + esc(st.label) + '</span></div>' +
+          '<div class="di-sub">' + esc(T2_ANGLE_LABELS[f.angle] || f.angle || '') + ' · ' + esc(f.subject || '') + '</div>' +
+          '<div class="di-sub">' + esc(f.recipient_email || '') + (f.qa_passed ? ' · QA✓' : ' · QA未过') + '</div></div>';
+      }).join('') || '<div class="empty">还没有生成过 Touch 2 草稿</div>';
+    } else if (flt === 'upcoming') {
+      const ups = el.upcoming_items || [];
+      note = '尚未满 5 个工作日 / OOO 顺延未到期（' + num(el.upcoming) + ' 封，仅预览）';
+      html = ups.map(n => {
+        const wt = n.wait_reason === 'ooo_gate' ? ('OOO 顺延至 ' + (n.ooo_gate_date || '—')) : ('还差 ' + num(n.biz_days_left) + ' 个工作日');
+        return '<div class="t2-item' + (cur.kind === 'upcoming' && cur.parentId === n.parent_draft_id ? ' active' : '') + '" data-t2kind="upcoming" data-t2id="' + n.parent_draft_id + '">' +
+          '<div class="di-top">' + esc(n.company || ('#' + n.candidate_id)) + (n.had_ooo ? ' <span class="badge warn">曾收 OOO</span>' : '') + '</div>' +
+          '<div class="di-sub">' + esc(n.recipient_email || '') + '</div><div class="di-sub">已发 ' + num(n.biz_days) + ' 工作日 · ' + esc(wt) + '</div></div>';
+      }).join('') || '<div class="empty">暂无冷却中客户</div>';
+    } else {
+      const bs = el.blocked_summary || {}; const keys = Object.keys(bs);
+      note = '命中免打扰硬锁（任一即屏蔽）· 共 ' + keys.reduce((a, k) => a + num(bs[k]), 0) + ' 条';
+      html = keys.length ? keys.map(k =>
+        '<div class="t2-item"><div class="di-top">' + esc(T2_BLOCK_LABELS[k] || k) + ' <span class="badge muted">' + esc(bs[k]) + '</span></div>' +
+        '<div class="di-sub mono">' + esc(k) + '</div></div>').join('') : '<div class="empty">暂无被拦截记录</div>';
+    }
+    if ($('#t2-list-note')) $('#t2-list-note').textContent = note;
+    box.innerHTML = html;
+  }
+
+  function selectT2(kind, id) {
+    const el = state.t2.eligible || {}; const fus = (state.t2.followups && state.t2.followups.items) || [];
+    let fu = null; let parent = null;
+    if (kind === 'eligible' || kind === 'upcoming') {
+      const item = (kind === 'eligible' ? (el.eligible || []) : (el.upcoming_items || [])).find(x => x.parent_draft_id === id);
+      if (!item) return;
+      fu = item.existing_followup_id ? (fus.find(f => f.id === item.existing_followup_id) || null) : null;
+      parent = {
+        parent_draft_id: item.parent_draft_id, company: item.company, country: item.country,
+        recipient_email: item.recipient_email, subject: item.subject, sent_at: item.sent_at,
+        sent_message_id: item.sent_message_id || '', parent_body: item.parent_body || '',
+        biz_days: item.biz_days, had_ooo: item.had_ooo, ooo_gate_date: item.ooo_gate_date,
+        recommended_angle: item.recommended_angle, wait_reason: item.wait_reason, biz_days_left: item.biz_days_left
+      };
+    } else {
+      fu = fus.find(f => f.id === id) || null;
+      if (!fu) return;
+      parent = {
+        parent_draft_id: fu.parent_draft_id, company: fu.company, country: '',
+        recipient_email: fu.recipient_email, subject: fu.parent_subject || '', sent_at: fu.parent_sent_at || '',
+        sent_message_id: fu.parent_sent_message_id || fu.in_reply_to_message_id || '', parent_body: fu.parent_body || '',
+        biz_days: null, had_ooo: false, recommended_angle: fu.angle
+      };
+    }
+    state.t2.selected = { kind: kind, id: id, parentId: parent.parent_draft_id };
+    state.t2.parent = parent;
+    state.t2.followup = fu || null;
+    state.t2.angle = (fu && fu.angle) || parent.recommended_angle || 'step_cad';
+    state.t2.qaSeq += 1;
+    renderT2List();
+    renderT2Panel();
+  }
+
+  function renderT2Panel() {
+    const p = state.t2.parent; if (!p || !$('#t2-panel')) return;
+    $('#t2-detail-empty').classList.add('hidden');
+    $('#t2-panel').classList.remove('hidden');
+    const uuidOk = !!(p.sent_message_id || '').trim();
+    const daysTxt = p.biz_days == null ? '' : ('首封已发 ' + num(p.biz_days) + ' 个工作日');
+    const oooTxt = p.had_ooo ? ('曾收 OOO' + (p.ooo_gate_date ? '（顺延至 ' + p.ooo_gate_date + '）' : '')) : '';
+    $('#t2-parent').innerHTML =
+      '<div class="card-title"><span>首封摘要 <span class="sub">' + esc(p.company || '') + ' · ' + esc(p.country || '') + ' · ' + esc(p.recipient_email || '') + '</span></span>' +
+      '<span class="row">' + (daysTxt ? '<span class="badge info">' + esc(daysTxt) + '</span>' : '') +
+      (p.had_ooo ? '<span class="badge warn">' + esc(oooTxt) + '</span>' : '') +
+      (uuidOk ? '<span class="badge ok">UUID 锚定 ✓</span>' : '<span class="badge err">缺 UUID 锚定</span>') + '</span></div>' +
+      '<div class="ctx-item"><b>首封主题：</b>' + esc(p.subject || '—') + '</div>' +
+      '<div class="ctx-item"><b>发信时间：</b>' + esc(p.sent_at || '—') + ' · <b>In-Reply-To 锚定：</b><span class="mono">' + esc(p.sent_message_id || '—') + '</span></div>' +
+      '<details class="fold mt8"><summary>展开首封正文</summary><div class="rewrite-body">' + esc(p.parent_body || '（无正文）') + '</div></details>';
+    const fu = state.t2.followup;
+    const st = fu ? (T2_STATUS_META[fu.status] || { label: fu.status, cls: 'muted' }) : null;
+    $('#t2-status-tag').innerHTML = fu ? ('<span class="badge ' + st.cls + '">' + esc(st.label) + '</span>') : '<span class="badge muted">未生成</span>';
+    $$('#t2-angles .angle-pill').forEach(b => b.classList.toggle('active', b.getAttribute('data-angle') === state.t2.angle));
+    const editable = !fu ? false : fu.status === 'draft';
+    $('#t2-subject').value = fu ? (fu.subject || '') : '';
+    $('#t2-body').value = fu ? (fu.body || '') : '';
+    $('#t2-subject').disabled = !editable;
+    $('#t2-body').disabled = !editable;
+    $('#t2-save').disabled = !editable;
+    $('#t2-push').disabled = !editable;
+    $('#t2-skip').disabled = !editable;
+    const canGen = (state.t2.selected && state.t2.selected.kind === 'eligible') || (fu && fu.status === 'draft');
+    $('#t2-generate').disabled = !canGen;
+    $('#t2-instruction').disabled = !canGen;
+    $('#t2-generate').textContent = fu ? 'DeepSeek 重写' : 'DeepSeek 生成';
+    $('#t2-tag').textContent = fu ? ('#' + fu.id + ' · QA ' + (fu.qa_passed ? '通过' : '未通过') + (fu.imap_pushed_on ? ' · 推箱 ' + fu.imap_pushed_on : '')) : (p.wait_reason ? '尚未满足 5 工作日 / OOO 顺延，仅预览' : '选好角度后点 DeepSeek 生成，只落 draft 预览');
+    updateT2Words();
+    renderT2QA(fu ? { qa_passed: !!fu.qa_passed, qa_errors: fu.qa_errors || [] } : { qa_passed: null, qa_errors: [] });
+  }
+
+  function t2Content(body) {
+    return String(body || '').replace(/\r\n/g, '\n').replace(/\s*Best,\s*\n?\s*Suzhi Ou\s*$/i, '').trim();
+  }
+  function t2WordCount() {
+    const t = t2Content($('#t2-body').value);
+    return t ? t.split(/\s+/).filter(Boolean).length : 0;
+  }
+  function updateT2Words() {
+    const el = $('#t2-words'); if (!el) return;
+    const n = t2WordCount();
+    el.textContent = n + ' / 55 词';
+    el.style.color = n > 55 ? 'var(--err-text)' : '';
+  }
+  function renderT2QA(res) {
+    const lights = $('#t2-qa-lights'); const errBox = $('#t2-qa-errors'); const status = $('#t2-qa-status');
+    if (!lights) return;
+    if (!res || res.qa_passed === null) { lights.innerHTML = ''; errBox.classList.add('hidden'); errBox.innerHTML = ''; status.innerHTML = ''; return; }
+    const errs = res.qa_errors || [];
+    const wBad = errs.some(e => String(e).indexOf('词数') >= 0);
+    const cBad = errs.some(e => /空话|SKU|改价/.test(String(e)));
+    const fBad = errs.some(e => /ASCII|外链|问号|Re:|署名|主题/.test(String(e)));
+    lights.innerHTML = [{ l: '词数 ≤55', b: wBad }, { l: '禁空话 / 禁新SKU / 禁改价', b: cBad }, { l: 'ASCII / 问号 / Re: / 署名', b: fBad }]
+      .map(x => '<span class="light ' + (x.b ? 'bad' : 'ok') + '"><span class="light-dot ' + (x.b ? 'err' : 'ok') + '"></span>' + x.l + '</span>').join('');
+    status.innerHTML = res.qa_passed ? '<span class="badge ok">QA 通过</span>' : '<span class="badge err">QA 未通过（' + errs.length + ' 条）</span>';
+    if (errs.length) { errBox.classList.remove('hidden'); errBox.innerHTML = errs.map(e => '<li>' + esc(e) + '</li>').join(''); }
+    else { errBox.classList.add('hidden'); errBox.innerHTML = ''; }
+  }
+  function scheduleT2QA() {
+    clearTimeout(state.t2.qaTimer);
+    state.t2.qaTimer = setTimeout(runT2QA, 320);
+  }
+  async function runT2QA() {
+    const fu = state.t2.followup; if (!fu || fu.status !== 'draft') return;
+    const seq = ++state.t2.qaSeq;
+    try {
+      const res = await api('/api/followups/' + fu.id + '/qa', { method: 'POST', body: { subject: $('#t2-subject').value, body: $('#t2-body').value } });
+      if (seq !== state.t2.qaSeq || !state.t2.followup || state.t2.followup.id !== fu.id) return;
+      renderT2QA(res);
+    } catch (e) { /* 实时校验失败不打扰，保存时再报错 */ }
+  }
+
+  async function t2Generate() {
+    const p = state.t2.parent; if (!p) return;
+    const btn = $('#t2-generate'); const idle = btn.textContent; btn.disabled = true; btn.textContent = '生成中…';
+    const seq = ++state.t2.genSeq;
+    try {
+      const res = await api('/api/followups/generate', { method: 'POST', body: { parent_draft_id: p.parent_draft_id, angle: state.t2.angle, instruction: $('#t2-instruction').value.trim() } });
+      if (seq !== state.t2.genSeq) return;
+      toast('已生成 Touch 2 草稿（attempts=' + esc(res.attempts) + '，QA ' + (res.qa_passed ? '通过' : '未通过') + '）', res.qa_passed ? 'ok' : 'warn');
+      await loadT2(true);
+      let fu = ((state.t2.followups && state.t2.followups.items) || []).find(x => x.id === res.id) || res;
+      state.t2.followup = fu;
+      const list = (state.t2.eligible && state.t2.eligible.eligible) || [];
+      const it = list.find(x => x.parent_draft_id === p.parent_draft_id);
+      if (it) { it.existing_followup_id = fu.id; it.existing_followup_status = fu.status; }
+      state.t2.angle = fu.angle || state.t2.angle;
+      renderT2List(); renderT2Panel();
+    } catch (e) { showErrorModal('Touch 2 生成失败', e); }
+    finally { btn.disabled = false; btn.textContent = state.t2.followup ? 'DeepSeek 重写' : 'DeepSeek 生成'; }
+  }
+
+  async function t2Save() {
+    const fu = state.t2.followup; if (!fu || fu.status !== 'draft') return;
+    const btn = $('#t2-save'); btn.disabled = true;
+    try {
+      const res = await api('/api/followups/' + fu.id, { method: 'PUT', body: { subject: $('#t2-subject').value, body: $('#t2-body').value } });
+      toast('Touch 2 草稿已保存' + (res.qa_passed ? ' · QA 通过' : ' · QA 未通过'), res.qa_passed ? 'ok' : 'warn');
+      await loadT2(true);
+      state.t2.followup = ((state.t2.followups && state.t2.followups.items) || []).find(x => x.id === fu.id) || res;
+      renderT2List(); renderT2Panel();
+    } catch (e) { showErrorModal('保存 Touch 2 草稿失败', e); }
+    finally { btn.disabled = false; }
+  }
+
+  async function t2Push() {
+    const fu = state.t2.followup; if (!fu || fu.status !== 'draft') return;
+    const p = state.t2.parent || {};
+    const ok = await confirmDialog({
+      title: '安全推入草稿箱（Touch 2）？',
+      html: '<p>只推草稿箱，<strong>不直接发送</strong>；最终发送仍需人工在企业邮箱客户端确认。</p>' +
+        '<p>顺序：后端二次复查免打扰锁 + 实时 QA → backup_db(before-touch2-push) → 同线程 APPEND（In-Reply-To / References 锚定首封）→ 按新 Message-ID 读回确认 → 删同收件人同 Re: 主题旧草稿 → 写审计。</p>' +
+        '<p><strong>' + esc(p.company || fu.company || ('#' + fu.candidate_id)) + '</strong> · ' + esc(fu.recipient_email || '') + '</p>' +
+        '<p class="muted">绝不误删首封草稿；请避开 07:00 / 08:15 / 13:00 定时任务窗口；任何一步失败都不会先删旧草稿。</p>',
+      confirmText: '确认推入草稿箱'
+    });
+    if (!ok) return;
+    const btn = $('#t2-push'); btn.disabled = true;
+    try {
+      const res = await api('/api/followups/' + fu.id + '/push', { method: 'POST' });
+      toast('Touch 2 已推入草稿箱并读回确认；删除旧 Re: 草稿 ' + ((res.old_drafts_deleted || []).length) + ' 封');
+      if (res.warning) openModal({ title: '推箱完成 · 需人工清理', body: '<p>' + esc(res.warning) + '</p>', actions: [{ label: '知道了', cls: 'primary', onClick: closeModal }] });
+      await loadT2(true);
+      state.t2.followup = ((state.t2.followups && state.t2.followups.items) || []).find(x => x.id === fu.id) || null;
+      renderT2List(); renderT2Panel();
+    } catch (e) { showErrorModal('Touch 2 推箱失败', e); try { await loadT2(true); } catch (e2) {} }
+    finally { btn.disabled = false; }
+  }
+
+  function t2Skip() {
+    const fu = state.t2.followup; if (!fu || fu.status !== 'draft') return;
+    openModal({
+      title: '跳过这条 Touch 2 跟进？',
+      body: '<p>状态将置为 <strong>skipped</strong>，之后该首封草稿不再进入 Touch 2。</p>' +
+        '<div class="field"><label for="t2-skip-reason">跳过原因（可选）</label><input class="input" id="t2-skip-reason" maxlength="200" placeholder="如：客户已口头表示暂不需要 / 时机不对"></div>',
+      actions: [
+        { label: '取消', onClick: closeModal },
+        { label: '确认跳过', cls: 'danger', onClick: async () => {
+            const reason = (($('#t2-skip-reason') || {}).value || '').trim();
+            closeModal(true);
+            try {
+              await api('/api/followups/' + fu.id + '/skip', { method: 'POST', body: { reason: reason } });
+              toast('已跳过该条 Touch 2 跟进');
+              await loadT2(true);
+              state.t2.followup = ((state.t2.followups && state.t2.followups.items) || []).find(x => x.id === fu.id) || null;
+              renderT2List(); renderT2Panel();
+            } catch (e) { showErrorModal('跳过失败', e); }
+          } }
+      ]
+    });
+  }
+
   // ═════════════════════════ 4. 获客树 · 渠道 · 策略 ═════════════════════════
   async function loadTreeTab() {
     try {
       const tree = await ensureTree(true);
-      renderTreeGroups(tree);
-      renderSources(tree);
       fillNodeSelect($('#q-node-filter'), true, '全部节点');
       fillNodeSelect($('#q-add-node'), false, '');
+      renderSources(tree);
       await loadMode();
       await loadQueue();
-    } catch (e) { toast('配置页加载失败：' + e.message, 'err'); }
+      state.graphView = { k: 1, tx: 0, ty: 0 };
+      await loadTreeGraph();
+    } catch (e) { toast('知识图谱加载失败：' + e.message, 'err'); }
   }
 
-  function renderTreeGroups(tree) {
-    const box = $('#tree-groups');
-    if (!tree.groups.length) { box.innerHTML = '<div class="empty">暂无节点数据</div>'; return; }
-    box.innerHTML = tree.groups.map(g =>
-      '<div class="heading-sm">' + esc(g.label) + ' <span class="muted">' + esc(g.prefix) + '/* · ' + g.node_count + ' 个节点</span></div>' +
-      '<div class="table-wrap mb8"><table class="table"><thead><tr><th>节点</th><th class="num">总数</th><th class="num">现货</th><th class="num">已发</th><th class="num">待跑词</th><th class="num">回复</th><th class="num">回复率</th></tr></thead><tbody>' +
-      g.nodes.map(n => '<tr class="clickable" data-tnode="' + esc(n.tree_node_id) + '"><td><strong>' + esc(n.label) + '</strong><div class="muted">' + esc(n.tree_node_id) + '</div></td>' +
-        '<td class="num">' + n.total + '</td><td class="num">' + n.in_stock + '</td><td class="num">' + n.sent + '</td>' +
-        '<td class="num">' + n.queries_pending + '</td><td class="num">' + n.replies + '</td><td class="num">' + fmtRate(n.reply_rate) + '</td></tr>').join('') +
-      '</tbody></table></div>').join('');
+  async function loadTreeGraph() {
+    const data = await api('/api/tree-graph');
+    state.tg = data;
+    renderTreeGraph();
+  }
+
+  function _trunc(s, n) { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+
+  const G_STATUS_COLOR = {
+    core: { fill: '#ECFDF5', stroke: '#059669', dash: '', text: '#065F46' },
+    active: { fill: '#EFF6FF', stroke: '#2563EB', dash: '', text: '#1E40AF' },
+    stopped: { fill: '#F1F5F9', stroke: '#94A3B8', dash: '4 3', text: '#475569' },
+    sandbox: { fill: '#FFFBEB', stroke: '#D97706', dash: '5 3', text: '#92400E' },
+    pending_approval: { fill: '#FFFBEB', stroke: '#D97706', dash: '5 3', text: '#92400E' }
+  };
+
+  function renderTreeGraph() {
+    const svg = $('#tree-graph');
+    if (!svg || !state.tg) return;
+    const data = state.tg;
+    const flt = state.tgFilter || 'all';
+    const match = (l) => flt === 'all' || l.status === flt;
+    const xRoot = 24, wRoot = 124, hRoot = 54;
+    const xTrunk = 200, wTrunk = 152, hTrunk = 54;
+    const leafX0 = 392, wLeaf = 226, hLeaf = 38, rowGap = 7, colGap = 10, cols = 3;
+    const topPad = 18, bandGap = 12;
+    let y = topPad;
+    const leavesPos = [];
+    const trunksPos = [];
+    data.trunks.forEach(tr => {
+      const ls = (tr.leaves || []).filter(match);
+      if (!ls.length) return;
+      const rows = Math.ceil(ls.length / cols);
+      const bandH = rows * (hLeaf + rowGap) - rowGap;
+      ls.forEach((l, idx) => {
+        const row = Math.floor(idx / cols); const col = idx % cols;
+        leavesPos.push({ node: l, x: leafX0 + col * (wLeaf + colGap), y: y + row * (hLeaf + rowGap), band: tr.id });
+      });
+      const midY = y + bandH / 2;
+      trunksPos.push({ trunk: tr, x: xTrunk, y: midY - hTrunk / 2, yMid: midY, leaves: ls });
+      y += bandH + bandGap;
+    });
+    let rootMid = topPad + hRoot / 2;
+    if (trunksPos.length) rootMid = (trunksPos[0].yMid + trunksPos[trunksPos.length - 1].yMid) / 2;
+    const rootY = rootMid - hRoot / 2;
+    const contentH = Math.max(400, y + 16);
+    const contentW = leafX0 + cols * wLeaf + (cols - 1) * colGap + 24;
+    svg.setAttribute('viewBox', '0 0 ' + contentW + ' ' + contentH);
+    svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+
+    const edgePath = (x1, y1, x2, y2) => {
+      const dx = Math.max(36, (x2 - x1) * 0.5);
+      return 'M ' + x1 + ' ' + y1 + ' C ' + (x1 + dx) + ' ' + y1 + ', ' + (x2 - dx) + ' ' + y2 + ', ' + x2 + ' ' + y2;
+    };
+    let edges = ''; let nodes = '';
+    trunksPos.forEach(t => {
+      edges += '<path d="' + edgePath(xRoot + wRoot, rootMid, t.x, t.y + hTrunk / 2) + '" fill="none" stroke="#94A3B8" stroke-width="1.6" opacity="0.75"></path>';
+    });
+    const trunkById = {};
+    trunksPos.forEach(t => { trunkById[t.trunk.id] = t; });
+    leavesPos.forEach(lp => {
+      const t = trunkById[lp.node.trunk] || trunkById[lp.band];
+      const ty = t ? t.yMid : rootMid;
+      const col = G_STATUS_COLOR[lp.node.status] || G_STATUS_COLOR.active;
+      const vol = num(lp.node.live) + num(lp.node.delivered) + num(lp.node.sent);
+      const wd = vol === 0 ? 1 : (vol < 15 ? 1.4 : (vol < 40 ? 2.2 : 3));
+      const dash = vol === 0 ? ' stroke-dasharray="4 4"' : '';
+      const stroke = lp.node.status === 'stopped' ? '#CBD5E1' : col.stroke;
+      edges += '<path d="' + edgePath(xTrunk + wTrunk, ty, lp.x, lp.y + hLeaf / 2) + '" fill="none" stroke="' + stroke + '" stroke-width="' + wd + '"' + dash + ' opacity="' + (lp.node.status === 'stopped' ? '0.9' : '0.55') + '"></path>';
+    });
+    nodes += '<g class="gnode" data-node-id="root"><rect x="' + xRoot + '" y="' + rootY + '" width="' + wRoot + '" height="' + hRoot + '" rx="12" fill="#0F172A"></rect>' +
+      '<text x="' + (xRoot + wRoot / 2) + '" y="' + (rootY + 23) + '" text-anchor="middle" class="groot-title">' + esc(data.root.label || '尖兵获客') + '</text>' +
+      '<text x="' + (xRoot + wRoot / 2) + '" y="' + (rootY + 40) + '" text-anchor="middle" class="groot-sub">入池 ' + num(data.root.total) + ' · 存活 ' + num(data.root.live) + '</text></g>';
+    trunksPos.forEach(t => {
+      const tr = t.trunk; const st = tr.stats || {};
+      nodes += '<g class="gnode" data-trunk-id="' + esc(tr.id) + '"><rect class="gcard" x="' + t.x + '" y="' + t.y + '" width="' + wTrunk + '" height="' + hTrunk + '" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4"></rect>' +
+        '<text x="' + (t.x + 12) + '" y="' + (t.y + 22) + '" class="gtree-title">' + esc(tr.label || tr.id) + '</text>' +
+        '<text x="' + (t.x + 12) + '" y="' + (t.y + 39) + '" class="gsub">入池 ' + num(st.total) + ' · 存活 ' + num(st.live) + ' · 交付 ' + num(st.delivered) + '</text></g>';
+    });
+    leavesPos.forEach(lp => {
+      const n = lp.node; const col = G_STATUS_COLOR[n.status] || G_STATUS_COLOR.active;
+      const line2 = '入池 ' + num(n.total) + ' · 存活 ' + num(n.live) + ' · 交付 ' + num(n.delivered);
+      nodes += '<g class="gnode" data-node-id="' + esc(n.id) + '"><title>' + esc((n.label || n.id) + ' (' + n.id + ') · ' + ((data.status_labels || {})[n.status] || n.status)) + '</title>' +
+        '<rect class="gcard" x="' + lp.x + '" y="' + lp.y + '" width="' + wLeaf + '" height="' + hLeaf + '" rx="10" fill="' + col.fill + '" stroke="' + col.stroke + '" stroke-width="1.3"' + (col.dash ? ' stroke-dasharray="' + col.dash + '"' : '') + '></rect>' +
+        '<text x="' + (lp.x + 11) + '" y="' + (lp.y + 16) + '" class="gtree-title" style="fill:' + col.text + '">' + esc(_trunc(n.label || n.id, 21)) + '</text>' +
+        '<text x="' + (lp.x + 11) + '" y="' + (lp.y + 30) + '" class="gsub">' + esc(line2) + '</text></g>';
+    });
+    svg.innerHTML = '<g id="graph-viewport">' + edges + nodes + '</g>';
+    applyGraphTransform();
+    const labels = data.status_labels || {};
+    const bySt = (data.stats && data.stats.by_status) || {};
+    $('#graph-legend').innerHTML = ['core', 'active', 'stopped', 'sandbox', 'pending_approval'].map(k =>
+      '<span><i style="background:' + G_STATUS_COLOR[k].fill + ';border:1.5px ' + (G_STATUS_COLOR[k].dash ? 'dashed' : 'solid') + ' ' + G_STATUS_COLOR[k].stroke + '"></i>' + esc(labels[k] || k) + ' ' + num(bySt[k]) + '</span>').join('') +
+      '<span><i class="dash"></i>0 产出细虚线</span>';
+    const lw = $('#living-water-badge');
+    if (lw) lw.textContent = '活水待审批（' + num(bySt.pending_approval) + '）';
+  }
+
+  function applyGraphTransform() {
+    const vp = document.querySelector('#tree-graph #graph-viewport');
+    if (!vp) return;
+    const v = state.graphView;
+    vp.setAttribute('transform', 'translate(' + v.tx.toFixed(1) + ' ' + v.ty.toFixed(1) + ') scale(' + v.k.toFixed(3) + ')');
+  }
+
+  function resetGraphView() {
+    state.graphView = { k: 1, tx: 0, ty: 0 };
+    applyGraphTransform();
+  }
+
+  function bindGraphEvents() {
+    const svg = $('#tree-graph'); const wrap = $('#graph-wrap');
+    if (!svg || !wrap) return;
+    svg.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      const v = state.graphView;
+      const factor = ev.deltaY < 0 ? 1.12 : (1 / 1.12);
+      v.k = Math.max(0.35, Math.min(3.5, v.k * factor));
+      applyGraphTransform();
+    }, { passive: false });
+    let drag = null;
+    svg.addEventListener('mousedown', (ev) => {
+      if (ev.button !== 0) return;
+      drag = { x: ev.clientX, y: ev.clientY, tx: state.graphView.tx, ty: state.graphView.ty };
+      wrap.classList.add('dragging');
+    });
+    window.addEventListener('mousemove', (ev) => {
+      if (!drag) return;
+      state.graphView.tx = drag.tx + (ev.clientX - drag.x);
+      state.graphView.ty = drag.ty + (ev.clientY - drag.y);
+      applyGraphTransform();
+    });
+    window.addEventListener('mouseup', () => { if (drag) { drag = null; wrap.classList.remove('dragging'); } });
+    svg.addEventListener('click', (ev) => {
+      const g = ev.target.closest ? ev.target.closest('.gnode') : null;
+      if (!g) return;
+      const nid = g.getAttribute('data-node-id');
+      if (nid && nid !== 'root') openNodeDrawer(nid);
+    });
+  }
+
+  function _tgNode(id) { return ((state.tg && state.tg.nodes) || []).find(n => n.id === id) || null; }
+
+  function openSideDrawer(id) {
+    ['strategy-drawer', 'library-drawer', 'node-drawer'].forEach(x => {
+      const el = $('#' + x);
+      if (el) { el.classList.toggle('open', x === id); el.setAttribute('aria-hidden', x === id ? 'false' : 'true'); }
+    });
+    state.sideDrawer = id || null;
+    if (id) {
+      $('#candidate-drawer').classList.remove('open');
+      $('#candidate-drawer').setAttribute('aria-hidden', 'true');
+      $('#drawer-backdrop').classList.remove('hidden');
+    } else {
+      $('#drawer-backdrop').classList.add('hidden');
+    }
+  }
+
+  function openNodeDrawer(nodeId) {
+    const n = _tgNode(nodeId); if (!n) return;
+    state.nodeDrawer.nodeId = nodeId;
+    openSideDrawer('node-drawer');
+    renderNodeDrawer();
+  }
+
+  function renderNodeDrawer() {
+    const n = _tgNode(state.nodeDrawer.nodeId); if (!n) return;
+    const labels = (state.tg && state.tg.status_labels) || {};
+    $('#node-drawer-title').textContent = n.label || n.id;
+    $('#node-drawer-sub').textContent = n.id + ' · ' + (labels[n.status] || n.status) + ' · 入池 ' + num(n.total) + ' / 存活 ' + num(n.live) + ' / 交付 ' + num(n.delivered);
+    const maxV = Math.max(1, num(n.done_queries) + num(n.pending_queries), num(n.total), num(n.live), num(n.in_stock), num(n.delivered), num(n.sent), num(n.replied));
+    const steps = [
+      ['采词', num(n.done_queries) + num(n.pending_queries), '已完成 ' + num(n.done_queries) + ' · 待跑 ' + num(n.pending_queries)],
+      ['入池', num(n.total), 'candidates 该节点全部'],
+      ['存活', num(n.live), 'status 非 rejected / parked_qdd'],
+      ['现货', num(n.in_stock), '已深背调 + 邮箱可用 + 未发未出卡'],
+      ['交付', num(n.delivered), 'delivered_on 已出卡'],
+      ['回复', num(n.replied), 'feedback 有回复归因']
+    ];
+    $('#node-funnel').innerHTML = steps.map(s =>
+      '<div class="funnel-row"><span>' + esc(s[0]) + '</span><div class="funnel-bar"><i style="width:' + Math.round(Math.min(100, s[1] / maxV * 100)) + '%"></i></div><strong>' + s[1] + '</strong></div>' +
+      '<div class="muted" style="margin:-4px 0 8px 80px">' + esc(s[2]) + '</div>').join('') +
+      '<div class="row mt8"><span class="chip">yield_rate <b>' + fmtRate(n.yield_rate) + '</b></span><span class="chip">待跑词 <b>' + num(n.pending_queries) + '</b></span><span class="chip">已跑词 <b>' + num(n.done_queries) + '</b></span></div>';
+    const qs = n.queries || [];
+    $('#node-query-tbody').innerHTML = qs.length ? qs.map(q =>
+      '<tr><td class="muted">' + q.id + '</td><td style="max-width:250px;word-break:break-word">' + esc(q.query) + '</td><td>' + esc(q.bucket_hint || '—') + '</td>' +
+      '<td><span class="badge ' + (q.status === 'pending' ? 'info' : (q.status === 'paused' ? 'warn' : 'muted')) + '">' + esc(q.status) + '</span></td>' +
+      '<td class="num">' + num(q.found_cnt) + '</td><td><button class="btn sm danger node-q-del" data-qid="' + q.id + '">删除</button></td></tr>').join('')
+      : '<tr><td colspan="6"><div class="empty">该节点暂无查询词</div></td></tr>';
+    const lw = n.living_water || { status: 'reserved', batches: [], events: [] };
+    $('#node-living').innerHTML = '<div class="card" style="background:var(--bg-subtle)"><div class="card-title"><span>活水血缘与溯源日志 <span class="sub">阶段 2 预留空槽位</span></span><span class="badge warn">' + esc(lw.status) + '</span></div>' +
+      '<div class="muted mb8">阶段 3 活水批次与审批事件将直接写入 living_water.batches / living_water.events；此处 UI 零改动直接渲染。</div>' +
+      '<div class="ctx-item"><b>batches：</b>' + ((lw.batches && lw.batches.length) ? esc(JSON.stringify(lw.batches)) : '（空）') + '</div>' +
+      '<div class="ctx-item"><b>events：</b>' + ((lw.events && lw.events.length) ? esc(JSON.stringify(lw.events)) : '（空）') + '</div></div>';
+    $$('#node-drawer-tabs .seg-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-ntab') === state.nodeDrawer.tab));
+    ['funnel', 'queries', 'living'].forEach(t => { const el = $('#node-tab-' + t); if (el) el.classList.toggle('hidden', t !== state.nodeDrawer.tab); });
+  }
+
+  async function addNodeQuery() {
+    const nid = state.nodeDrawer.nodeId; if (!nid) return;
+    const query = (($('#node-q-text') || {}).value || '').trim();
+    const bucket = (($('#node-q-bucket') || {}).value || 'terminal');
+    if (!query) { toast('请输入查询词', 'warn'); return; }
+    try {
+      const res = await api('/api/queue', { method: 'POST', body: { items: [{ tree_node_id: nid, bucket_hint: bucket, query: query }] } });
+      toast('新增 ' + res.added + ' 条，重复跳过 ' + res.skipped + ' 条');
+      $('#node-q-text').value = '';
+      await refreshNodeData();
+    } catch (e) { showErrorModal('新增查询词失败', e); }
+  }
+
+  async function delNodeQuery(qid) {
+    const ok = await confirmDialog({ title: '删除这条查询词？', html: '<p>删除后不可恢复。</p>', confirmText: '删除', danger: true });
+    if (!ok) return;
+    try {
+      await api('/api/queue', { method: 'DELETE', body: { ids: [Number(qid)] } });
+      toast('已删除');
+      await refreshNodeData();
+    } catch (e) { showErrorModal('删除查询词失败', e); }
+  }
+
+  async function refreshNodeData() {
+    await loadTreeGraph();
+    ensureTree(true).then(() => { fillNodeSelect($('#q-node-filter'), true, '全部节点'); fillNodeSelect($('#q-add-node'), false, ''); }).catch(() => {});
+    loadQueue().catch(() => {});
+    if (state.nodeDrawer.nodeId) renderNodeDrawer();
   }
 
   function renderSources(tree) {
@@ -1681,6 +2401,14 @@ select.input { padding-right: 6px; }
 
   // ═════════════════════════ 5. 销售反馈 ═════════════════════════
   const FB_RESULTS = ['已发', '退信', 'OOO休假', '有回复', '索要样品', '成单', '无需求'];
+
+  function showFeedbackSub(sub) {
+    const s = sub === 'summary' ? 'summary' : 'fill';
+    $$('#fb-subtabs .seg-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-fsub') === s));
+    const fill = $('#fb-sub-fill'); const sum = $('#fb-sub-summary');
+    if (fill) fill.classList.toggle('hidden', s !== 'fill');
+    if (sum) sum.classList.toggle('hidden', s !== 'summary');
+  }
 
   async function loadFeedbackTab(preserveEdits) {
     try {
@@ -1828,6 +2556,27 @@ select.input { padding-right: 6px; }
     // 总控
     $('#btn-refresh-quota').addEventListener('click', () => loadOverview(true));
     $('#btn-preview-card').addEventListener('click', openPreviewCard);
+    $('#overview-actions').addEventListener('click', (ev) => {
+      const card = ev.target.closest('[data-go]');
+      if (!card) return;
+      const go = card.getAttribute('data-go');
+      if (go === 'drafts-first') { state._enterDraftSub = 'first'; goTab('drafts'); }
+      else if (go === 'drafts-t2') { state._enterDraftSub = 't2'; goTab('drafts'); }
+      else if (go === 'feedback') { goTab('feedback'); }
+      else if (go === 'leads-terminal') {
+        state.leads.stage = 'terminal_stock'; state.leads.tree_node_id = ''; state.leads.page = 1;
+        $$('#lead-stages .pill').forEach(x => x.classList.toggle('active', x.getAttribute('data-stage') === 'terminal_stock'));
+        goTab('leads');
+      }
+    });
+    $('#overview-subtabs').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-osub]');
+      if (!b) return;
+      const sub = b.getAttribute('data-osub');
+      $$('#overview-subtabs .seg-btn').forEach(x => x.classList.toggle('active', x === b));
+      $('#ov-pane-today').classList.toggle('hidden', sub !== 'today');
+      $('#ov-pane-quota').classList.toggle('hidden', sub !== 'quota');
+    });
     $('#activity-filters').addEventListener('click', (ev) => {
       const b = ev.target.closest('[data-afilter]');
       if (!b) return;
@@ -1859,7 +2608,7 @@ select.input { padding-right: 6px; }
 
     // 抽屉
     $('#drawer-close').addEventListener('click', closeDrawer);
-    $('#drawer-backdrop').addEventListener('click', closeDrawer);
+    $('#drawer-backdrop').addEventListener('click', () => { closeDrawer(); openSideDrawer(null); });
     $('#drawer-save').addEventListener('click', saveDrawer);
     $('#drawer-reject').addEventListener('click', async () => {
       const ok = await confirmDialog({ title: '判死该线索？', html: '<p>将把 status 置为 <strong>rejected</strong>（可在抽屉里改回）。</p>', confirmText: '确认判死', danger: true });
@@ -1895,17 +2644,74 @@ select.input { padding-right: 6px; }
     });
     $('#btn-save-draft').addEventListener('click', saveDraft);
     $('#btn-repush').addEventListener('click', repushDraft);
+    $('#draft-subtabs').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-dsub]');
+      if (!b) return;
+      showDraftsSub(b.getAttribute('data-dsub'));
+    });
+    $('#t2-filters').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-t2filter]');
+      if (!b) return;
+      state.t2.filter = b.getAttribute('data-t2filter');
+      state.t2.selected = null; state.t2.parent = null; state.t2.followup = null;
+      $$('#t2-filters .pill').forEach(x => x.classList.toggle('active', x === b));
+      if (state.t2.filter === 'blocked') { $('#t2-panel').classList.add('hidden'); $('#t2-detail-empty').classList.remove('hidden'); }
+      renderT2List();
+    });
+    $('#t2-list').addEventListener('click', (ev) => {
+      const it = ev.target.closest('[data-t2kind]');
+      if (!it) return;
+      selectT2(it.getAttribute('data-t2kind'), Number(it.getAttribute('data-t2id')));
+    });
+    $('#t2-angles').addEventListener('click', (ev) => {
+      const b = ev.target.closest('.angle-pill');
+      if (!b) return;
+      state.t2.angle = b.getAttribute('data-angle');
+      $$('#t2-angles .angle-pill').forEach(x => x.classList.toggle('active', x === b));
+    });
+    $('#t2-generate').addEventListener('click', t2Generate);
+    $('#t2-save').addEventListener('click', t2Save);
+    $('#t2-push').addEventListener('click', t2Push);
+    $('#t2-skip').addEventListener('click', t2Skip);
+    $('#t2-subject').addEventListener('input', () => { updateT2Words(); scheduleT2QA(); });
+    $('#t2-body').addEventListener('input', () => { updateT2Words(); scheduleT2QA(); });
 
-    // 获客树 / 配置
-    $('#tree-groups').addEventListener('click', (ev) => {
-      const tr = ev.target.closest('tr[data-tnode]');
-      if (!tr) return;
-      state.leads.tree_node_id = tr.getAttribute('data-tnode');
-      state.leads.stage = 'all';
-      state.leads.page = 1;
+    // 获客树知识图谱 / 侧边抽屉 / 节点溯源
+    bindGraphEvents();
+    $('#graph-status-filter').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-gstatus]');
+      if (!b) return;
+      state.tgFilter = b.getAttribute('data-gstatus');
+      $$('#graph-status-filter .pill').forEach(x => x.classList.toggle('active', x === b));
+      renderTreeGraph();
+    });
+    $('#btn-graph-fit').addEventListener('click', resetGraphView);
+    $('#btn-open-strategy').addEventListener('click', () => openSideDrawer('strategy-drawer'));
+    $('#btn-open-library').addEventListener('click', () => openSideDrawer('library-drawer'));
+    document.addEventListener('click', (ev) => {
+      if (ev.target.closest && ev.target.closest('[data-close-side]')) { openSideDrawer(null); return; }
+      const ls = ev.target.closest ? ev.target.closest('[data-lsub]') : null;
+      if (ls) {
+        const sub = ls.getAttribute('data-lsub');
+        $$('#library-subtabs .seg-btn').forEach(x => x.classList.toggle('active', x === ls));
+        $('#lib-pane-queue').classList.toggle('hidden', sub !== 'queue');
+        $('#lib-pane-sources').classList.toggle('hidden', sub !== 'sources');
+      }
+      const nt = ev.target.closest ? ev.target.closest('[data-ntab]') : null;
+      if (nt) { state.nodeDrawer.tab = nt.getAttribute('data-ntab'); renderNodeDrawer(); }
+    });
+    $('#node-q-add').addEventListener('click', addNodeQuery);
+    $('#node-query-tbody').addEventListener('click', (ev) => {
+      const d = ev.target.closest('.node-q-del');
+      if (d) delNodeQuery(d.getAttribute('data-qid'));
+    });
+    $('#btn-node-goleads').addEventListener('click', () => {
+      const nid = state.nodeDrawer.nodeId;
+      if (!nid) return;
+      state.leads.stage = 'all'; state.leads.tree_node_id = nid; state.leads.page = 1;
       $$('#lead-stages .pill').forEach(x => x.classList.toggle('active', x.getAttribute('data-stage') === 'all'));
-      location.hash = 'leads';
-      if (state.tab === 'leads') { fillNodeSelect($('#lead-node'), true, '全部节点'); $('#lead-node').value = state.leads.tree_node_id; loadLeads(); }
+      openSideDrawer(null);
+      goTab('leads');
     });
     $('#btn-mode-save').addEventListener('click', saveMode);
     $('#mode-active').addEventListener('change', (e) => {
@@ -1923,6 +2729,11 @@ select.input { padding-right: 6px; }
     });
 
     // 反馈
+    $('#fb-subtabs').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-fsub]');
+      if (!b) return;
+      showFeedbackSub(b.getAttribute('data-fsub'));
+    });
     $('#fb-tbody').addEventListener('click', (ev) => {
       const rb = ev.target.closest('.fb-result');
       if (rb) {
@@ -1948,7 +2759,7 @@ select.input { padding-right: 6px; }
       const ig = ev.target.closest('.reply-ignore');
       if (ig) replyAction(ig.getAttribute('data-rid'), 'ignore', false, ig.closest('tr'));
     });
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeDrawer(); } });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeDrawer(); openSideDrawer(null); } });
   }
 
   // ─────────── 启动 ───────────

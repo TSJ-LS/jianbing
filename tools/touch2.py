@@ -292,10 +292,11 @@ def eligible_followups(con, today=None, min_biz_days=MIN_BIZ_DAYS, max_cal_days=
     tables = _tables(con)
     rows = _dict_rows(
         con,
-        "SELECT d.id AS parent_draft_id, d.candidate_id, d.recipient_email, d.subject, d.sent_at, "
-        "d.sent_message_id, d.root_domain AS draft_root_domain, d.card_date, "
+        "SELECT d.id AS parent_draft_id, d.candidate_id, d.recipient_email, d.subject, d.body AS parent_body, "
+        "d.sent_at, d.sent_message_id, d.root_domain AS draft_root_domain, d.card_date, "
         "c.company, c.name AS cand_name, c.verify_status, c.status AS cand_status, "
-        "c.root_domain AS cand_root_domain, c.domain AS cand_domain, c.tree_node_id, c.email_type "
+        "c.root_domain AS cand_root_domain, c.domain AS cand_domain, c.tree_node_id, c.email_type, "
+        "c.location AS cand_location "
         "FROM outreach_drafts d LEFT JOIN candidates c ON c.id=d.candidate_id "
         "WHERE COALESCE(d.sent_message_id,'')<>'' AND COALESCE(d.sent_at,'')<>'' "
         "ORDER BY COALESCE(d.sent_at,'') ASC, d.id ASC")
@@ -319,7 +320,10 @@ def eligible_followups(con, today=None, min_biz_days=MIN_BIZ_DAYS, max_cal_days=
         item = {
             "parent_draft_id": r["parent_draft_id"], "candidate_id": r["candidate_id"],
             "company": cand["company"] or cand["name"] or "",
+            "country": r.get("cand_location") or "",
             "recipient_email": r["recipient_email"] or "", "subject": r["subject"] or "",
+            "parent_body": r.get("parent_body") or "",
+            "sent_message_id": r.get("sent_message_id") or "",
             "sent_at": r["sent_at"] or "", "sent_day": ev["sent_day"],
             "biz_days": ev["biz_days"], "cal_days": ev["cal_days"],
             "had_ooo": ev["had_ooo"], "ooo_gate_date": ev["ooo_gate_date"],
@@ -538,7 +542,8 @@ def list_followups(con, status="all"):
     rows = _dict_rows(
         con,
         "SELECT f.*, COALESCE(NULLIF(c.company,''), c.name, '') AS company, "
-        "d.subject AS parent_subject, d.sent_at AS parent_sent_at "
+        "d.subject AS parent_subject, d.sent_at AS parent_sent_at, d.body AS parent_body, "
+        "d.sent_message_id AS parent_sent_message_id "
         "FROM followup_drafts f LEFT JOIN candidates c ON c.id=f.candidate_id "
         "LEFT JOIN outreach_drafts d ON d.id=f.parent_draft_id %s ORDER BY f.id DESC" % where, args)
     counts = {r["status"]: r["n"] for r in _dict_rows(
@@ -605,17 +610,22 @@ def update_followup_text(con, fid, subject=None, body=None):
     return get_followup(con, fid)
 
 
-def run_followup_qa(con, fid):
-    """按当前库里的主题/正文实时重跑 QA 并落库，返回 {qa_passed, qa_errors}。"""
+def run_followup_qa(con, fid, subject=None, body=None):
+    """实时 QA。无覆盖文本：按库内主题/正文重跑并落库；带覆盖文本（前端未保存编辑）：
+    按覆盖文本计算并返回，但不写库（等 PUT 保存时统一落 qa_passed/qa_errors）。"""
     row = _load_followup_row(con, fid)
     prows = _dict_rows(con, "SELECT body FROM outreach_drafts WHERE id=?", (row["parent_draft_id"],))
     parent_body = prows[0].get("body") if prows else ""
-    errs = qa_check_touch2(row.get("subject") or "", row.get("body") or "", parent_body or "")
+    subj = (row.get("subject") or "") if subject is None else str(subject)
+    bod = (row.get("body") or "") if body is None else str(body)
+    overridden = (subj != (row.get("subject") or "") or bod != (row.get("body") or ""))
+    errs = qa_check_touch2(subj, bod, parent_body or "")
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    con.execute("UPDATE followup_drafts SET qa_passed=?, qa_errors=?, updated_at=? WHERE id=?",
-                (1 if not errs else 0, _qa_store(errs), now, fid))
-    con.commit()
-    return {"id": fid, "qa_passed": not errs, "qa_errors": errs,
+    if not overridden:
+        con.execute("UPDATE followup_drafts SET qa_passed=?, qa_errors=?, updated_at=? WHERE id=?",
+                    (1 if not errs else 0, _qa_store(errs), now, fid))
+        con.commit()
+    return {"id": fid, "qa_passed": not errs, "qa_errors": errs, "persisted": not overridden,
             "updated_at": now, "schedule_note": ""}
 
 

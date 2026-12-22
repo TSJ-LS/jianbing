@@ -466,12 +466,56 @@ def _load_mode_pair():
         raise HTTPException(500, detail="mode.json 解析失败：%s" % e)
 
 
+def _non_anim_terminal_stock(con):
+    """非鬼屋终端现货（与 plan.pool_counts inv_terminal 同口径，去掉 daily_card.is_animatronics 命中的鬼屋/特效/人偶）。"""
+    try:
+        rows = con.execute(
+            "SELECT tree_node_id, name, company, f_what, f_hook, f_pain, industry_tags FROM candidates "
+            "WHERE status NOT IN ('rejected','parked_qdd') "
+            "AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>'' "
+            "AND COALESCE(verified_email,'')<>'' AND verify_status IN ('valid','safe','role_account') "
+            "AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')='' "
+            "AND COALESCE(bucket,'')='terminal'").fetchall()
+        return sum(1 for r in rows if not daily_card.is_animatronics(r))
+    except sqlite3.Error:
+        return 0
+
+
+def _touch2_overview_counts(con):
+    try:
+        res = touch2.eligible_followups(con)
+        return int(len(res.get("eligible") or [])), int(res.get("upcoming") or 0)
+    except Exception:  # noqa: BLE001
+        return 0, 0
+
+
+def _replies_pending_count(con):
+    try:
+        return int(con.execute(
+            "SELECT COUNT(*) FROM reply_events WHERE COALESCE(confirmed,0)=0 AND COALESCE(ignored,0)=0"
+        ).fetchone()[0])
+    except sqlite3.Error:
+        return 0
+
+
+def _drafts_pending_review_count(con):
+    try:
+        return int(con.execute(
+            "SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(status,'')<>'sent'").fetchone()[0])
+    except sqlite3.Error:
+        return 0
+
+
 @app.get("/api/overview")
 def api_overview(refresh: int = 0):
     con = get_conn(DB)
     try:
         mode_name, mode_cfg = _load_mode_pair()
         pools = plan_tool.pool_counts(con)
+        non_anim_terminal_stock = _non_anim_terminal_stock(con)
+        t2_eligible, t2_upcoming = _touch2_overview_counts(con)
+        replies_pending_count = _replies_pending_count(con)
+        drafts_pending_review_count = _drafts_pending_review_count(con)
     finally:
         con.close()
     raw, verify_n, inv_t, inv_c, ca_term = pools
@@ -489,6 +533,11 @@ def api_overview(refresh: int = 0):
         "api_keys": _api_keys_status(quota["ok"]),
         "server_time": datetime.now().isoformat(timespec="seconds"),
         "schedule_note": SCHEDULE_NOTE,
+        "touch2_eligible_count": t2_eligible,
+        "touch2_upcoming_count": t2_upcoming,
+        "replies_pending_count": replies_pending_count,
+        "non_anim_terminal_stock": non_anim_terminal_stock,
+        "drafts_pending_review_count": drafts_pending_review_count,
     }
 
 
@@ -676,6 +725,141 @@ def api_tree_and_sources():
     return {"generated_at": datetime.now().isoformat(timespec="seconds"),
             "groups": groups, "nodes": list(nodes.values()),
             "sources": sources_data, "channels": channels}
+
+
+# ─────────────────────────── 获客树知识图谱（v3.2，只读） ───────────────────────────
+TRUNK_ORDER = ("industry", "ecosystem", "geo", "signal", "card", "websearch", "sandbox")
+TRUNK_LABELS = {"industry": "行业树", "ecosystem": "生态树", "geo": "地域树", "signal": "信号源",
+                "card": "历史卡片", "websearch": "网页搜索", "sandbox": "活水沙盒"}
+GRAPH_STATUS_LABELS = {"core": "高良率主力", "active": "活跃现货", "stopped": "已止损",
+                       "sandbox": "活水沙盒", "pending_approval": "活水待审批"}
+
+
+def _graph_status(node, override=""):
+    """节点状态自动推演：sandbox/pending_approval 预留（sources.json status 或 sandbox 树）；
+    stopped=已跑词但 0 交付/0 已发/无待跑词且存活<=1；core=有稳定存活终端且有产出；其余 active。"""
+    ov = (override or "").strip().lower()
+    if ov in ("sandbox", "pending_approval"):
+        return ov
+    if node.get("trunk") == "sandbox" or str(node.get("id") or "").startswith("sandbox/"):
+        return "sandbox"
+    if (node.get("delivered", 0) == 0 and node.get("sent", 0) == 0
+            and node.get("pending_queries", 0) == 0 and node.get("live", 0) <= 1
+            and node.get("total", 0) > 0):
+        return "stopped"
+    if (node.get("delivered", 0) >= 2 or node.get("sent", 0) >= 2) and node.get("live", 0) >= 3:
+        return "core"
+    return "active"
+
+
+def _empty_living_water():
+    return {"status": "reserved", "batches": [], "events": []}
+
+
+@app.get("/api/tree-graph")
+def api_tree_graph():
+    """三层结构（root → trunks → leaves）：漏斗统计 + 节点 queries[] + 活水预留槽位（阶段 3 直接填充）。"""
+    con = get_conn(DB)
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        cand_rows = con.execute("""
+            SELECT COALESCE(tree_node_id,'') AS tid, COUNT(*) AS total,
+                   SUM(CASE WHEN status NOT IN ('rejected','parked_qdd') THEN 1 ELSE 0 END) AS live,
+                   SUM(CASE WHEN status NOT IN ('rejected','parked_qdd')
+                         AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>''
+                         AND COALESCE(verified_email,'')<>''
+                         AND verify_status IN ('valid','safe','role_account')
+                         AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')='' THEN 1 ELSE 0 END) AS in_stock,
+                   SUM(CASE WHEN COALESCE(delivered_on,'')<>'' THEN 1 ELSE 0 END) AS delivered,
+                   SUM(CASE WHEN COALESCE(sent_on,'')<>'' THEN 1 ELSE 0 END) AS sent
+            FROM candidates GROUP BY 1""").fetchall()
+        q_rows = con.execute(
+            "SELECT id, COALESCE(tree_node_id,'') AS tid, COALESCE(bucket_hint,'') AS bucket_hint, "
+            "query, status, COALESCE(found_cnt,0) AS found_cnt, used_on FROM query_queue ORDER BY id").fetchall()
+        attr = feedback_attribution(con)
+    finally:
+        con.close()
+    try:
+        sources_data = json.loads(Path(SOURCES_FILE).read_text(encoding="utf-8")) if Path(SOURCES_FILE).is_file() else {}
+    except Exception:  # noqa: BLE001
+        sources_data = {}
+    src_rows = [s for s in (sources_data.get("sources") or []) if isinstance(s, dict) and s.get("tree") and s.get("node")]
+    name_by_tid, status_override, declared = {}, {}, set()
+    for s in src_rows:
+        tid = "%s/%s" % (s["tree"], s["node"])
+        declared.add(tid)
+        if s.get("name"):
+            name_by_tid[tid] = s["name"]
+        ov = str(s.get("status") or "").strip().lower()
+        if ov in ("sandbox", "pending_approval"):
+            status_override[tid] = ov
+        elif s.get("tree") == "sandbox":
+            status_override[tid] = "sandbox"
+
+    nodes = {}
+
+    def _node(tid):
+        if tid not in nodes:
+            trunk = tid.split("/")[0] if "/" in tid else (tid or "unknown")
+            label = name_by_tid.get(tid) or (tid.split("/", 1)[1] if "/" in tid else tid) or "（未分类）"
+            nodes[tid] = {"id": tid, "tree_node_id": tid, "trunk": trunk, "label": label,
+                          "total": 0, "live": 0, "in_stock": 0, "delivered": 0, "sent": 0,
+                          "replied": 0, "pending_queries": 0, "done_queries": 0}
+        return nodes[tid]
+
+    for tid in declared:
+        _node(tid)
+    for r in cand_rows:
+        n = _node(r["tid"] or "")
+        n["total"] = int(r["total"] or 0)
+        n["live"] = int(r["live"] or 0)
+        n["in_stock"] = int(r["in_stock"] or 0)
+        n["delivered"] = int(r["delivered"] or 0)
+        n["sent"] = int(r["sent"] or 0)
+    queries_by_tid = {}
+    for r in q_rows:
+        n = _node(r["tid"] or "")
+        q = {"id": r["id"], "query": r["query"] or "", "bucket_hint": r["bucket_hint"] or "",
+             "status": r["status"] or "", "found_cnt": int(r["found_cnt"] or 0),
+             "used_on": r["used_on"] or ""}
+        queries_by_tid.setdefault(n["id"], []).append(q)
+        if q["status"] == "pending":
+            n["pending_queries"] += 1
+        elif q["status"] == "done":
+            n["done_queries"] += 1
+    for a in attr:
+        if a.get("resolved") and _classify_feedback(a.get("result"))["reply"]:
+            _node(a.get("tree_node_id") or "")["replied"] += 1
+    for n in nodes.values():
+        n["yield_rate"] = round(n["replied"] / n["sent"], 4) if n["sent"] else 0.0
+        n["status"] = _graph_status(n, status_override.get(n["id"], ""))
+        n["queries"] = queries_by_tid.get(n["id"], [])
+        n["living_water"] = _empty_living_water()
+
+    all_nodes = list(nodes.values())
+    trunks_seen = {n["trunk"] for n in all_nodes}
+    order = [p for p in TRUNK_ORDER if p in trunks_seen] + sorted(trunks_seen - set(TRUNK_ORDER))
+    trunks = []
+    for p in order:
+        leaves = [n for n in all_nodes if n["trunk"] == p]
+        leaves.sort(key=lambda x: (-x["total"], -x["live"], x["id"]))
+        trunks.append({
+            "id": p, "prefix": p, "label": TRUNK_LABELS.get(p, p), "node_count": len(leaves),
+            "stats": {k: sum(x[k] for x in leaves) for k in
+                      ("total", "live", "in_stock", "delivered", "sent", "replied",
+                       "pending_queries", "done_queries")},
+            "leaves": leaves,
+        })
+    root_stats = {k: sum(t["stats"][k] for t in trunks) for k in
+                  ("total", "live", "in_stock", "delivered", "sent", "replied", "pending_queries", "done_queries")}
+    by_status = {k: 0 for k in GRAPH_STATUS_LABELS}
+    for n in all_nodes:
+        by_status[n["status"]] = by_status.get(n["status"], 0) + 1
+    return {"generated_at": datetime.now().isoformat(timespec="seconds"),
+            "root": {"id": "root", "label": "尖兵获客", **root_stats},
+            "trunks": trunks, "nodes": all_nodes,
+            "status_labels": GRAPH_STATUS_LABELS, "stats": {"leaf_count": len(all_nodes), "by_status": by_status},
+            "living_water": {"status": "reserved", "batches": [], "events": []}}
 
 
 # ─────────────────────────── 线索与背调 ───────────────────────────
@@ -2036,12 +2220,22 @@ def api_followup_save(followup_id: int, payload: dict = Body(...)):
 
 
 @app.post("/api/followups/{followup_id}/qa")
-def api_followup_qa(followup_id: int):
+def api_followup_qa(followup_id: int, payload: dict = Body(default={})):
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    subject = payload.get("subject")
+    body = payload.get("body")
+    if subject is not None and not isinstance(subject, str):
+        raise HTTPException(400, detail="subject 必须是字符串")
+    if body is not None and not isinstance(body, str):
+        raise HTTPException(400, detail="body 必须是字符串")
     con = get_conn(DB)
     try:
         _ensure_touch2(con)
         try:
-            res = touch2.run_followup_qa(con, followup_id)
+            res = touch2.run_followup_qa(con, followup_id, subject=subject, body=body)
         except touch2.Touch2Error as e:
             raise _touch2_err(e)
     finally:

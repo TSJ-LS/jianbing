@@ -2936,6 +2936,13 @@ def test_touch2_generate_push_api():
                 rput_bug = client.put("/api/followups/%d" % fid, json={"subject": 123})
                 rmiss = client.put("/api/followups/999999", json={"subject": "Re: x"})
                 rq = client.post("/api/followups/%d/qa" % fid)
+                rq_ov = client.post("/api/followups/%d/qa" % fid, json={
+                    "subject": "Re: " + p583["subject"],
+                    "body": "Just checking in on this.\n\nBest,\nSuzhi Ou"})
+                dqov = rq_ov.json()
+            check("POST qa: 带未保存覆盖文本 → 实时返回未通过且不写库（persisted=false）",
+                  rq_ov.status_code == 200 and dqov.get("qa_passed") is False and dqov.get("persisted") is False
+                  and any("空话黑名单" in x for x in dqov.get("qa_errors") or []), str(dqov)[:140])
             check("PUT: 改成非 ASCII 正文 → qa_passed=false + qa_errors",
                   rput_bad.status_code == 200 and dpb.get("qa_passed") is False and dpb.get("qa_errors"),
                   str(dpb.get("qa_errors"))[:80])
@@ -3157,6 +3164,198 @@ def test_touch2_sync_links():
         finally:
             con.close()
 
+def test_v32_tree_graph_and_overview():
+    print("\n[M8] v3.2 /api/tree-graph 三层知识图谱（漏斗/状态/查询词/活水槽）+ /api/overview 行动卡计数")
+    st = wbapp._graph_status
+    check("_graph_status: core（有稳定存活终端 + 产出）", st({"delivered": 2, "sent": 1, "live": 20, "pending_queries": 0, "total": 70}) == "core")
+    check("_graph_status: active（有存活/待跑词，或少量产出）",
+          st({"delivered": 0, "sent": 0, "live": 9, "pending_queries": 3, "total": 13}) == "active"
+          and st({"delivered": 1, "sent": 0, "live": 1, "pending_queries": 0, "total": 19}) == "active")
+    check("_graph_status: stopped（0 产出 + 无待跑词 + 存活<=1）",
+          st({"delivered": 0, "sent": 0, "live": 1, "pending_queries": 0, "total": 58}) == "stopped"
+          and st({"delivered": 0, "sent": 0, "live": 0, "pending_queries": 0, "total": 42}) == "stopped")
+    check("_graph_status: sandbox / pending_approval 预留",
+          st({"trunk": "sandbox", "id": "sandbox/x", "total": 0}) == "sandbox"
+          and st({"delivered": 0, "sent": 0, "live": 0, "pending_queries": 0, "total": 0}, "pending_approval") == "pending_approval")
+    with tempfile.TemporaryDirectory(prefix="wb_g32_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            with TestClient(wbapp.app) as client:
+                r = client.get("/api/tree-graph")
+            d = r.json()
+            check("tree-graph: 200 + 顶层字段齐全",
+                  r.status_code == 200 and all(k in d for k in ("generated_at", "root", "trunks", "nodes", "status_labels", "stats", "living_water")),
+                  r.text[:160])
+            leaves = d["nodes"]
+            by = {n["id"]: n for n in leaves}
+            need = {"id", "trunk", "label", "status", "total", "live", "in_stock", "delivered", "sent", "replied",
+                    "pending_queries", "done_queries", "yield_rate", "queries", "living_water"}
+            check("tree-graph: 每个叶子含完整漏斗字段 + queries[] + living_water 预留槽",
+                  bool(leaves) and all(need <= set(n.keys()) for n in leaves),
+                  str(sorted(need - set(leaves[0].keys()))) if leaves else "no leaves")
+            check("tree-graph: 三层结构 root → trunks(industry/ecosystem/geo…) → leaves（>=26 叶子）",
+                  len(leaves) >= 26 and sum(len(t["leaves"]) for t in d["trunks"]) == len(leaves)
+                  and all(n["trunk"] == t["id"] for t in d["trunks"] for n in t["leaves"])
+                  and [t["id"] for t in d["trunks"]][:3] == ["industry", "ecosystem", "geo"],
+                  "%d leaves / trunks=%s" % (len(leaves), [t["id"] for t in d["trunks"]]))
+            check("tree-graph: 状态自动推演（core 示例 ptz/kit-shop/hands-grippers/specialty-motion；stopped 示例 agri/lab/fixture/crowdfunding）",
+                  all(by.get(k, {}).get("status") == "core" for k in
+                      ("industry/ptz", "ecosystem/kit-shop", "industry/hands-grippers", "industry/specialty-motion"))
+                  and all(by.get(k, {}).get("status") == "stopped" for k in
+                          ("industry/agri-automation", "industry/lab-automation", "industry/fixture", "ecosystem/crowdfunding")),
+                  str({k: (by.get(k) or {}).get("status") for k in ("industry/ptz", "industry/agri-automation")}))
+            con = wdb.get_conn(dst)
+            try:
+                for tid in ("industry/ptz", "ecosystem/kit-shop"):
+                    n = by.get(tid) or {}
+                    cr = _row1(con, "SELECT COUNT(*) total, SUM(CASE WHEN status NOT IN ('rejected','parked_qdd') THEN 1 ELSE 0 END) live, "
+                                    "SUM(CASE WHEN COALESCE(sent_on,'')<>'' THEN 1 ELSE 0 END) sent, "
+                                    "SUM(CASE WHEN COALESCE(delivered_on,'')<>'' THEN 1 ELSE 0 END) delivered "
+                                    "FROM candidates WHERE tree_node_id=?", (tid,))
+                    qcnt = con.execute("SELECT COUNT(*) FROM query_queue WHERE tree_node_id=?", (tid,)).fetchone()[0]
+                    check("tree-graph: %s 漏斗数值与库一致（total/live/sent/delivered/queries，含 found_cnt）" % tid,
+                          n.get("total") == cr["total"] and n.get("live") == cr["live"]
+                          and n.get("sent") == cr["sent"] and n.get("delivered") == cr["delivered"]
+                          and len(n.get("queries") or []) == qcnt
+                          and all(q.get("query") and "found_cnt" in q for q in (n.get("queries") or [])),
+                          "%s vs %s (q=%s/%s)" % (n.get("total"), cr["total"], len(n.get("queries") or []), qcnt))
+                check("tree-graph: 查询词状态汇总（pending/done 计数与 queries[] 一致）",
+                      all(n["pending_queries"] == sum(1 for q in n["queries"] if q["status"] == "pending")
+                          and n["done_queries"] == sum(1 for q in n["queries"] if q["status"] == "done") for n in leaves))
+            finally:
+                con.close()
+            check("tree-graph: living_water 预留槽位 = {status:'reserved', batches:[], events:[]}（节点级 + 顶层）",
+                  all(n["living_water"] == {"status": "reserved", "batches": [], "events": []} for n in leaves)
+                  and d["living_water"] == {"status": "reserved", "batches": [], "events": []})
+            check("tree-graph: root 汇总 == 各叶子求和（total/live/in_stock/delivered/sent/pending/done）",
+                  all(d["root"][k] == sum(n[k] for n in leaves) for k in
+                      ("total", "live", "in_stock", "delivered", "sent", "pending_queries", "done_queries")))
+            check("tree-graph: stats.by_status 与 leaves 一致 + status_labels 齐全",
+                  sum(d["stats"]["by_status"].values()) == len(leaves)
+                  and set(d["status_labels"]) == {"core", "active", "stopped", "sandbox", "pending_approval"}
+                  and d["stats"]["leaf_count"] == len(leaves))
+            # sandbox / pending_approval 预留：注入 sources.json 条目（阶段 3 可零改 UI 点亮）
+            src = json.loads((tools / "sources.json").read_text(encoding="utf-8"))
+            src.setdefault("sources", []).extend([
+                {"id": "sandbox_probe", "name": "活水新枝", "tree": "sandbox", "node": "probe",
+                 "priority": "P9", "expect": "", "note": "阶段3预留"},
+                {"id": "pending_probe", "name": "待审批新枝", "tree": "industry", "node": "pending-probe",
+                 "status": "pending_approval", "priority": "P9", "expect": "", "note": ""},
+            ])
+            (tools / "sources.json").write_text(json.dumps(src, ensure_ascii=False), encoding="utf-8")
+            with TestClient(wbapp.app) as client:
+                d2 = client.get("/api/tree-graph").json()
+            by2 = {n["id"]: n for n in d2["nodes"]}
+            check("tree-graph: sources.json 可声明 sandbox / pending_approval 预留节点（状态自动点亮）",
+                  (by2.get("sandbox/probe") or {}).get("status") == "sandbox"
+                  and (by2.get("industry/pending-probe") or {}).get("status") == "pending_approval"
+                  and d2["stats"]["by_status"].get("pending_approval") == 1,
+                  str(by2.get("sandbox/probe"))[:120])
+            # overview 行动卡计数
+            con = wdb.get_conn(dst)
+            try:
+                exp_t2 = touch2.eligible_followups(con)
+                exp_pending = con.execute("SELECT COUNT(*) FROM reply_events WHERE COALESCE(confirmed,0)=0 AND COALESCE(ignored,0)=0").fetchone()[0]
+                exp_drafts = con.execute("SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(status,'')<>'sent'").fetchone()[0]
+                rows = con.execute("SELECT tree_node_id, name, company, f_what, f_hook, f_pain, industry_tags FROM candidates "
+                                   "WHERE status NOT IN ('rejected','parked_qdd') AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' "
+                                   "AND COALESCE(f_pain,'')<>'' AND COALESCE(verified_email,'')<>'' "
+                                   "AND verify_status IN ('valid','safe','role_account') AND COALESCE(sent_on,'')='' "
+                                   "AND COALESCE(delivered_on,'')='' AND COALESCE(bucket,'')='terminal'").fetchall()
+                exp_non_anim = sum(1 for rr in rows if not daily_card.is_animatronics(rr))
+            finally:
+                con.close()
+            with patch.object(wbapp, "_fetch_quota", return_value=(20, 5, True, 3)), TestClient(wbapp.app) as client:
+                o = client.get("/api/overview").json()
+            check("overview: 新增行动卡计数（touch2 eligible/upcoming · replies_pending · non_anim_terminal_stock · drafts_pending_review）",
+                  o.get("touch2_eligible_count") == len(exp_t2["eligible"])
+                  and o.get("touch2_upcoming_count") == exp_t2["upcoming"]
+                  and o.get("replies_pending_count") == exp_pending
+                  and o.get("non_anim_terminal_stock") == exp_non_anim
+                  and o.get("drafts_pending_review_count") == exp_drafts,
+                  "t2=%s/%s reply=%s nonanim=%s drafts=%s" % (
+                      o.get("touch2_eligible_count"), o.get("touch2_upcoming_count"),
+                      o.get("replies_pending_count"), o.get("non_anim_terminal_stock"), o.get("drafts_pending_review_count")))
+
+
+def test_v32_frontend_static():
+    print("\n[M8] v3.2 前端静态：审稿台二级标签 + Touch 2 区 + 纯 SVG 图谱 + 抽屉 + 其余三页减负")
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    first_chunk = html[html.index('id="dsub-first"'):html.index('id="dsub-t2"')]
+    check("首封审稿: dsub-first 内原 DOM/交互零改动（draft-list / btn-repush / btn-sync-sent / ed-body / 改写区）",
+          all(x in first_chunk for x in ('id="draft-list"', 'id="btn-repush"', 'id="btn-sync-sent"',
+                                         'id="ed-subject"', 'id="ed-body"', 'id="rewrite-chips"', 'id="btn-ai"',
+                                         'id="qa-lights"', 'id="btn-save-draft"')))
+    check("审稿台二级子标签: 首封审稿（默认激活） | Touch 2 跟进（带待跟进/冷却中角标）",
+          'id="draft-subtabs"' in html and 'class="seg-btn active" data-dsub="first"' in html
+          and 'data-dsub="t2"' in html and 'id="t2-tab-badge"' in html
+          and "待跟进 " in html and "冷却中 " in html)
+    t2_chunk = html[html.index('id="dsub-t2"'):html.index("<!-- ═══════════ 4.")]
+    check("Touch 2 子视图: 左列表 4 筛选 + 右首封摘要/5 角度芯片/指令/生成/可编辑 Re: 主题正文/词数/QA/保存·推箱·跳过",
+          all(x in t2_chunk for x in ('data-t2filter="eligible"', 'data-t2filter="followups"',
+                                      'data-t2filter="upcoming"', 'data-t2filter="blocked"',
+                                      'id="t2-list"', 'id="t2-parent"', 'id="t2-angles"', 'data-angle="step_cad"',
+                                      'data-angle="wire_custom"', 'data-angle="sample_spec"', 'data-angle="referral_nudge"',
+                                      'data-angle="moq_restock"', 'id="t2-instruction"', 'id="t2-generate"',
+                                      'id="t2-subject"', 'id="t2-body"', 'id="t2-words"', 'id="t2-qa-lights"',
+                                      'id="t2-save"', 'id="t2-push"', 'id="t2-skip"', "55 词")))
+    check("Touch 2 API 路径齐全（eligible / list / generate / PUT / qa / push / skip）",
+          all(x in html for x in ("/api/followups/eligible", "/api/followups?status=all", "/api/followups/generate",
+                                  "/api/followups/' + fu.id + '/qa'", "/api/followups/' + fu.id + '/push'",
+                                  "/api/followups/' + fu.id + '/skip'", "/api/followups/' + fu.id,")))
+    check("Touch 2: 推箱 confirmDialog 二次确认 + 跳过填原因弹窗 + 按钮禁用防重入",
+          "安全推入草稿箱（Touch 2）？" in html and 'id="t2-skip-reason"' in html
+          and "function t2Generate" in html and "function t2Push" in html and "function t2Skip" in html
+          and "function renderT2Panel" in html and "x / 55 词" not in html and "' / 55 词'" in html)
+    check("获客树: 主屏只留工具栏 + 全宽 SVG 画布（拒绝力导向；三层左→右布局）",
+          all(x in html for x in ('id="view-tree"', 'id="graph-wrap"', 'id="tree-graph"', 'id="graph-status-filter"',
+                                   'data-gstatus="core"', 'data-gstatus="active"', 'data-gstatus="stopped"',
+                                   'data-gstatus="sandbox"', 'data-gstatus="pending_approval"',
+                                   'id="btn-graph-fit"', 'id="living-water-badge"', "活水待审批（0）",
+                                   'id="btn-open-strategy"', 'id="btn-open-library"'))
+          and html.index('id="tree-graph"') < html.index('id="strategy-drawer"'))
+    tree_chunk = html[html.index('id="view-tree"'):html.index("<!-- ═══════════ 5. 销售反馈回填")]
+    check("获客树: view-tree 内已无 5 张旧卡片（mode-editor / queue-table / sources-table / channels-table 全收进抽屉）",
+          all(x not in tree_chunk for x in ('id="mode-editor"', 'id="queue-table"', 'id="sources-table"',
+                                            'id="channels-table"', 'id="mode-active"', 'id="tree-groups"')))
+    check("抽屉: 策略设置（mode-editor + btn-mode-save）· 词库与台账（queue/sources/channels）· 节点溯源 3 Tab（漏斗/查询词/活水血缘）",
+          'id="strategy-drawer"' in html and 'id="library-drawer"' in html and 'id="node-drawer"' in html
+          and 'id="mode-editor"' in html and 'id="btn-mode-save"' in html and 'id="queue-table"' in html
+          and 'id="sources-table"' in html and 'id="channels-table"' in html
+          and 'data-ntab="funnel"' in html and 'data-ntab="queries"' in html and 'data-ntab="living"' in html
+          and 'id="btn-node-goleads"' in html and 'id="node-q-add"' in html and 'id="node-living"' in html
+          and 'data-lsub="queue"' in html and 'data-lsub="sources"' in html)
+    check("图谱 JS: 三次贝塞尔连线 + 滚轮缩放 + 拖拽平移 + 自适应居中 + 节点点击溯源 + 就地增删查询词",
+          all(x in html for x in ("function renderTreeGraph", "function openNodeDrawer", "function renderNodeDrawer",
+                                  "function bindGraphEvents", "function resetGraphView", "function addNodeQuery",
+                                  "function delNodeQuery", "' C ' +", "addEventListener('wheel'",
+                                  "addEventListener('mousedown'", "data-node-id", "node-q-del")))
+    check("总控: 4 张可点击行动卡 + 二级切换（今日行动与动态 | 额度与 3 日报告）",
+          all(x in html for x in ('id="overview-actions"', 'data-go="drafts-first"', 'data-go="drafts-t2"',
+                                  'data-go="feedback"', 'data-go="leads-terminal"', '待审首封', '待跟进 Touch 2',
+                                  '待确认回信', '非鬼屋终端现货', 'id="overview-subtabs"',
+                                  'data-osub="today"', 'data-osub="quota"', 'id="ov-pane-today"', 'id="ov-pane-quota"')))
+    check("总控: 动态筛选新增 followup「二次跟进」胶囊 + 事件标签 + 分组",
+          'data-afilter="followup"' in html and "二次跟进" in html
+          and "followup_generated: 'Touch 2 生成'" in html and "followup_pushed: 'Touch 2 推草稿箱'" in html
+          and "followup: 'warn'" in html)
+    check("线索池: 精简 6 列（优先级/公司与国家/邮箱与状态/树节点/阶段/详情）+ 背调抽屉来源血缘（含活水批次预留）",
+          all(x in html for x in ("<th>优先级</th><th>公司与国家</th><th>邮箱与状态</th><th>树节点</th><th>阶段</th><th>详情</th>",
+                                  'class="btn sm lead-detail"', "来源血缘", "活水批次 <b>预留（阶段 3）</b>")))
+    check("反馈页: 二级子标签（客户反馈回填默认 | 归因统计），待确认回信卡片与 :35 自动同步状态保留",
+          all(x in html for x in ('id="fb-subtabs"', 'data-fsub="fill"', 'data-fsub="summary"',
+                                  'id="fb-sub-fill"', 'id="fb-sub-summary"', 'id="reply-sched"',
+                                  'id="fb-table"', 'id="fb-sum-tree"', 'id="fb-sum-hook"')))
+    js = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    node_bin = shutil.which("node")
+    if node_bin:
+        with tempfile.TemporaryDirectory(prefix="wb_js32_") as jtmp:
+            jsp = Path(jtmp) / "index_check32.js"
+            jsp.write_text(js, encoding="utf-8")
+            pr = subprocess.run([node_bin, "--check", str(jsp)], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+        check("index.html: v3.2 内联 JS 语法通过 node --check", pr.returncode == 0, (pr.stderr or "")[:200])
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -3242,10 +3441,16 @@ def test_static_page_and_api_alignment():
                 ("GET", "/api/mode"), ("PUT", "/api/mode"), ("GET", "/api/queue"), ("POST", "/api/queue"),
                 ("DELETE", "/api/queue"), ("GET", "/api/feedback"), ("POST", "/api/feedback"),
                 ("POST", "/api/replies/sync"), ("GET", "/api/replies"),
-                ("POST", "/api/replies/{reply_id}/confirm")]
+                ("POST", "/api/replies/{reply_id}/confirm"),
+                ("GET", "/api/tree-graph"),
+                ("GET", "/api/followups/eligible"), ("GET", "/api/followups"),
+                ("POST", "/api/followups/generate"), ("PUT", "/api/followups/{followup_id}"),
+                ("POST", "/api/followups/{followup_id}/qa"), ("POST", "/api/followups/{followup_id}/push"),
+                ("POST", "/api/followups/{followup_id}/skip")]
     missing = [x for x in expected if (tuple(sorted([x[0]])), x[1]) not in routes]
-    check("API 对齐: app.py 提供前端用到的全部 23 条路由", not missing, str(missing))
+    check("API 对齐: app.py 提供前端用到的全部 31 条路由", not missing, str(missing))
     needles = ["/api/overview", "/api/activity", "/api/preview-card", "/api/tree-and-sources",
+               "/api/tree-graph", "/api/followups/eligible", "/api/followups/generate",
                "/api/candidates", "/api/candidates/' + id", "/api/drafts", "/api/drafts?date=",
                "/api/replies/sync", "/api/replies?status=pending&limit=200", "/api/drafts/' + d.id + '/qa'",
                "/api/drafts/' + d.id + '/ai-rewrite'", "/api/drafts/' + d.id + '/save-and-repush'",
@@ -3305,6 +3510,7 @@ def main():
                test_reply_auto_scheduler, test_review_fixes_round2,
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,
                test_touch2_qa, test_touch2_generate_push_api, test_touch2_sync_links,
+               test_v32_tree_graph_and_overview, test_v32_frontend_static,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
