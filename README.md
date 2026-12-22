@@ -42,7 +42,7 @@
 
 ## 当前阶段
 
-**当前形态（2026-12-21 收口）：日更改「按实数出卡、宁缺毋滥」；12-21 批次 10 封开发信已由人工从 `suzhi@robotreal.cn` 草稿箱发出，Sent 10 封、草稿箱余 40 封（12-15/16/17/18 旧批次，待销售审核）；12-21 新增四类终端词（P1 kit-shop 扩展 / P2 陪伴 / P3 农业 / P4 实验室）、鬼屋/特效单日上限 `animatronics_cap=1`；13:00 班实跑 A/B 分档背调 SOP + `--upgrade-role`（0 命中），Reoon 免费日额剩 51；test_invariants 338 条；pib (isento GmbH) 已升级具名个人邮 shota.okujava@pib.rocks（safe），digitec.ch 已判死；12-21 出卡优先级 P0–P4 分级 + P0 插队；工作台 v1 M0+M1 并行开发中（未合并）。**
+**当前形态（2026-12-21 收口）：日更改「按实数出卡、宁缺毋滥」；12-21 批次 10 封开发信已由人工从 `suzhi@robotreal.cn` 草稿箱发出，Sent 10 封、草稿箱余 40 封（12-15/16/17/18 旧批次，待销售审核）；12-21 新增四类终端词（P1 kit-shop 扩展 / P2 陪伴 / P3 农业 / P4 实验室）、鬼屋/特效单日上限 `animatronics_cap=1`；13:00 班实跑 A/B 分档背调 SOP + `--upgrade-role`（0 命中），Reoon 免费日额剩 51；test_invariants 345 条；pib (isento GmbH) 已升级具名个人邮 shota.okujava@pib.rocks（safe），digitec.ch 已判死；12-21 出卡优先级 P0–P4 分级 + P0 插队；工作台 v1 M0+M1 并行开发中（未合并）。**
 
 ```
 交付台账   三张卡共 40 家（12-04 19 家 / 12-09 11 家 / 12-14 10 家），sent_on 全部落库
@@ -773,7 +773,7 @@ f = sorted(glob.glob("02-线索/交销售-客户卡-第二批-*.xlsx"))[-1]
 | `mode.json` | **唯一策略真相**（tools/mode.json）：active_mode + fill/steady/scale 三档，含 card（terminal/channel_cap/catch_all_cap/cap）、harvest（term/chan/low_watermark）、watermarks（raw_low/high/verify 系数）、verify（target_remaining/min_loop_trigger）；sources.json 的 ratio 已迁出 |
 | `plan.py` | **当日行动计划（极薄算账口）**：`python tools/plan.py` 读 mode.json + candidates 水位 + verify_api.quota() 实时余额；待验目标按「len(KEYS)×20×系数」算（07:00 daily=0 不归零），追验按实时 daily_left ≥ min_loop_trigger 判断；输出 6 行 |
 | `health_check` | 体检：0x08 退格符 + 编译 + 关键规则自检（cron 第 0 步） |
-| `test_invariants` | **338 条**回归断言（选人优先级 / 额度熔断 / 归属解析 / 出卡门禁 / unknown·location 硬门禁 / 二阶段路由与质检 / 公关邮箱防线 / 渠道规格 / 结尾问号门禁 / 风险词·ccTLD·转写·插队·hook≤3·SKU≤4 / 渠道区域优先 / harvest_daily 403 快速退出 / **[17] 选邮分层·status_map 部门词·suggest_skus·4 道 QA 硬门禁** / **[18] unknown 3 天复验 1 次·坏 key 切换·推箱失败退出码** / **[19] mode.json 切档·plan.py 早班不归零·捞邮池 servo_hits=0 放行** / **[20] score=NULL·域精确匹配·SSRF 拦截·版本号邮箱·连续失败熔断** / **[21] animatronics_cap·新赛道路由·f.last 推导·欧陆头衔·upgrade-role 闭环** / **[22] 审查 P1+P2** / **[23] 大电商拦截·f_contact 直推·预算语义·退避** / **[24] P0–P4 分级·P0 插队·鬼屋沉底**） |
+| `test_invariants` | **345 条**回归断言（选人优先级 / 额度熔断 / 归属解析 / 出卡门禁 / unknown·location 硬门禁 / 二阶段路由与质检 / 公关邮箱防线 / 渠道规格 / 结尾问号门禁 / 风险词·ccTLD·转写·插队·hook≤3·SKU≤4 / 渠道区域优先 / harvest_daily 403 快速退出 / **[17] 选邮分层·status_map 部门词·suggest_skus·4 道 QA 硬门禁** / **[18] unknown 3 天复验 1 次·坏 key 切换·推箱失败退出码** / **[19] mode.json 切档·plan.py 早班不归零·捞邮池 servo_hits=0 放行** / **[20] score=NULL·域精确匹配·SSRF 拦截·版本号邮箱·连续失败熔断** / **[21] animatronics_cap·新赛道路由·f.last 推导·欧陆头衔·upgrade-role 闭环** / **[22] 审查 P1+P2** / **[23] 大电商拦截·f_contact 直推·预算语义·退避** / **[24] P0–P4 分级·P0 插队·鬼屋沉底** / **[25] person P1·Dr.-Ing.·Budget 收尾·hunter 直推·网络熔断**） |
 | `harvest_daily` | 每日 GitHub 生态源：读 `GITHUB_TOKEN`（环境变量 / `.env` 自动附带 `Authorization: Bearer`，未配静默匿名）；`X-RateLimit-Remaining=0` / `Retry-After` / 403·429 含 rate limit → 立即抛 `RateLimited`、保存已入库结果并打印 reset 优雅退出（不再 sleep 60s×3；实测 token 下 core.limit=5000） |
 | `report_3d` | 三日报告（含销售反馈闭环板块） |
 | `outreach_route` | **二阶段 · 开发信 5 级硬路由**：当日卡 → `_outreach_todo_YYYYMMDD.json`（drafts 全部出信、通常 10 家；宁缺毋滥时按实数；含 `pr_redirect` 78 词）；**2026-12-18 起**每条输出 `allowed_skus`（1–3 款带 weight/voltage/torque/comm/price_usd/price_tag/waterproof；CEO/pr=[]；SO-101/STS3215/TTL→12V TTL、微舵≤15g/两档配对、防水优先）/ `sku_source_ok`（目录缺失 false）/ `needs_referral_cta`（marketing/press/pr/formazione 等） |

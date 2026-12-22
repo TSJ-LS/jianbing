@@ -491,7 +491,8 @@ def _is_animatronics_row(r):
 
 
 _CONTACT_SPLIT_RE = re.compile(r"\s*(?:/|、|;|,|&|\band\b)\s*", re.I)
-_CONTACT_TITLE_RE = re.compile(r"^(?:Dr|Prof|Mr|Mrs|Ms|Mx|Ing|Dipl\.?\s*-?\s*Ing)\.?\s+", re.I)
+_CONTACT_TITLE_RE = re.compile(
+    r"^(?:(?:Prof|Dr|Dipl|Ing|Mr|Mrs|Ms|Mx)\.?(?:\s*[-–]\s*(?:Ing|Dr|Prof)\.?)?\s*)+", re.I)
 
 
 def extract_contact_names(contact):
@@ -507,8 +508,17 @@ def extract_contact_names(contact):
 
 
 def direct_upgrade_dm(row, extra_domains=None):
-    """已核实 f_contact 的终端：不请求 Tavily，直接生成 4 种常见邮箱格式。"""
+    """已核实 f_contact / hunter_name 的终端：不请求 Tavily，直接生成 4 种常见邮箱格式。
+
+    f_contact 为空但 hunter_name 非空时用 Hunter 姓名直推，不覆盖 Hunter 原有姓名。
+    """
     names = extract_contact_names(row["f_contact"] if "f_contact" in row.keys() else "")
+    source = "f_contact"
+    title = (row["f_contact_title"] if "f_contact_title" in row.keys() else "") or ""
+    if not names:
+        names = extract_contact_names(row["hunter_name"] if "hunter_name" in row.keys() else "")
+        source = "hunter_name"
+        title = (row["hunter_position"] if "hunter_position" in row.keys() else "") or ""
     if not names:
         return None
     root = (row["root_domain"] if "root_domain" in row.keys() else "") or ""
@@ -535,8 +545,7 @@ def direct_upgrade_dm(row, extra_domains=None):
     if not cands:
         return None
     return {"email": cands[0], "emails": cands, "name": " / ".join(names),
-            "title": (row["f_contact_title"] if "f_contact_title" in row.keys() else "") or "",
-            "source": "f_contact"}
+            "title": title, "source": source}
 
 
 def select_infer_targets(con, upgrade=False):
@@ -605,7 +614,7 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
         name, title = (dm.get("name") or "").strip(), (dm.get("title") or "").strip()
         dom = (r["domain"] or "").strip().lower()
         email = (dm.get("email") or "").strip().lower()
-        if dm.get("source") == "f_contact":
+        if dm.get("source") in ("f_contact", "hunter_name"):
             cand_list = [x.strip().lower() for x in (dm.get("emails") or []) if x]
         else:
             cand_list = [email] if email else []

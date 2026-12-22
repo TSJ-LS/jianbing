@@ -327,7 +327,7 @@ def _region_rank_value(r):
     try:
         from verify_api import region_rank
         return region_rank(field(r, "location"))
-    except Exception:
+    except (ImportError, AttributeError):
         return 1
 
 
@@ -344,7 +344,6 @@ def priority_of(r):
         return ov
     bucket = (r["bucket"] if "bucket" in r.keys() else "") or ""
     backed = bool(field(r, "f_hook"))
-    named = bool(field(r, "hunter_name") or field(r, "f_contact"))
     named_pos = bool((field(r, "hunter_name") and field(r, "hunter_position")) or
                      (field(r, "f_contact") and field(r, "f_contact_title")))
     h = _int_field(r, "servo_hits")
@@ -363,7 +362,7 @@ def priority_of(r):
 
     if is_animatronics(r):
         return "P3"
-    if backed and (named_pos or (etype == "personal" and vstat in ("safe", "valid"))):
+    if backed and (named_pos or (etype in ("personal", "person") and vstat in ("safe", "valid"))):
         return "P1"
     if backed and (reg == 0 or h >= 5):
         return "P2"

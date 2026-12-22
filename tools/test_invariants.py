@@ -920,6 +920,7 @@ def main():
         check("quota: 余额查询失败的 key 置 0（不塞 20）",
               _d18 == 0 and _ok18 is False and _va.DAILY_LEFT == {"k1": 0, "k2": 0}, str(_va.DAILY_LEFT))
         _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT, _va.used = ["k1", "k2"], {"k1": 1, "k2": 1}, {}, 0
+        _va.reset_runtime_state()
         _seq18 = []
         class _Resp18:
             def __enter__(self): return self
@@ -1335,6 +1336,7 @@ def main():
     try:
         _va.KEYS, _va.DAILY_LEFT, _va.INSTANT_LEFT, _va.used, _va.DB = ["k1"], {"k1": 1}, {}, 0, _db23
         _va.time.sleep = lambda *a: None
+        _va.reset_runtime_state()
         class _FailOpen23:
             def __enter__(self): raise TimeoutError("net down")
             def __exit__(self, *a): return False
@@ -1342,6 +1344,7 @@ def main():
         _st23, _ = _va.verify("a@b.com", 5)
         check("verify: 瞬时失败不扣 used/DAILY_LEFT", _st23 == "error" and _va.used == 0 and _va.DAILY_LEFT.get("k1") == 1,
               f"{_st23} used={_va.used} dl={_va.DAILY_LEFT}")
+        _va.reset_runtime_state()   # 上一步瞬时失败已把 k1 记入本轮 bad_keys；单独测有效响应
         class _OkOpen23:
             def __enter__(self): return self
             def __exit__(self, *a): return False
@@ -1415,6 +1418,87 @@ def main():
           str([x["id"] for x in _merged24]))
     check("daily_card: prio_rank 映射 P0=0 … P4=4",
           [dc.prio_rank(_r24(prio_override=p)) for p in ("P0", "P1", "P2", "P3", "P4")] == [0, 1, 2, 3, 4])
+
+
+    # ── [25] 2026-12-22 A 线审查修复：person P1 / Dr.-Ing. / Budget / hunter 直推 / 网络熔断 ──
+    print()
+    print("[25] 2026-12-22 审查修复：person P1 / Dr.-Ing. / phase_upgrade Budget / hunter 直推 / 熔断")
+    _b25 = dict(_base24)
+    check("daily_card: email_type=person 同样拿 P1（兼容 Hunter 标记）",
+          dc.priority_of(dict(_b25, email_type="person", verify_status="safe")) == "P1")
+    check("email_hunt: Dr.-Ing. / Prof. Dr.-Ing. 头衔正确剥离",
+          _eh19.extract_contact_names("Dr.-Ing. Hans Mueller") == ["Hans Mueller"]
+          and _eh19.extract_contact_names("Prof. Dr.-Ing. Hans Mueller") == ["Hans Mueller"])
+    _hr25 = {"root_domain": "acme.com", "domain": "acme.com", "f_contact": "",
+             "f_contact_title": "", "hunter_name": "Jane Doe", "hunter_position": "CTO",
+             "hunter_email": "jane@acme.com", "emails": "info@acme.com",
+             "company_size": None, "employees_count": None}
+    _hd25 = _eh19.direct_upgrade_dm(_hr25)
+    check("email_hunt: hunter_name 直接本地直推，不要求 f_contact / Tavily",
+          _hd25 and _hd25.get("source") == "hunter_name"
+          and _hd25.get("name") == "Jane Doe"
+          and "jane.doe@acme.com" in _hd25.get("emails", []),
+          str(_hd25))
+    # phase_upgrade 遇 Budget 正常返回（不抛异常）
+    _pg25 = _sq18.connect(":memory:")
+    _pg25.row_factory = _sq18.Row
+    _orig_pool25, _orig_verify25 = _va._upgrade_pool, _va.verify
+    _orig_keys25, _orig_dl25 = _va.KEYS, _va.DAILY_LEFT
+    try:
+        _row25 = {"id": 1, "name": "TestCo", "domain": "test.com", "servo_hits": 1,
+                  "bucket": "terminal", "location": "德国", "hunter_name": "",
+                  "hunter_position": "", "hunter_email": "", "f_contact": "",
+                  "f_contact_title": "", "f_timing": "", "industry_tags": "",
+                  "f_what": "robot", "verify_note": "", "emails": "a@test.com",
+                  "inferred_dm": '{"email":"a@test.com","emails":["a@test.com"],"name":"A","title":"CEO"}',
+                  "verified_email": "", "verify_status": "role_account", "tree_node_id": "", "company": ""}
+        _va._upgrade_pool = lambda con: [_row25]
+        def _boom_budget(*a, **k): raise _va.Budget()
+        _va.verify = _boom_budget
+        _pg25.execute("CREATE TABLE t (x INT)")
+        _va.KEYS, _va.DAILY_LEFT = ["k1"], {"k1": 1}
+        _va.reset_runtime_state()
+        _hit25 = {"budget": False}
+        def _boom_budget2(*a, **k):
+            _hit25["budget"] = True
+            raise _va.Budget()
+        _va.verify = _boom_budget2
+        _va.phase_upgrade(_pg25, 10)
+        check("verify phase_upgrade: 中途 Budget 正常收尾（不抛出）",
+              _hit25["budget"] is True)
+    except _va.Budget:
+        check("verify phase_upgrade: 中途 Budget 正常收尾（不抛出）", False)
+    except Exception as _ex25:
+        check("verify phase_upgrade: 中途 Budget 正常收尾（不抛出）", False, repr(_ex25))
+    finally:
+        _va._upgrade_pool, _va.verify = _orig_pool25, _orig_verify25
+        _va.KEYS, _va.DAILY_LEFT = _orig_keys25, _orig_dl25
+        _va.reset_runtime_state()
+        _pg25.close()
+    # 全局网络熔断：2 条错误冷却 60s；累计第 2 次冷却后熔断
+    _orig_sleep25 = _va.time.sleep
+    _va.time.sleep = lambda *a: None
+    try:
+        _va.reset_runtime_state()
+        _r25 = [_va._net_record_failure() for _ in range(4)]
+        check("verify: 全局连续网络异常两轮冷却后熔断",
+              _r25[:3] == [False, False, False] and _r25[3] is True
+              and _va.NET_STATE.get("open") is True,
+              f"{_r25} state={_va.NET_STATE}")
+        _ok25, _odl25 = _va.KEYS, _va.DAILY_LEFT
+        try:
+            _va.KEYS, _va.DAILY_LEFT = ["k1"], {"k1": 1}
+            _va.reset_runtime_state()
+            _va.RUN_BAD_KEYS.add("k1")
+            check("verify: RUN_BAD_KEYS 在本轮 pick_key 中跳过坏 key",
+                  _va.pick_key() is None, str(_va.RUN_BAD_KEYS))
+        finally:
+            _va.KEYS, _va.DAILY_LEFT = _ok25, _odl25
+    finally:
+        _va.time.sleep = _orig_sleep25
+        _va.reset_runtime_state()
+    check("harvest_tavily: 未使用的 urllib.error import 已移除",
+          "import urllib.error" not in (Path(__file__).resolve().parent / "harvest_tavily.py").read_text(encoding="utf-8"))
 
     return 1 if FAILED else 0
 

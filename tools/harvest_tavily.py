@@ -20,7 +20,6 @@ import sqlite3
 import sys
 import time
 import urllib.request
-import urllib.error
 from datetime import date
 from pathlib import Path
 

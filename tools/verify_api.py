@@ -222,9 +222,41 @@ INSTANT_LEFT = {}       # key -> 一次性余额（仅 --allow-instant 时并入
 used = 0
 
 
+RUN_BAD_KEYS = set()
+NET_STATE = {"consec": 0, "cooldowns": 0, "open": False}
+NET_COOLDOWN_AFTER = 2
+NET_COOLDOWNS_MAX = 2
+
+
+def reset_runtime_state():
+    RUN_BAD_KEYS.clear()
+    NET_STATE.update({"consec": 0, "cooldowns": 0, "open": False})
+
+
+def _net_record_failure():
+    """本轮连续网络异常计数：2 条 → 冷却 60s；累计 2 次冷却 → 熔断本批。"""
+    if NET_STATE["open"]:
+        return True
+    NET_STATE["consec"] += 1
+    if NET_STATE["consec"] >= NET_COOLDOWN_AFTER:
+        NET_STATE["cooldowns"] += 1
+        if NET_STATE["cooldowns"] >= NET_COOLDOWNS_MAX:
+            NET_STATE["open"] = True
+            print("  ⛔ 连续网络异常触发熔断，停止本批（避免整池空转）")
+            return True
+        print("  ⏸ 连续 2 条网络异常，冷却 60 秒")
+        time.sleep(60)
+        NET_STATE["consec"] = 0
+    return False
+
+
+def _net_record_success():
+    NET_STATE["consec"] = 0
+
+
 def pick_key(exclude=None):
     """取一个还有当日额度的 key；都没有则返回 None。exclude 用于本轮瞬时失败跳过。"""
-    skip = set(exclude or ())
+    skip = set(exclude or ()) | set(RUN_BAD_KEYS)
     for k in KEYS:
         if k not in skip and DAILY_LEFT.get(k, 0) > 0:
             return k
@@ -308,7 +340,8 @@ def verify(email, budget):
         if fatal_key:
             DAILY_LEFT[k] = 0
         else:
-            skipped_keys.add(k)     # 瞬时失败：仅本次跳过，不把 key 饿死
+            skipped_keys.add(k)     # 瞬时失败：仅本次跳过，不把 key 永久饿死
+        RUN_BAD_KEYS.add(k)         # 本轮运行级跳过：避免下一个邮箱重复踩坏 key
         if tried_keys >= len(KEYS) or pick_key(skipped_keys) is None:
             return last
 
@@ -618,6 +651,11 @@ def phase_upgrade(con, budget):
     rows.sort(key=lambda r: (phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
     print(f"【UPGRADE】role_account 决策人升级：{len(rows)} 条候选\n")
     for r in rows:
+        if NET_STATE["open"]:
+            break
+        if pick_key() is None:
+            print("  ⛔ 无可用 key（本轮已失效或额度耗尽），停止 upgrade")
+            break
         try:
             dm = json.loads(r["inferred_dm"] or "{}")
         except Exception:
@@ -627,7 +665,7 @@ def phase_upgrade(con, budget):
             e0 = str(dm["email"]).strip().lower()
             if e0 and e0 not in cands:
                 cands.insert(0, e0)
-        cap = 16 if dm.get("source") == "f_contact" else 4
+        cap = 16 if dm.get("source") in ("f_contact", "hunter_name") else 4
         cands = list(dict.fromkeys(cands))[:cap]
         if not cands:
             continue
@@ -645,14 +683,27 @@ def phase_upgrade(con, budget):
                     break
             return log, best, best_status
 
-        log, best, best_status = _try_round()
+        try:
+            log, best, best_status = _try_round()
+        except Budget:
+            print("  ⛔ 额度用完，结束 upgrade")
+            con.commit()
+            return
         # 全部瞬时网络失败：延迟补验 1 次，不写 [upgrade]，避免误封
         _states = [x.split("=", 1)[-1] for x in log]
         if best_status not in GOOD and _states and all(s in ("error", "http_error") for s in _states):
+            if _net_record_failure():
+                break
             time.sleep(5)
-            log, best, best_status = _try_round()
+            try:
+                log, best, best_status = _try_round()
+            except Budget:
+                print("  ⛔ 额度用完，结束 upgrade")
+                con.commit()
+                return
             _states = [x.split("=", 1)[-1] for x in log]
         if best_status in GOOD and best:
+            _net_record_success()
             note = (" / ".join(log)[:170] + " [upgrade]").strip()
             rec(con, r["id"], best_status, best, note)
             promote_inferred_dm(con, r["id"], best, best_status)
@@ -685,8 +736,13 @@ def phase_a(con, budget, only_ids=None, _allow_retry=True):
     rows.sort(key=lambda r: (phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
     print(f"【A】验证已抓到的邮箱：{len(rows)} 条候选\n")
     retry_ids = []
-    consec_fail = 0
     for r in rows:
+        if NET_STATE["open"]:
+            print("  ⛔ 网络熔断中，停止本批")
+            break
+        if pick_key() is None:
+            print("  ⛔ 无可用 key（本轮已失效或额度耗尽），停止本批")
+            break
         # 2026-12-18：把实名证据（hunter_email / inferred_dm）传给 rank_emails 排第 0 位
         _named = []
         for _k in ("hunter_email", "hunter_email2"):
@@ -754,19 +810,16 @@ def phase_a(con, budget, only_ids=None, _allow_retry=True):
         rec(con, r["id"], st_final, best, " / ".join(log)[:180], verified=not _transient)
         if _transient:
             retry_ids.append(r["id"])
-            consec_fail += 1
-            if consec_fail >= 2:
-                print("  ⏸ 连续 2 条网络异常，冷却 60 秒")
-                time.sleep(60)
-                consec_fail = 0
+            if _net_record_failure():
+                break
         else:
-            consec_fail = 0
+            _net_record_success()
         if best_status in GOOD and best:
             promote_inferred_dm(con, r["id"], best, best_status)
         mark = "✅" if best_status in GOOD else ("◐" if best_status in ROLE else "✗")
         print(f"  {mark} {r['name'][:22]:<24}{(r['domain'] or '')[:24]:<26}{st_final:<14}{' / '.join(log)[:60]}")
 
-    if _allow_retry and retry_ids:
+    if _allow_retry and retry_ids and not NET_STATE["open"]:
         time.sleep(5)
         ids = list(dict.fromkeys(retry_ids))
         print(f"  ↻ 瞬时失败延迟补验 {len(ids)} 家（不写 [recheck]）")
@@ -791,6 +844,9 @@ def phase_b(con, budget):
           f"（每域上限 {per} 条 = 1 对照 + {len(GUESSES)} 前缀；"
           f"预计消耗 ≤{len(rows) * per}）\n")
     for r in rows:
+        if NET_STATE["open"] or pick_key() is None:
+            print("  ⛔ 网络熔断/无可用 key，停止 phase B")
+            break
         if is_banned_location(r["location"]):
             continue
         dom = (r["domain"] or "").replace("https://", "").replace("http://", "").strip("/")
@@ -878,6 +934,7 @@ def main():
     con = sqlite3.connect(DB, timeout=30)
     con.row_factory = sqlite3.Row
     ensure(con)
+    reset_runtime_state()
 
     if a.report:
         report(con)
