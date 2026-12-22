@@ -210,51 +210,51 @@ def find_existing(M, folder, needle):
     return hits
 ```
 
-### 2.11 相关代码：扫描已发送回填 `sent_on`
+### 2.11 相关代码：扫描已发送回填 `sent_on` / `sent_message_id`（2026-12-22 升级）
+
+`tools/outreach_push.sync_sent(con, env, days=30)`（原 2 参调用兼容）：
+
+- 用 `email.message_from_bytes` + `decode_header` 解析 `TO / DATE / SUBJECT / MESSAGE-ID`（多行折叠头 / 编码主题都正确）；
+- **解耦回填**：即使 `candidates.sent_on` 已有值，只要匹配草稿的 `outreach_drafts.sent_message_id` 为空，也把 Sent 里最终生成的 Message-ID 与 `sent_at` 回填（Webmail 点击发送会重新生成 Message-ID，草稿箱里的 ID 不能用于匹配回信）；
+- `sent_on` 优先用邮件 `Date` 头转本地日期，解析失败回落 `date.today()`；已有 `sent_on` 不覆盖；
+- 草稿匹配：① `LOWER(recipient_email)=LOWER(to_addr)` 且规范化主题一致；② 销售改过主题时，兜底同收件人 14 天内已推且 `sent_message_id` 为空的最近一行；
+- 只在字段为空时写，幂等；全程 `M.select(..., readonly=True)` + `BODY.PEEK[HEADER.FIELDS (TO DATE SUBJECT MESSAGE-ID)]`；
+- 会在内部幂等补列 `outreach_drafts.sent_message_id / sent_at`（迁移与备份由 `workbench.db.migrate_reply_sync` 负责）。
 
 ```python
-def sync_sent(con, env):
-    """扫 Sent 近 7 天收件人，回填 candidates.sent_on（幂等）"""
+def sync_sent(con, env, days=30):
+    """扫 Sent 近 days 天：回填 candidates.sent_on 与 outreach_drafts.sent_message_id / sent_at（幂等）。"""
+    _ensure_sent_cols(con)
     M = imap_connect(env)
-    sent = find_folder(M, "\\Sent", ("sent",))
-    if not sent:
-        print("找不到已发送文件夹"); M.logout(); return 1
-    M.select('"' + sent + '"', readonly=True)
-    _d = date.today() - timedelta(days=7)
-    _months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    since = "%02d-%s-%d" % (_d.day, _months[_d.month - 1], _d.year)
-    typ, data = M.search(None, "SINCE", since)
-    ids = (data[0].split() if typ == "OK" and data and data[0] else [])
-    print("近 7 天 Sent 邮件 %d 封" % len(ids))
-    hit = 0
-    for i in ids:
-        typ, msg = M.fetch(i, "(BODY.PEEK[HEADER.FIELDS (TO DATE SUBJECT)])")
-        if typ != "OK" or not msg or not msg[0]:
-            continue
-        raw = msg[0][1].decode("utf-8", "replace")
-        to_line = ""
-        for line in raw.splitlines():
-            if line.lower().startswith("to:"):
-                to_line = line[3:].strip()
-        addrs = [a for _, a in getaddresses([to_line])]
-        for a in addrs:
-            r = con.execute("""SELECT d.candidate_id FROM outreach_drafts d
-                  WHERE LOWER(d.recipient_email)=LOWER(?)""", (a,)).fetchone()
-            if not r:
-                continue
-            c = con.execute("SELECT sent_on FROM candidates WHERE id=?", (r[0],)).fetchone()
-            if c and not c[0]:
-                con.execute("UPDATE candidates SET sent_on=? WHERE id=?",
-                            (date.today().isoformat(), r[0]))
-                con.execute("UPDATE outreach_drafts SET status='sent' WHERE candidate_id=? AND LOWER(recipient_email)=LOWER(?)", (r[0], a))
-                hit += 1
-                print("  回填 sent_on：%s" % a)
-    con.commit()
-    M.logout()
-    print("回填 %d 家" % hit)
-    return 0
+    try:
+        sent = find_folder(M, "\\Sent", ("sent",))
+        M.select('"' + sent + '"', readonly=True)
+        since = (date.today() - timedelta(days=max(1, int(days or 30)))).strftime("%d-%b-%Y")
+        typ, data = M.search(None, "SINCE", since)
+        for i in (data[0].split() if typ == "OK" and data and data[0] else []):
+            typ, msg = M.fetch(i, "(BODY.PEEK[HEADER.FIELDS (TO DATE SUBJECT MESSAGE-ID)])")
+            m = message_from_bytes(msg[0][1])
+            mid = _hdr(m, "Message-ID").strip()
+            sent_day, sent_dt = _parse_mail_date_local(_hdr(m, "Date"))
+            for a in [a for _, a in getaddresses([_hdr(m, "To")]) if a]:
+                d = _match_sent_draft(con, a, _hdr(m, "Subject"), sent_day)   # 主题一致 → 14 天兜底
+                if not d:
+                    continue
+                if mid and not d["sent_message_id"]:
+                    con.execute("UPDATE outreach_drafts SET sent_message_id=?, status='sent' "
+                                "WHERE id=? AND COALESCE(sent_message_id,'')=''", (mid, d["id"]))
+                if sent_dt and not d["sent_at"]:
+                    con.execute("UPDATE outreach_drafts SET sent_at=? WHERE id=? AND COALESCE(sent_at,'')=''",
+                                (sent_dt, d["id"]))
+                con.execute("UPDATE candidates SET sent_on=? WHERE id=? AND COALESCE(sent_on,'')=''",
+                            (sent_day or date.today().isoformat(), d["candidate_id"]))
+        con.commit()
+        return 0
+    finally:
+        M.logout()
 ```
+
+> 完整实现与 `_match_sent_draft` 等辅助函数见 `tools/outreach_push.py`；回信 / 退信只读同步见 2.14 与 `docs/回信退信同步-reply_sync.md`。
 
 ### 2.12 使用命令
 
@@ -268,8 +268,14 @@ python tools/outreach_push.py --date 2026-12-21 --dry-run
 # 推一封测试稿到指定邮箱（验证 IMAP 配置）
 python tools/outreach_push.py --push-test your-address@example.com
 
-# 扫描已发送回填 sent_on
+# 扫描已发送回填 sent_on（旧 CLI，等价 sync_sent(days=30)；现在还会补 sent_message_id / sent_at）
 python tools/outreach_push.py --sync-sent
+
+# 只读扫描回信 / 退信（INBOX + 垃圾邮件 + Archive；readonly + BODY.PEEK）
+python tools/reply_sync.py --days 30
+
+# 低频合并同步（sync_sent → reply_sync；内置 07:00/08:15/13:00 窗口保护 + 文件锁；建议每小时第 35 分）
+python tools/reply_sync_cron.py
 ```
 
 ### 2.13 当前草稿状态
@@ -278,6 +284,16 @@ python tools/outreach_push.py --sync-sent
 - **12-21 批次 10 封已发送**（Sent 10，`sent_on=2026-12-21`）；**12-22 批次 10 封已推入草稿箱待发**；当前草稿箱实测 **39 封**（含历史旧稿，销售可能已处理部分）；
 - 发件人显示名：`Suzhi Ou`；
 - 草稿状态：**当前 39 封待销售审核后手动发送**。
+- **12-22 09:54 首次只读同步**：Sent 近 30 天 22 封 → 回填 `sent_message_id` 22 条 / `sent_at` 22 条（12-15 批 10/10、12-21 批 10/10、12-16 批 1/10、12-22 批 1/10；12-17 / 12-18 批未发）；INBOX 30 天 2 封均为阿里系统通知、垃圾邮件 0 封 → 新增回信 / 退信 0 条（详见 `docs/回信退信同步-reply_sync.md`）。
+
+### 2.14 回信 / 退信只读同步（reply_sync，2026-12-22 新增）
+
+- **只读纪律**：INBOX / 垃圾邮件（`\Junk`，modified-UTF7 名 `&V4NXPpCuTvY-`）/ `\Archive` 全部 `select(..., readonly=True)` + `BODY.PEEK[...]`，不改未读态、不 STORE / EXPUNGE；**不自动改 `candidates.status / verify_status`**。
+- **增量游标**：`imap_cursors(folder, uidvalidity, last_uid)`；首次或 UIDVALIDITY 变更按 `SINCE` 回看 30 天；之后 `UID <last_uid+1>:*` 增量；另按 `message_id` 去重。
+- **分类**：bounced（DSN `Final-Recipient` / `Original-Recipient`）→ ooo（Auto-Submitted 等）→ replied / referral（`In-Reply-To` 命中 `outreach_drafts.sent_message_id` → 发件人邮箱 → 同主域 + 剥前缀主题）。
+- **落库**：`reply_events(confirmed=0)` 待人工确认（工作台「销售反馈回填 → 待确认回信 / 退信」）；确认才写 `feedback`；退信只有显式勾选 `mark_invalid` 才标 `verify_status='invalid'`。
+- **文件夹（阿里企业邮实测名称）**：`INBOX`（uidvalidity 2）、`垃圾邮件`（uidvalidity 3，0 封）、`已发送`、`草稿`、`已删除邮件`；无 `\Archive`。
+- **完整手册**：`docs/回信退信同步-reply_sync.md`。
 
 ---
 
@@ -468,7 +484,8 @@ IMAP 协议对非 ASCII 文件夹名使用 modified UTF-7 编码。代码通过 
 
 | 内容 | 位置 |
 |---|---|
-| IMAP 连接 / 草稿推送 / 已发送回填 | `tools/outreach_push.py` |
+| IMAP 连接 / 草稿推送 / 已发送回填（sent_on + sent_message_id） | `tools/outreach_push.py` |
+| 回信 / 退信只读同步（INBOX + 垃圾邮件 + Archive） | `tools/reply_sync.py`（低频脚本 `tools/reply_sync_cron.py`；手册 `docs/回信退信同步-reply_sync.md`） |
 | 邮件配置项 | `.env`（不入文档、不截图、不转发） |
 | 开发信草稿引擎说明 | `00-方案/17-开发信草稿引擎.md` |
 | 日更管线说明 | `00-方案/14-日更管线.md` |
