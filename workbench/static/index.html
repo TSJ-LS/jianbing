@@ -1756,6 +1756,7 @@ select.input { padding-right: 6px; }
     feedback: '已有销售反馈', 'unsubscribe:email': '邮箱在退订黑名单', 'unsubscribe:domain': '域名在退订黑名单',
     'verify_status:invalid': '邮箱验证 invalid', 'verify_status:spamtrap': '邮箱 spamtrap',
     'candidate_status:rejected': '线索已判死 rejected', 'candidate_status:parked_qdd': '已转关节电机储备',
+    'candidate_bucket:hard_reject': 'bucket=hard_reject（B 线已发单判硬剔）',
     'followup_status:pushed': '已有跟进已推草稿箱', 'followup_status:sent': '已有跟进已发', 'followup_status:skipped': '已有跟进已跳过',
     out_of_window: '超出 30 天窗口', not_sent: '首封缺真实发信 ID / sent_at', sent_at_unparseable: 'sent_at 无法解析'
   };
@@ -1898,7 +1899,7 @@ select.input { padding-right: 6px; }
     $('#t2-save').disabled = !editable;
     $('#t2-push').disabled = !editable;
     $('#t2-skip').disabled = !editable;
-    const canGen = (state.t2.selected && state.t2.selected.kind === 'eligible') || (fu && fu.status === 'draft');
+    const canGen = ((state.t2.selected && state.t2.selected.kind === 'eligible') && !fu) || (fu && fu.status === 'draft');
     $('#t2-generate').disabled = !canGen;
     $('#t2-instruction').disabled = !canGen;
     $('#t2-generate').textContent = fu ? 'DeepSeek 重写' : 'DeepSeek 生成';
@@ -2000,9 +2001,9 @@ select.input { padding-right: 6px; }
       if (res.warning) openModal({ title: '推箱完成 · 需人工清理', body: '<p>' + esc(res.warning) + '</p>', actions: [{ label: '知道了', cls: 'primary', onClick: closeModal }] });
       await loadT2(true);
       state.t2.followup = ((state.t2.followups && state.t2.followups.items) || []).find(x => x.id === fu.id) || null;
+      if (state.t2.followup) state.t2.selected = { kind: 'followup', id: state.t2.followup.id, parentId: state.t2.followup.parent_draft_id };
       renderT2List(); renderT2Panel();
-    } catch (e) { showErrorModal('Touch 2 推箱失败', e); try { await loadT2(true); } catch (e2) {} }
-    finally { btn.disabled = false; }
+    } catch (e) { showErrorModal('Touch 2 推箱失败', e); try { await loadT2(true); } catch (e2) {} btn.disabled = false; }
   }
 
   function t2Skip() {
@@ -2021,6 +2022,7 @@ select.input { padding-right: 6px; }
               toast('已跳过该条 Touch 2 跟进');
               await loadT2(true);
               state.t2.followup = ((state.t2.followups && state.t2.followups.items) || []).find(x => x.id === fu.id) || null;
+              if (state.t2.followup) state.t2.selected = { kind: 'followup', id: state.t2.followup.id, parentId: state.t2.followup.parent_draft_id };
               renderT2List(); renderT2Panel();
             } catch (e) { showErrorModal('跳过失败', e); }
           } }
@@ -2163,19 +2165,23 @@ select.input { padding-right: 6px; }
       applyGraphTransform();
     }, { passive: false });
     let drag = null;
+    let dragMoved = false;
     svg.addEventListener('mousedown', (ev) => {
       if (ev.button !== 0) return;
       drag = { x: ev.clientX, y: ev.clientY, tx: state.graphView.tx, ty: state.graphView.ty };
+      dragMoved = false;
       wrap.classList.add('dragging');
     });
     window.addEventListener('mousemove', (ev) => {
       if (!drag) return;
+      if (Math.abs(ev.clientX - drag.x) > 4 || Math.abs(ev.clientY - drag.y) > 4) dragMoved = true;
       state.graphView.tx = drag.tx + (ev.clientX - drag.x);
       state.graphView.ty = drag.ty + (ev.clientY - drag.y);
       applyGraphTransform();
     });
     window.addEventListener('mouseup', () => { if (drag) { drag = null; wrap.classList.remove('dragging'); } });
     svg.addEventListener('click', (ev) => {
+      if (dragMoved) { dragMoved = false; return; }
       const g = ev.target.closest ? ev.target.closest('.gnode') : null;
       if (!g) return;
       const nid = g.getAttribute('data-node-id');
@@ -2411,6 +2417,12 @@ select.input { padding-right: 6px; }
   }
 
   async function loadFeedbackTab(preserveEdits) {
+    if (preserveEdits) {
+      $$('#fb-tbody .fb-note').forEach(el => {
+        const cid = el.getAttribute('data-cid');
+        if (cid != null) state.feedback.notes[String(cid)] = el.value;
+      });
+    }
     try {
       const data = await api('/api/feedback');
       state.feedback.data = data;
@@ -2512,6 +2524,9 @@ select.input { padding-right: 6px; }
     tbody.innerHTML = list.map(c => {
       const latest = c.latest_feedback;
       const picked = state.feedback.picks[c.id] || (latest && FB_RESULTS.includes(latest.result) ? latest.result : '');
+      const noteKey = String(c.id);
+      const noteVal = Object.prototype.hasOwnProperty.call(state.feedback.notes || {}, noteKey)
+        ? state.feedback.notes[noteKey] : ((latest && latest.note) || '');
       const btns = FB_RESULTS.map(r => '<button class="pill fb-result' + (picked === r ? ' active' : '') + '" data-cid="' + c.id + '" data-result="' + esc(r) + '">' + esc(r) + '</button>').join('');
       return '<tr data-fbrow="' + c.id + '">' +
         '<td><strong>' + esc(c.company || ('#' + c.id)) + '</strong><div class="muted">#' + c.id + ' · ' + esc(c.location || '') + '</div></td>' +
@@ -2519,7 +2534,7 @@ select.input { padding-right: 6px; }
         '<td>' + esc(c.sent_on || '—') + '<div class="muted">' + esc(c.recipient_email || c.verified_email || '') + '</div></td>' +
         '<td style="max-width:220px">' + esc(c.subject || '—') + '<div class="muted">' + esc(c.card_date || '') + ' · ' + esc(c.hook_type || '—') + '</div></td>' +
         '<td><div class="fb-actions">' + btns + '</div></td>' +
-        '<td><input class="input fb-note" data-cid="' + c.id + '" placeholder="备注（可选）" value="' + esc((latest && latest.note) || '') + '"></td>' +
+        '<td><input class="input fb-note" data-cid="' + c.id + '" placeholder="备注（可选）" value="' + esc(noteVal) + '"></td>' +
         '<td><button class="btn primary sm fb-save" data-cid="' + c.id + '">保存反馈</button></td></tr>';
     }).join('');
   }

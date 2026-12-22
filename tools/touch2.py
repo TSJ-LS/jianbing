@@ -35,7 +35,6 @@ MAX_CAL_DAYS = 30
 OOO_EXTRA_DAYS = 7
 MAX_WORDS = 55
 MAX_RETRIES = 2
-SIGNOFF = "Best,\nSuzhi Ou"
 
 ANGLE_ORDER = ("step_cad", "wire_custom", "sample_spec", "referral_nudge", "moq_restock")
 ANGLES = {
@@ -60,6 +59,7 @@ BANNED_PHRASES = (
 )
 
 _SKU_RE = re.compile(r"\b[A-Z]{2,4}-[A-Z0-9]{1,}(?:-[A-Z0-9]+)*\b")
+_SKU_CI_RE = re.compile(r"\b[A-Za-z]{2,4}-[A-Za-z0-9]{1,}(?:-[A-Za-z0-9]+)*\b")
 _PRICE_RE = re.compile(
     r"(?:US\$|\$|EUR\s?|€|£|¥)\s?\d+(?:[.,]\d+)?|\b\d+(?:[.,]\d+)?\s*(?:USD|EUR|RMB|CNY)\b")
 _SIG_RE = re.compile(r"(?is)\s*Best,\s*\n?\s*Suzhi Ou\s*$")
@@ -68,6 +68,15 @@ _SUBJ_PREFIX_RE = re.compile(
 _GENERIC_LOCAL_RE = re.compile(
     r"^(info|infodesk|sales|support|contact|hello|hi|office|admin|service|enquiry|inquiry|"
     r"order|orders|shop|mail|team|marketing|hr|careers)([+._-].*)?$", re.I)
+
+
+def _sku_tokens(text):
+    """SKU 候选：原大写严格式 ∪ 大小写无关且必含数字（拦住小写新 SKU，不误伤 low-cost / high-torque / re-check）。"""
+    found = {s.upper() for s in _SKU_RE.findall(text or "")}
+    for tok in _SKU_CI_RE.findall(text or ""):
+        if any(ch.isdigit() for ch in tok):
+            found.add(tok.upper())
+    return found
 _LINK_RE = re.compile(r"https?://|www\.|\[[^\]]+\]\([^)]+\)", re.I)
 
 
@@ -112,19 +121,6 @@ def biz_days_between(start, end):
             n += 1
         d += timedelta(days=1)
     return n
-
-
-def root_domain_of(parent, cand=None):
-    cand = cand or {}
-    for v in (cand.get("root_domain"), cand.get("domain"), (parent or {}).get("root_domain")):
-        s = (v or "").strip().lower()
-        if s:
-            return s[4:] if s.startswith("www.") else s
-    email = ((parent or {}).get("recipient_email") or "").strip().lower()
-    if "@" in email:
-        dom = email.split("@")[-1]
-        return dom[4:] if dom.startswith("www.") else dom
-    return ""
 
 
 def recommended_angle(email, cand=None):
@@ -214,6 +210,10 @@ def _check_locks(con, parent, cand, exclude_followup_id=None, include_status_loc
     st = (cand.get("status") or "").strip().lower()
     if st in ("rejected", "parked_qdd"):
         reasons.append("candidate_status:%s" % st)
+    # B 线 27bc524：已出卡/已发单命中 hard_reject 时保留 status='delivered' 只改 bucket → 同样必须拦截
+    if (cand.get("bucket") or "").strip().lower() == "hard_reject":
+        if "candidate_bucket:hard_reject" not in reasons:
+            reasons.append("candidate_bucket:hard_reject")
     if include_status_lock and "followup_drafts" in tables:
         extra, args = "", []
         if exclude_followup_id is not None:
@@ -296,7 +296,7 @@ def eligible_followups(con, today=None, min_biz_days=MIN_BIZ_DAYS, max_cal_days=
         "d.sent_at, d.sent_message_id, d.root_domain AS draft_root_domain, d.card_date, "
         "c.company, c.name AS cand_name, c.verify_status, c.status AS cand_status, "
         "c.root_domain AS cand_root_domain, c.domain AS cand_domain, c.tree_node_id, c.email_type, "
-        "c.location AS cand_location "
+        "c.bucket AS cand_bucket, c.location AS cand_location "
         "FROM outreach_drafts d LEFT JOIN candidates c ON c.id=d.candidate_id "
         "WHERE COALESCE(d.sent_message_id,'')<>'' AND COALESCE(d.sent_at,'')<>'' "
         "ORDER BY COALESCE(d.sent_at,'') ASC, d.id ASC")
@@ -314,7 +314,8 @@ def eligible_followups(con, today=None, min_biz_days=MIN_BIZ_DAYS, max_cal_days=
         cand = {"company": r.get("company"), "name": r.get("cand_name"),
                 "verify_status": r.get("verify_status"), "status": r.get("cand_status"),
                 "root_domain": r.get("cand_root_domain"), "domain": r.get("cand_domain"),
-                "tree_node_id": r.get("tree_node_id"), "email_type": r.get("email_type")}
+                "tree_node_id": r.get("tree_node_id"), "email_type": r.get("email_type"),
+                "bucket": r.get("cand_bucket")}
         ev = _evaluate(con, parent, cand, today, min_biz_days=min_biz_days, max_cal_days=max_cal_days)
         ex = existing.get(r["parent_draft_id"])
         item = {
@@ -388,7 +389,7 @@ def qa_check_touch2(subject, body, parent_body):
         if ph in low:
             err.append("空话黑名单：%s" % ph)
     pb_up = parent_body.upper()
-    for sku in sorted({s.upper() for s in _SKU_RE.findall(content)}):
+    for sku in sorted(_sku_tokens(content)):
         if sku not in pb_up:
             err.append("新 SKU 未在首封出现：%s" % sku)
     parent_prices = {_norm_price(x) for x in _PRICE_RE.findall(parent_body)}
@@ -630,19 +631,24 @@ def run_followup_qa(con, fid, subject=None, body=None):
 
 
 def precheck_push(con, fid, today=None):
-    """推箱前二次复查：重跑 lock1–4（及非自身的 followup 状态锁）+ 实时 QA。不写库。"""
+    """推箱前二次复查：重跑 _evaluate（lock1–4 + hard_reject bucket + 非自身 followup 状态锁
+    + OOO 顺延 ooo_pending + 30 天超窗 out_of_window）+ 实时 QA。不写库。"""
     row = _load_followup_row(con, fid)
     if (row.get("status") or "draft") != "draft":
         raise Touch2Error("状态为 %s 的跟进草稿不可推送" % row.get("status"), 409,
                           "followup_status:%s" % row.get("status"))
     parent, cand = _load_parent(con, row["parent_draft_id"])
-    locks = _check_locks(con, parent, cand, exclude_followup_id=fid, include_status_lock=True)
+    ev = _evaluate(con, parent, cand, today or date.today(),
+                   exclude_followup_id=fid, include_status_lock=True)
+    blocked = list(ev["blocked"])
+    if ev.get("ooo_pending") and "ooo_gate" not in blocked:
+        blocked.append("ooo_gate")
     errs = qa_check_touch2(row.get("subject") or "", row.get("body") or "", parent.get("body") or "")
     return {"row": row, "parent": parent, "candidate": cand,
-            "blocked_reasons": locks["blocked"], "qa_errors": errs}
+            "blocked_reasons": blocked, "qa_errors": errs}
 
 
-def mark_pushed(con, fid, imap_pushed_on, sent_message_id=None):
+def mark_pushed(con, fid, imap_pushed_on):
     """draft → pushed（原子：仅当仍为 draft 才更新）；返回更新后的行。"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cur = con.execute(
@@ -674,6 +680,8 @@ def main(argv=None):
     ap.add_argument("--db", default=str(DB))
     ap.add_argument("--today", default="", help="覆盖今天日期 YYYY-MM-DD（测试用）")
     a = ap.parse_args(argv)
+    if not a.eligible:
+        ap.error("请指定 --eligible（只读打印待跟进 / upcoming / blocked 统计）")
     import sqlite3
     con = sqlite3.connect(str(Path(a.db).resolve().as_uri()) + "?mode=ro", uri=True)
     con.row_factory = sqlite3.Row

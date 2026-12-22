@@ -408,15 +408,30 @@ def _read_balance(days=7):
     cutoff = (date.today() - timedelta(days=days - 1)).isoformat()
     rows = []
     with open(p, encoding="utf-8-sig", newline="") as f:
-        for r in csv.DictReader(f):
-            ts = (r.get("ts") or "").strip()
-            if not ts or ts[:10] < cutoff:
-                continue
-            rows.append({
-                "ts": ts,
-                "daily": _to_float(r.get("daily_key1")) + _to_float(r.get("daily_key2")) + _to_float(r.get("daily_key3")),
-                "instant": _to_float(r.get("instant_key1")) + _to_float(r.get("instant_key2")) + _to_float(r.get("instant_key3")),
-            })
+        lines = [ln for ln in f if ln.strip()]
+    if not lines:
+        return []
+    first_cols = [c.strip() for c in lines[0].split(",")]
+    has_header = first_cols and first_cols[0].lower() == "ts"
+    if has_header:
+        header = first_cols
+        data_lines = lines[1:]
+    else:
+        # 兼容 balance_log.sh 重写后无表头的混排格式：ts,d1,i1,d2,i2[,d3,i3]
+        header = ["ts", "daily_key1", "instant_key1", "daily_key2", "instant_key2",
+                  "daily_key3", "instant_key3"]
+        data_lines = lines
+    for ln in data_lines:
+        vals = [c.strip() for c in ln.rstrip("\r\n").split(",")]
+        r = dict(zip(header, vals))
+        ts = (r.get("ts") or "").strip()
+        if not ts or ts[:10] < cutoff:
+            continue
+        rows.append({
+            "ts": ts,
+            "daily": _to_float(r.get("daily_key1")) + _to_float(r.get("daily_key2")) + _to_float(r.get("daily_key3")),
+            "instant": _to_float(r.get("instant_key1")) + _to_float(r.get("instant_key2")) + _to_float(r.get("instant_key3")),
+        })
     return rows
 
 
@@ -761,7 +776,6 @@ def api_tree_graph():
     """三层结构（root → trunks → leaves）：漏斗统计 + 节点 queries[] + 活水预留槽位（阶段 3 直接填充）。"""
     con = get_conn(DB)
     try:
-        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         cand_rows = con.execute("""
             SELECT COALESCE(tree_node_id,'') AS tid, COUNT(*) AS total,
                    SUM(CASE WHEN status NOT IN ('rejected','parked_qdd') THEN 1 ELSE 0 END) AS live,

@@ -693,6 +693,14 @@ def _norm_subject(s):
     return re.sub(r"\s+", " ", s or "").strip().lower()
 
 
+_SENT_REPLY_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:re|aw|sv|vs|fwd?|tr|wg)\s*(?:\[\d+\])?\s*[:：]|回复|答复|转发|回复全部|自動回覆)", re.I)
+
+
+def _base_subject(s):
+    return _norm_subject(_SENT_REPLY_PREFIX_RE.sub("", s or "", count=1))
+
+
 def _parse_mail_date_local(value):
     """邮件 Date 头 → (本地日期 YYYY-MM-DD, 本地时间 YYYY-MM-DD HH:MM:SS)；解析失败返回 (None, None)。"""
     try:
@@ -751,27 +759,72 @@ def _match_sent_draft(con, addr, subject, sent_day):
     return best[1] if best else None
 
 
-def _sync_sent_followups(con, addr, subject, mid, sent_day, sent_dt):
+def _sync_sent_followups(con, addr, subject, mid, sent_day, sent_dt, in_reply_to="", has_fu=None):
     """sync_sent 联动：Sent 箱匹配 followup_drafts（同收件人 + 同 Re: 主题，status pushed/sent）
-    → 自动回填 sent_message_id / sent_at / status='sent'。表不存在时静默跳过；只填空字段，幂等。"""
-    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if "followup_drafts" not in tables:
-        return {"msgid_filled": 0, "sent_at_filled": 0}
+    → 自动回填 sent_message_id / sent_at / status='sent'。表不存在时静默跳过；只填空字段，幂等。
+
+    防父子串写三重门禁：
+    1) Sent 主题本身必须带回复前缀（Re:/AW:/SV:/回复: 等）——无前缀首封绝不走 _base 匹配；
+    2) 头里带 In-Reply-To 时优先按 in_reply_to_message_id 精确校验；
+    3) 待写入 mid 与对应 parent_draft.sent_message_id 相同则拒写（父子 Message-ID 兜底）。
+    同收件人同 Re: 主题多行时：优先 imap_pushed_on 为空或 <= sent_day 的最近一行。
+    """
+    zero = {"msgid_filled": 0, "sent_at_filled": 0}
+    if has_fu is None:
+        has_fu = bool(_dict_rows(con, "SELECT name FROM sqlite_master WHERE type='table' AND name='followup_drafts'"))
+    if not has_fu:
+        return zero
+    if not _SENT_REPLY_PREFIX_RE.match(subject or ""):
+        return zero
     rows = _dict_rows(
         con,
         "SELECT id, subject, COALESCE(sent_message_id,'') AS sent_message_id, "
-        "COALESCE(sent_at,'') AS sent_at FROM followup_drafts "
+        "COALESCE(sent_at,'') AS sent_at, COALESCE(imap_pushed_on,'') AS imap_pushed_on, "
+        "parent_draft_id, COALESCE(in_reply_to_message_id,'') AS in_reply_to_message_id "
+        "FROM followup_drafts "
         "WHERE LOWER(recipient_email)=LOWER(?) AND COALESCE(status,'') IN ('pushed','sent') ORDER BY id DESC",
         (addr,))
+    if not rows:
+        return zero
 
-    def _base(s):
-        return _norm_subject(re.sub(r"^\s*(?:re|aw|sv|vs|fw|fwd|tr|wg)\s*(?:\[\d+\])?\s*[:：]\s*",
-                                    "", s or "", flags=re.I))
+    def _mid_key(v):
+        return (v or "").strip().strip("<>").strip().lower()
 
-    key, key_base = _norm_subject(subject), _base(subject)
-    hit = next((r for r in rows if _norm_subject(r["subject"]) == key or _base(r["subject"]) == key_base), None)
+    def _pick(pool):
+        key, key_base = _norm_subject(subject), _base_subject(subject)
+        matched = [r for r in pool if _norm_subject(r["subject"]) == key]
+        if not matched:
+            matched = [r for r in pool if _base_subject(r["subject"]) == key_base]
+        if not matched:
+            return None
+        if sent_day:
+            in_time = [r for r in matched
+                       if not (r.get("imap_pushed_on") or "").strip()
+                       or (r.get("imap_pushed_on") or "")[:10] <= sent_day]
+            if in_time:
+                matched = in_time
+        matched.sort(key=lambda r: ((r.get("imap_pushed_on") or "")[:10], r.get("id") or 0), reverse=True)
+        return matched[0]
+
+    hit = None
+    irt_key = _mid_key(in_reply_to)
+    if irt_key:
+        irt_rows = [r for r in rows if _mid_key(r.get("in_reply_to_message_id")) == irt_key]
+        if irt_rows:
+            hit = _pick(irt_rows) or irt_rows[0]
+    if hit is None:
+        hit = _pick(rows)
     if not hit:
-        return {"msgid_filled": 0, "sent_at_filled": 0}
+        return zero
+    parent_mid = ""
+    try:
+        prs = _dict_rows(con, "SELECT COALESCE(sent_message_id,'') AS sent_message_id FROM outreach_drafts WHERE id=?",
+                         (hit.get("parent_draft_id"),))
+        parent_mid = (prs[0].get("sent_message_id") or "") if prs else ""
+    except sqlite3.Error:
+        parent_mid = ""
+    if mid and parent_mid and _mid_key(mid) == _mid_key(parent_mid):
+        return zero
     out = {"msgid_filled": 0, "sent_at_filled": 0}
     if mid and not (hit["sent_message_id"] or "").strip():
         cur = con.execute("UPDATE followup_drafts SET sent_message_id=? WHERE id=? AND COALESCE(sent_message_id,'')=''",
@@ -824,7 +877,7 @@ def sync_sent(con, env, days=30):
                  "followup_msgid_filled": 0, "followup_sent_at_filled": 0}
         has_fu = bool(_dict_rows(con, "SELECT name FROM sqlite_master WHERE type='table' AND name='followup_drafts'"))
         for i in ids:
-            typ, msg = M.fetch(i, "(BODY.PEEK[HEADER.FIELDS (TO DATE SUBJECT MESSAGE-ID)])")
+            typ, msg = M.fetch(i, "(BODY.PEEK[HEADER.FIELDS (TO DATE SUBJECT MESSAGE-ID IN-REPLY-TO)])")
             if typ != "OK" or not msg or not msg[0]:
                 continue
             try:
@@ -836,10 +889,12 @@ def sync_sent(con, env, days=30):
             if mid and not mid.startswith("<"):
                 mid = "<" + mid.strip("<>") + ">"
             sent_day, sent_dt = _parse_mail_date_local(_hdr(m, "Date"))
+            irt = _hdr(m, "In-Reply-To").strip()
             addrs = [a for _, a in getaddresses([_hdr(m, "To")]) if a]
             for a in addrs:
                 if has_fu:
-                    fu = _sync_sent_followups(con, a, subj, mid, sent_day, sent_dt)
+                    fu = _sync_sent_followups(con, a, subj, mid, sent_day, sent_dt,
+                                              in_reply_to=irt, has_fu=has_fu)
                     stats["followup_msgid_filled"] += fu["msgid_filled"]
                     stats["followup_sent_at_filled"] += fu["sent_at_filled"]
                 d = _match_sent_draft(con, a, subj, sent_day)

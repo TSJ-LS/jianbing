@@ -82,16 +82,20 @@ def ensure_reply_sync_migration():
 
 
 def ensure_touch2_migration():
-    """followup_drafts 表缺失时先 backup 再迁移（已就位返回 None）。"""
+    """followup_drafts 缺表或缺列时先 backup 再迁移（已就位返回 None）。"""
+    from workbench.db import FOLLOWUP_COLUMNS
+    need = {name for name, _ in FOLLOWUP_COLUMNS}
     try:
         con = _ro_conn()
         try:
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            cols = ({r[1] for r in con.execute("PRAGMA table_info(followup_drafts)")}
+                    if "followup_drafts" in tables else set())
         finally:
             con.close()
     except sqlite3.Error:
         return None
-    if "followup_drafts" in tables:
+    if "followup_drafts" in tables and need <= cols:
         return None
     from workbench.db import get_conn, migrate_touch2
     con = get_conn(DB)
@@ -112,6 +116,8 @@ def startup_health():
             n = con.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]
             cols = {r[1] for r in con.execute("PRAGMA table_info(feedback)")}
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            fcols = ({r[1] for r in con.execute("PRAGMA table_info(followup_drafts)")}
+                     if "followup_drafts" in tables else set())
         finally:
             con.close()
     except Exception as e:
@@ -130,10 +136,18 @@ def startup_health():
         lines.append("✅ reply_sync 表就位（reply_events / imap_cursors）")
     else:
         lines.append("⚠️ reply_sync 表缺失（启动时会先 backup 再迁移）")
-    if "followup_drafts" in tables:
+    try:
+        from workbench.db import FOLLOWUP_COLUMNS as _FU_COLS
+        _need_fu = {name for name, _ in _FU_COLS}
+    except Exception:  # noqa: BLE001
+        _need_fu = set()
+    if "followup_drafts" in tables and _need_fu and _need_fu <= fcols:
         lines.append("✅ Touch 2 表就位（followup_drafts）")
-    else:
+    elif "followup_drafts" not in tables:
         lines.append("⚠️ followup_drafts 缺失（启动时会先 backup 再迁移）")
+    else:
+        _miss_fu = sorted(_need_fu - fcols) if _need_fu else ["<列校验不可用>"]
+        lines.append("⚠️ followup_drafts 缺列（%s；启动时会先 backup 再迁移）" % ", ".join(_miss_fu))
     try:
         import llm_client
         try:

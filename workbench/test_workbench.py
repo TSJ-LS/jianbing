@@ -1897,6 +1897,9 @@ def test_reply_sync_scan_and_cursor():
         act = Path(tmp) / "_activity.jsonl"
         try:
             wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            con.execute("DELETE FROM reply_events")
+            con.execute("DELETE FROM imap_cursors")
+            con.commit()
             a = _row1(con, "SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1")
             b = _row1(con, "SELECT * FROM outreach_drafts WHERE card_date='2026-12-21' AND candidate_id<>840 "
                            "AND recipient_email<>? AND COALESCE(root_domain,'')<>? ORDER BY id LIMIT 1",
@@ -2630,6 +2633,7 @@ def test_touch2_biz_days_and_eligibility():
             con.execute("DELETE FROM feedback")
             con.execute("UPDATE candidates SET status='delivered' WHERE status IN ('rejected','parked_qdd')")
             con.execute("UPDATE candidates SET verify_status='safe' WHERE verify_status IN ('invalid','spamtrap')")
+            con.execute("UPDATE candidates SET bucket='terminal' WHERE LOWER(COALESCE(bucket,''))='hard_reject'")
             con.commit()
             total = con.execute("SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(sent_message_id,'')<>'' "
                                 "AND COALESCE(sent_at,'')<>''").fetchone()[0]
@@ -3356,6 +3360,202 @@ def test_v32_frontend_static():
         check("index.html: v3.2 内联 JS 语法通过 node --check", pr.returncode == 0, (pr.stderr or "")[:200])
 
 
+def test_review_fixes_v32_round3():
+    print("\n[M9] v3.2 审查修复回归：sync_sent 防父子串写 · hard_reject 锁 · SKU 大小写 · precheck OOO/30天 · 缺列补修 · 前端")
+    with tempfile.TemporaryDirectory(prefix="wb_r3_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_touch2(con, db_path=dst, backup_dir=Path(tmp) / "bk")
+            p = _row1(con, "SELECT * FROM outreach_drafts WHERE id=583")
+            email = p["recipient_email"]
+            parent_mid = p["sent_message_id"]
+            base_fu = (
+                "INSERT INTO followup_drafts (parent_draft_id, candidate_id, touch_no, recipient_email, "
+                "in_reply_to_message_id, angle, subject, body, qa_passed, qa_errors, status, imap_pushed_on, "
+                "created_at, updated_at) VALUES (?, ?, 2, ?, ?, 'step_cad', ?, ?, 1, '', ?, ?, '2026-12-22', '2026-12-22')"
+            )
+
+            def clear_fu():
+                con.execute("DELETE FROM followup_drafts")
+                con.commit()
+
+            def get_fu(fid):
+                return _row1(con, "SELECT * FROM followup_drafts WHERE id=?", (fid,))
+
+            check("夹具: 583 首封主题无回复前缀 + 有真实 sent_message_id", bool(p["sent_message_id"]) and not outreach_push._SENT_REPLY_PREFIX_RE.match(p["subject"]),
+                  p["subject"][:50])
+
+            # 1) 首封（无 Re: 前缀）的 Sent 邮件绝不命中 followup
+            clear_fu()
+            fid = con.execute(base_fu, (583, p["candidate_id"], email, parent_mid, "Re: " + p["subject"], "Could I send the STEP drawing?\n\nBest,\nSuzhi Ou", "pushed", "2026-12-22T16:00:00")).lastrowid
+            con.commit()
+            res = outreach_push._sync_sent_followups(con, email, p["subject"], "<another-mid@robotreal.cn>",
+                                                     "2026-12-21", "2026-12-21 08:26:46", in_reply_to="", has_fu=True)
+            row = get_fu(fid)
+            check("sync_sent: 首封 Sent（主题无 Re: 前缀）不命中 Re: followup（_base 不再滥用）",
+                  res == {"msgid_filled": 0, "sent_at_filled": 0}
+                  and row["status"] == "pushed" and not (row["sent_message_id"] or "")
+                  and not (row["sent_at"] or ""), str(row)[:150])
+
+            # 2) 父子 Message-ID 相同 → 拒写（含大小写/尖括号归一化）
+            res_same = outreach_push._sync_sent_followups(con, email, "Re: " + p["subject"], parent_mid,
+                                                          "2026-12-22", "2026-12-22 13:00:00", in_reply_to="", has_fu=True)
+            row_same = get_fu(fid)
+            mid_low = parent_mid.strip("<>").lower()
+            res_low = outreach_push._sync_sent_followups(con, email, "Re: " + p["subject"], mid_low,
+                                                         "2026-12-22", "2026-12-22 13:00:00", in_reply_to="", has_fu=True)
+            row_low = get_fu(fid)
+            check("sync_sent: 待写 mid == parent_draft.sent_message_id（含大小写/尖括号归一化）→ 拒写",
+                  res_same["msgid_filled"] == 0 and res_low["msgid_filled"] == 0
+                  and row_same["status"] == "pushed" and not (row_same["sent_message_id"] or "")
+                  and row_low["status"] == "pushed" and not (row_low["sent_message_id"] or ""),
+                  "same=%s low=%s" % (res_same, res_low))
+
+            # 3) 正常 followup Sent（带 Re: + In-Reply-To 优先校验）→ 正常回填
+            res_ok = outreach_push._sync_sent_followups(con, email, "Re: " + p["subject"], "<touch2-good-r3@robotreal.cn>",
+                                                        "2026-12-22", "2026-12-22 13:05:00", in_reply_to=parent_mid, has_fu=True)
+            row_ok = get_fu(fid)
+            check("sync_sent: followup Sent（Re: 前缀 + In-Reply-To 命中）正常回填并置 sent",
+                  res_ok["msgid_filled"] == 1 and row_ok["sent_message_id"] == "<touch2-good-r3@robotreal.cn>"
+                  and row_ok["status"] == "sent", str(row_ok)[:150])
+
+            # 4) 多 parent 同收件人同 Re: 主题 → 用 imap_pushed_on <= sent_day 消歧（排除之后才推的更高 id + 优先有日期）
+            clear_fu()
+            m_email = "multi-r3@example.com"
+            id1 = con.execute(base_fu, (990001, 990001, m_email, "", "Re: Multi subject", "Body text.\n\nBest,\nSuzhi Ou", "pushed", "2026-12-20T09:00:00")).lastrowid
+            id2 = con.execute(base_fu, (990002, 990002, m_email, "", "Re: Multi subject", "Body text.\n\nBest,\nSuzhi Ou", "pushed", "2026-12-23T09:00:00")).lastrowid
+            id3 = con.execute(base_fu, (990003, 990003, m_email, "", "Re: Multi subject", "Body text.\n\nBest,\nSuzhi Ou", "pushed", "")).lastrowid
+            con.commit()
+            res_m = outreach_push._sync_sent_followups(con, m_email, "Re: Multi subject", "<touch2-multi-r3@x>",
+                                                       "2026-12-22", "2026-12-22 10:00:00", in_reply_to="", has_fu=True)
+            r1, r2, r3 = get_fu(id1), get_fu(id2), get_fu(id3)
+            check("sync_sent: 同收件人同 Re: 多行 → 按 imap_pushed_on <= sent_day 取最近一行（不选 sent_day 后的新行 / 空日期行）",
+                  res_m["msgid_filled"] == 1 and r1["sent_message_id"] == "<touch2-multi-r3@x>" and r1["status"] == "sent"
+                  and not (r2["sent_message_id"] or "") and r2["status"] == "pushed"
+                  and not (r3["sent_message_id"] or "") and r3["status"] == "pushed",
+                  "r1=%s r2=%s r3=%s" % (r1["status"], r2["status"], r3["status"]))
+
+            # 5) bucket='hard_reject' 即使 status='delivered' 仍被 Touch 2 拦截
+            clear_fu()
+            locks_hr = touch2._check_locks(con, {"id": 1, "candidate_id": 1, "recipient_email": "x@example.com"},
+                                           {"bucket": "hard_reject", "status": "delivered", "verify_status": "safe"})
+            cand_before = _row1(con, "SELECT status, bucket, verify_status FROM candidates WHERE id=729")
+            con.execute("UPDATE candidates SET status='delivered', bucket='hard_reject', verify_status='safe' WHERE id=729")
+            con.commit()
+            res_el = touch2.eligible_followups(con, today=date(2026, 12, 22))
+            in_any = any(x.get("parent_draft_id") == 653 for x in (res_el["eligible"] + res_el["upcoming_items"]))
+            check("Touch 2 锁: candidate_bucket:hard_reject（status 仍 delivered）→ 被拦且不进 eligible / upcoming",
+                  "candidate_bucket:hard_reject" in locks_hr["blocked"]
+                  and res_el["blocked_summary"].get("candidate_bucket:hard_reject", 0) >= 1 and not in_any,
+                  "locks=%s summary=%s in_any=%s" % (locks_hr["blocked"], res_el["blocked_summary"], in_any))
+            con.execute("UPDATE candidates SET status=?, bucket=?, verify_status=? WHERE id=729",
+                        (cand_before["status"], cand_before["bucket"], cand_before["verify_status"]))
+            con.commit()
+
+            # 6) SKU 大小写：小写新 SKU 拦住；low-cost / high-torque / re-check 不误伤
+            parent_body = "We offer DS-S015M micro servo and DS-R065A for your kit."
+            e_low_new = touch2.qa_check_touch2("Re: test", "We could add ds-r099x for you.\n\nBest,\nSuzhi Ou", parent_body)
+            e_low_ok = touch2.qa_check_touch2("Re: test", "We could include ds-s015m for you.\n\nBest,\nSuzhi Ou", parent_body)
+            e_words = touch2.qa_check_touch2("Re: test", "This keeps the low-cost, high-torque option and we can re-check the lead time.\n\nBest,\nSuzhi Ou", parent_body)
+            check("QA: 小写新 SKU（ds-r099x）被拦截，小写已有 SKU（ds-s015m）放行",
+                  any("新 SKU 未在首封出现：DS-R099X" in x for x in e_low_new)
+                  and not any("SKU" in x for x in e_low_ok), "new=%s ok=%s" % (e_low_new, e_low_ok))
+            check("QA: low-cost / high-torque / re-check 不误判为 SKU",
+                  not any("SKU" in x for x in e_words), str(e_words))
+
+            # 7) precheck_push 拦截生成后才触发的 OOO 顺延与 30 天超窗
+            clear_fu()
+            subj_ok = "Re: " + p["subject"]
+            body_ok = "Could I send the STEP drawing?\n\nBest,\nSuzhi Ou"
+            fid_pc = con.execute(base_fu, (583, p["candidate_id"], email, parent_mid, subj_ok, body_ok, "draft", "")).lastrowid
+            con.commit()
+            pre0 = touch2.precheck_push(con, fid_pc, today=date(2026, 12, 22))
+            con.execute(
+                "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, from_email, "
+                "subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, created_at) "
+                "VALUES ('INBOX','1','9301','ooo','<ooo-r3@x>','',?,?,'snippet','2026-12-22 09:00:00',?,?,'in_reply_to',0,0,'2026-12-22 09:00:00')",
+                (email, subj_ok, p["candidate_id"], 583))
+            con.commit()
+            pre_ooo = touch2.precheck_push(con, fid_pc, today=date(2026, 12, 22))
+            con.execute("DELETE FROM reply_events WHERE uid='9301'")
+            old_sent_at = p["sent_at"]
+            con.execute("UPDATE outreach_drafts SET sent_at='2026-11-10 10:00:00' WHERE id=583")
+            con.commit()
+            pre_win = touch2.precheck_push(con, fid_pc, today=date(2026, 12, 22))
+            con.execute("UPDATE outreach_drafts SET sent_at=? WHERE id=583", (old_sent_at,))
+            con.commit()
+            check("precheck_push: 正常 draft 不拦 / OOO 顺延未到期 → 拦 ooo_gate / 30 天超窗 → 拦 out_of_window",
+                  not pre0["blocked_reasons"] and not pre0["qa_errors"]
+                  and "ooo_gate" in pre_ooo["blocked_reasons"]
+                  and "out_of_window" in pre_win["blocked_reasons"],
+                  "normal=%s ooo=%s win=%s" % (pre0["blocked_reasons"], pre_ooo["blocked_reasons"], pre_win["blocked_reasons"]))
+        finally:
+            con.close()
+
+        # 8) ensure_touch2_migration 缺列补修 + startup_health 提示/恢复
+        spec = importlib.util.spec_from_file_location("wb_launcher_mod_r3", str(ROOT / "tools" / "workbench.py"))
+        lmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lmod)
+        lcon = sqlite3.connect(str(dst))
+        lcon.execute("ALTER TABLE followup_drafts DROP COLUMN skip_reason")
+        lcon.commit()
+        lcon.close()
+        with patch.object(lmod, "DB", dst):
+            ok_bad, lines_bad = lmod.startup_health()
+            with patch.object(wdb, "BACKUP_DIR", Path(tmp) / "bk3"):
+                mig = lmod.ensure_touch2_migration()
+            ok_after, lines_after = lmod.startup_health()
+        lcon = sqlite3.connect(str(dst))
+        cols_after = {r[1] for r in lcon.execute("PRAGMA table_info(followup_drafts)")}
+        lcon.close()
+        check("预检: followup_drafts 缺 skip_reason → 启动体检报缺列，ensure_touch2_migration 执行补齐",
+              any("缺列" in x and "skip_reason" in x for x in lines_bad)
+              and mig is not None and "skip_reason" in (mig.get("added_columns") or [])
+              and "skip_reason" in cols_after, str(mig)[:140])
+        check("预检: 补列后 startup_health 恢复 ✅ Touch 2 表就位",
+              any("✅ Touch 2 表就位（followup_drafts）" in x for x in lines_after), str(lines_after[-3:])[:140])
+
+    # 9) 源码静态清理 + 前端断言
+    t2_src = (ROOT / "tools" / "touch2.py").read_text(encoding="utf-8")
+    app_src = (ROOT / "workbench" / "app.py").read_text(encoding="utf-8")
+    rs_src = (ROOT / "tools" / "reply_sync.py").read_text(encoding="utf-8")
+    wb_src = (ROOT / "tools" / "workbench.py").read_text(encoding="utf-8")
+    tree_seg = app_src.split("def api_tree_graph()")[1].split("def ")[0]
+    check("清理: touch2 删除未用 mark_pushed sent_message_id / root_domain_of / SIGNOFF；--eligible 生效",
+          "def mark_pushed(con, fid, imap_pushed_on):" in t2_src
+          and "def root_domain_of" not in t2_src and "SIGNOFF" not in t2_src
+          and "if not a.eligible:" in t2_src and "_SKU_CI_RE" in t2_src and "_sku_tokens" in t2_src)
+    check("清理: app.py api_tree_graph 未用 tables 查询已删；reply_sync 移除 timedelta；workbench.py 校验 FOLLOWUP_COLUMNS",
+          "tables = {r[0] for r in con.execute" not in tree_seg
+          and "from datetime import date, datetime, timedelta" not in rs_src and "timedelta" not in rs_src
+          and "FOLLOWUP_COLUMNS" in wb_src and "PRAGMA table_info(followup_drafts)" in wb_src)
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    bind_seg = html.split("function bindGraphEvents")[1].split("function _tgNode")[0]
+    push_seg = html.split("async function t2Push")[1].split("function t2Skip")[0]
+    check("前端: 图谱拖拽位移 >4px 吞掉松手 click（不再误弹溯源抽屉）",
+          "dragMoved" in bind_seg and "Math.abs(ev.clientX - drag.x) > 4 || Math.abs(ev.clientY - drag.y) > 4" in bind_seg
+          and "if (dragMoved) { dragMoved = false; return; }" in bind_seg)
+    check("前端: canGen 改判 && !fu + push/skip 后同步 selected=followup",
+          "((state.t2.selected && state.t2.selected.kind === 'eligible') && !fu) || (fu && fu.status === 'draft')" in html
+          and html.count("kind: 'followup', id: state.t2.followup.id, parentId: state.t2.followup.parent_draft_id") == 2)
+    check("前端: t2Push 去掉 finally 点亮按钮（仅 catch 失败时恢复）",
+          "finally { btn.disabled = false; }" not in push_seg
+          and "catch (e) { showErrorModal('Touch 2 推箱失败', e); try { await loadT2(true); } catch (e2) {} btn.disabled = false; }" in push_seg)
+    check("前端: preserveEdits 采集 .fb-note 未保存备注 + renderFeedback 优先回填 notes",
+          "$$('#fb-tbody .fb-note')" in html and "state.feedback.notes[String(cid)] = el.value" in html
+          and "Object.prototype.hasOwnProperty.call(state.feedback.notes || {}, noteKey)" in html and "esc(noteVal)" in html)
+    js = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    node_bin = shutil.which("node")
+    if node_bin:
+        with tempfile.TemporaryDirectory(prefix="wb_js_r3_") as jtmp:
+            jsp = Path(jtmp) / "index_r3.js"
+            jsp.write_text(js, encoding="utf-8")
+            pr = subprocess.run([node_bin, "--check", str(jsp)], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+        check("index.html: v3.2 审查修复后内联 JS node --check 0 报错", pr.returncode == 0, (pr.stderr or "")[:200])
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -3511,7 +3711,7 @@ def main():
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,
                test_touch2_qa, test_touch2_generate_push_api, test_touch2_sync_links,
                test_v32_tree_graph_and_overview, test_v32_frontend_static,
-               test_static_page_and_api_alignment, test_launcher_m4):
+               test_review_fixes_v32_round3, test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001
