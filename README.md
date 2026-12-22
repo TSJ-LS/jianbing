@@ -42,7 +42,7 @@
 
 ## 当前阶段
 
-**当前形态（2026-12-21 收口）：日更改「按实数出卡、宁缺毋滥」；12-21 批次 10 封开发信已由人工从 `suzhi@robotreal.cn` 草稿箱发出，Sent 10 封、草稿箱余 40 封（12-15/16/17/18 旧批次，待销售审核）；12-21 新增四类终端词（P1 kit-shop 扩展 / P2 陪伴 / P3 农业 / P4 实验室）、鬼屋/特效单日上限 `animatronics_cap=1`；13:00 班实跑 A/B 分档背调 SOP + `--upgrade-role`（0 命中），Reoon 免费日额剩 51；test_invariants 345 条；pib (isento GmbH) 已升级具名个人邮 shota.okujava@pib.rocks（safe），digitec.ch 已判死；12-21 出卡优先级 P0–P4 分级 + P0 插队；工作台 v1 M0+M1 并行开发中（未合并）。**
+**当前形态（2026-12-22 早班收口）：12-22 07:00 出卡 10 条（终端 6 + 渠道 4），08:15 开发信 10 封已推草稿箱（待销售发送）；候选库 1275 家；成品现货 65 家（terminal 20 / channel 45）；待验池 0 / 毛坯池 4；query_queue pending 38（terminal 20 / channel 18，含 12-21 补入的 24 条终端词）；Reoon 免费日额剩 45；test_invariants 345 条；pib (isento GmbH) 已升级具名个人邮 shota.okujava@pib.rocks（safe）；出卡优先级 P0–P4 + P0 插队；工作台 v1 并行开发中。**
 
 ```
 交付台账   三张卡共 40 家（12-04 19 家 / 12-09 11 家 / 12-14 10 家），sent_on 全部落库
@@ -62,12 +62,14 @@
 12-21 13:00 下午班  harvest +74 新域名（毛坯 32→106）；enrich 42/60（18 站点不可达）；classify --write 10；快筛 98 → 通过 9（terminal 1：pib / isento；channel 8）/ 判死 89；验活 8 家全有结果（耗 Reoon 8 条，daily 60→52，instant 197 未动）；--upgrade-role 0 命中；深背调 9 家（A 档 1：pib / isento；B 档 8）；收工成品 25 终端 / 48 渠道、待验池 0、毛坯池 5、catch_all 候补 17
 12-21 B 线收口   pib f_contact 回填 + f_contact 直推 → shota.okujava@pib.rocks safe（耗 1 条，daily 52→51）；digitec.ch 标 rejected（大型综合电商）；sources/classify 域名级拦截；verify 预算语义 / 退避 / 重试队列；email_hunt 默认 limit 20 + 每家 commit；成品 25 终端 / 47 渠道
 12-21 出卡分级   priority_of 重构 P0–P4；终端/ catch_all 最终排序：非 P0 鬼屋沉底 → prio_rank → 具名职位 → 区域 → score；渠道 prio_rank → 区域 → servo_hits；P0 终端强制排在普通 catch_all 前；#1100 name 改为 pib (isento GmbH)；test_invariants 338 条
+12-22 卡   10 条（终端 6 + 渠道 4）；07:00 出卡 10/10（终端：Hdairstudio catch_all / pib / Vstone / Trossen / Husarion / Mo-sys；渠道：Automatedsolutions / Bastelgarage / Kostkamodelcentrum / Tronbots）；08:15 开发信 10/10 推草稿箱，QA 10/10；路由 mfr_pragmatic 6 + channel 4；自审回写 8 家（Automatedsolutions 去 DYNAMIXEL、Mo-sys/Hdairstudio 非舵机条件句、Trossen 9 舵机、Vstone V-SERVO、Husarion MG90S、Tronbots HV Servo、Bastelgarage ST3215）
+12-22 早班    harvest_tavily +80 新域名（队列剩 38；Tavily 用尽后 web_search 接力）；enrich 93；classify --write 7；快筛通过 4（terminal forgemotionlabs / channel 3）/ 判死 72；渠道固定名额 3 通过 1 剔；ownership 0/10（网络失败）；email_hunt 3 域命中 + forgemotionlabs info@；verify 4（role 2 / catch_all 2，耗 6 条，daily 51→45）；apply_daily_fill 4；候选库 1275；成品 65（terminal 20 / channel 45）
 自动化     cron 7:00 出卡（宁缺毋滥；开工先跑 plan.py，按 mode.json/水位/实时额度执行）→ 独立 cron 8:15（ac4229ead977）二阶段：outreach_route（产出 allowed_skus / sku_source_ok / needs_referral_cta）→ 写信（优先用 allowed_skus.price_tag；needs_referral_cta=true 必用转介问句；自述统一 I'm Suzhi Ou at / Suzhi Ou here at；主题 5–7 词 + 2 专属特征）→ 反向挑刺自审（改事实必须同步回写 leads.db + 客户卡 Sheet1，列清单）→ outreach_push（代码硬门禁：SO-101 12V/TTL、CEO/pr 禁推型号、转介 CTA、自述语病 + hook≤3/单 SKU≤4）推 suzhi@robotreal.cn 草稿箱；Prompt 3993 字；13:00 班 A/B 分档背调 + 有 Reoon 盈余时跑 email_hunt --upgrade-role + verify_api --upgrade-role
 下午班     13:00「下午加工蓄水班」（97c0d3eaa287, agent）：先跑 plan.py → enrich → 快筛（3 条一票否决）→ deep_probe --write / email_hunt / --infer-dm → verify_api（按实时额度循环到 ≤ target_remaining）→ 有盈余则 email_hunt --upgrade-role + verify_api --upgrade-role → 深背调 A/B 分档（A 档 5–6 家真深挖）；给次日 07:00 攒成品库存（默认不跑 harvest_tavily）
 日更链路   体检 → 采集 → 快筛 → 归属 → 公司信息 → 挖邮箱 → 决策人 → 验证 → 深背调 → 出卡
-三棵树     候选库 1195 家（status：rejected 893 / channel_parked 107 / enriched 102 / delivered 58 / new 13 / parked_qdd 22；bucket：terminal 264 / channel_parked 196 / unknown 336 / hard_reject 399）；12-21 新增域名 111（上午 37 + 下午 74）
-库存       12-21 实际出卡 10 家，已发 10 封；12-22 预览 10 条（终端 6 全非鬼屋 + 渠道 4；新排序：P1 pib / Vstone 在列，Hdairstudio 为 catch_all 席位）；成品现货 25 终端 / 47 渠道（12-21 B 线收口口径；digitec 判死后渠道 -1）；待验池 0 / 毛坯池 5 / catch_all 候补 17；12-21 新增域名 111
-额度       Reoon 3 把 key（key1/key2/key3，**共 60 条/天**；⚠ 纯后台 cron 不触发免费额度重置，**每天 09:00 前人工用无痕/两套浏览器各点开刷新一次**是解锁 40/60 条的唯一前提）：12-17 晚 key1 0 / key2 0 / key3 0（全天 60 条免费额度用完，其中晚间续跑约 36 条：38 家细筛 + 顺延渠道 + Kamami）；instant 5 / 95 / 100 未动（key3 20 条专门撬高价值终端具名决策人，Step B 无样本可试最多 3 种格式）；12-21 收工 key1 11/2、key2 20/95、key3 20/100（daily/instant），daily 51 / instant 197 未动（下午 8 条 + pib 升级 1 条）；balance_log.sh 已补 key3 列；**Hunter 两把 key 均 restricted_account（companies/find 429）** → company_info 暂停；Tavily 3 把 key 轮换
+三棵树     候选库 1275 家（status：rejected 968 / channel_parked 108 / enriched 99 / delivered 68 / parked_qdd 22 / new 10；bucket：unknown 405 / hard_reject 400 / terminal 265 / channel_parked 205）；12-22 新增域名 80；pending 38（terminal 20 / channel 18）
+库存       12-22 实际出卡 10 家（终端 6 + 渠道 4），开发信 10 封已推草稿箱；成品现货 65 家（terminal 20 / channel 45）；待验池 0 / 毛坯池 4 / catch_all 候补 17；草稿箱当前 39 封（含历史）；12-22 新增域名 80
+额度       Reoon 3 把 key（key1/key2/key3，**共 60 条/天**；⚠ 纯后台 cron 不触发免费额度重置，**每天 09:00 前人工用无痕/两套浏览器各点开刷新一次**是解锁 40/60 条的唯一前提）：12-17 晚 key1 0 / key2 0 / key3 0（全天 60 条免费额度用完，其中晚间续跑约 36 条：38 家细筛 + 顺延渠道 + Kamami）；instant 5 / 95 / 100 未动（key3 20 条专门撬高价值终端具名决策人，Step B 无样本可试最多 3 种格式）；12-22 早班收工 key1 5/2、key2 20/95、key3 20/100（daily/instant），daily 45 / instant 197 未动（12-22 早班耗 6 条）；balance_log.sh 已补 key3 列；**Hunter 两把 key 均 restricted_account（companies/find 429）** → company_info 暂停；Tavily 3 把 key 轮换
 唯一断点   销售反馈没给公司名 → 算不出「哪条枝产出」，暂时不能按来源剪枝
 ```
 
