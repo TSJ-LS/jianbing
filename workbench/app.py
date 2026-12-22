@@ -1300,7 +1300,12 @@ def api_sync_sent():
     if not _REPLY_SYNC_MUTEX.acquire(blocking=False):
         raise HTTPException(409, detail="已有同步在运行（后台自动同步或另一次手动同步），请稍后重试")
     try:
-        return _api_sync_sent_body()
+        # 与后台调度器 / 外部 reply_sync_cron.py 共用跨进程文件锁，避免双开 IMAP
+        try:
+            with file_lock(OUT_DIR / ".reply_sync_cron.lock", timeout=1.0):
+                return _api_sync_sent_body()
+        except TimeoutError:
+            raise HTTPException(409, detail="已有同步在运行（外部 cron 或另一工作进程），请稍后重试")
     finally:
         _REPLY_SYNC_MUTEX.release()
 
@@ -1357,7 +1362,12 @@ def api_replies_sync():
     if not _REPLY_SYNC_MUTEX.acquire(blocking=False):
         raise HTTPException(409, detail="已有同步在运行（后台自动同步或另一次手动同步），请稍后重试")
     try:
-        return _api_replies_sync_body()
+        # 与后台调度器 / 外部 reply_sync_cron.py 共用跨进程文件锁，避免双开 IMAP
+        try:
+            with file_lock(OUT_DIR / ".reply_sync_cron.lock", timeout=1.0):
+                return _api_replies_sync_body()
+        except TimeoutError:
+            raise HTTPException(409, detail="已有同步在运行（外部 cron 或另一工作进程），请稍后重试")
     finally:
         _REPLY_SYNC_MUTEX.release()
 
@@ -1441,9 +1451,12 @@ def api_replies(status: str = "pending", event_type: Optional[str] = None, limit
             "LEFT JOIN candidates c ON c.id = r.candidate_id" + clause +
             " ORDER BY COALESCE(r.received_at,'') DESC, r.id DESC LIMIT ?", args + [limit]).fetchall()
         counts = {}
+        cfilter = " AND event_type=?" if event_type else ""
+        cargs = [event_type] if event_type else []
         for key, q in (("pending", "confirmed=0 AND ignored=0"), ("confirmed", "confirmed=1"),
                        ("ignored", "ignored=1"), ("all", "1=1")):
-            counts[key] = con.execute("SELECT COUNT(*) FROM reply_events WHERE " + q).fetchone()[0]
+            counts[key] = con.execute(
+                "SELECT COUNT(*) FROM reply_events WHERE " + q + cfilter, cargs).fetchone()[0]
     finally:
         con.close()
     return {"total": len(rows), "counts": counts, "items": [_reply_dict(r) for r in rows],
@@ -1465,6 +1478,11 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
     con = get_conn(DB)
     try:
         _ensure_reply_sync(con)
+        # 认领与写 feedback 原子化：并发确认时第二个请求在 BEGIN IMMEDIATE 处排队，
+        # 拿到写锁后再 SELECT 看到 confirmed=1/ignored=1 → 409，不会插入重复 feedback。
+        if con.in_transaction:
+            con.rollback()
+        con.execute("BEGIN IMMEDIATE")
         r = con.execute("SELECT * FROM reply_events WHERE id=?", (reply_id,)).fetchone()
         if not r:
             raise HTTPException(404, detail="回信事件不存在：id=%s" % reply_id)
@@ -1512,6 +1530,9 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
             info = {"ok": True, "id": reply_id, "action": "confirm", "feedback_id": fb_id,
                     "candidate_id": cid, "draft_id": did, "result": result_val,
                     "validity_marked": invalid_applied}
+    except HTTPException:
+        con.rollback()
+        raise
     finally:
         con.close()
     rec = wb_activity.log_activity(

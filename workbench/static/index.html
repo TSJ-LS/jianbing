@@ -1513,7 +1513,8 @@ select.input { padding-right: 6px; }
       const sent = res.sent || {};
       const rep = res.replies || {};
       const by = rep.by_type || {};
-      const byTxt = ['replied', 'referral', 'ooo', 'bounced'].filter(k => by[k]).map(k => k + ' ' + by[k]).join(' / ');
+      const byTxt = ['replied', 'referral', 'ooo', 'bounced'].filter(k => by[k])
+        .map(k => ((REPLY_TYPE_META[k] || {}).label || k) + ' ' + by[k]).join(' / ');
       const filled = sent.sent_message_id_filled || 0;
       const fresh = rep.new || 0;
       toast('同步完成：补 sent_message_id +' + filled + ' 条 · 新回信/退信 ' + fresh + ' 条' +
@@ -1681,12 +1682,14 @@ select.input { padding-right: 6px; }
   // ═════════════════════════ 5. 销售反馈 ═════════════════════════
   const FB_RESULTS = ['已发', '退信', 'OOO休假', '有回复', '索要样品', '成单', '无需求'];
 
-  async function loadFeedbackTab() {
+  async function loadFeedbackTab(preserveEdits) {
     try {
       const data = await api('/api/feedback');
       state.feedback.data = data;
-      state.feedback.picks = {};
-      state.feedback.notes = {};
+      if (!preserveEdits) {
+        state.feedback.picks = {};
+        state.feedback.notes = {};
+      }
       renderFeedback();
     } catch (e) { toast('反馈加载失败：' + e.message, 'err'); }
     await loadReplies();
@@ -1749,18 +1752,21 @@ select.input { padding-right: 6px; }
     }).join('');
   }
 
-  async function replyAction(rid, action, markInvalid) {
+  async function replyAction(rid, action, markInvalid, rowEl) {
+    const btns = rowEl ? rowEl.querySelectorAll('button') : [];
+    btns.forEach(b => { b.disabled = true; });   // 防双击并发提交（后端已原子认领）
     try {
       const res = await api('/api/replies/' + encodeURIComponent(rid) + '/confirm',
         { method: 'POST', body: { action: action, mark_invalid: !!markInvalid } });
       if (action === 'confirm') {
         toast('已入账反馈：' + (res.result || '') + (res.validity_marked ? ' · 已标记退信失效' : ''));
-        await loadFeedbackTab();
+        await loadFeedbackTab(true);   // 保留未保存的反馈勾选 / 备注
       } else {
         toast('已忽略该条回信/退信');
         await loadReplies();
       }
     } catch (e) { showErrorModal(action === 'confirm' ? '确认入账失败' : '忽略失败', e); }
+    finally { btns.forEach(b => { b.disabled = false; }); }
   }
 
   function renderFeedback() {
@@ -1934,13 +1940,13 @@ select.input { padding-right: 6px; }
     $('#reply-tbody').addEventListener('click', (ev) => {
       const cb = ev.target.closest('.reply-confirm');
       if (cb) {
-        const rid = cb.getAttribute('data-rid');
-        const box = document.querySelector('.reply-invalid[data-rid="' + rid + '"]');
-        replyAction(rid, 'confirm', box && box.checked);
+        const tr = cb.closest('tr');
+        const box = tr ? tr.querySelector('.reply-invalid') : null;
+        replyAction(cb.getAttribute('data-rid'), 'confirm', box && box.checked, tr);
         return;
       }
       const ig = ev.target.closest('.reply-ignore');
-      if (ig) replyAction(ig.getAttribute('data-rid'), 'ignore', false);
+      if (ig) replyAction(ig.getAttribute('data-rid'), 'ignore', false, ig.closest('tr'));
     });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeDrawer(); } });
   }

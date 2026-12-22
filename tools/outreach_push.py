@@ -751,6 +751,15 @@ def _match_sent_draft(con, addr, subject, sent_day):
     return best[1] if best else None
 
 
+_IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def imap_since_date(days, today=None):
+    """IMAP SINCE 日期：RFC 3501 要求固定英文月份缩写，不用 strftime("%b")（受 locale 影响）。"""
+    d = (today or date.today()) - timedelta(days=max(1, int(days or 30)))
+    return "%02d-%s-%d" % (d.day, _IMAP_MONTHS[d.month - 1], d.year)
+
+
 def sync_sent(con, env, days=30):
     """扫 Sent 近 days 天：回填 candidates.sent_on 与 outreach_drafts.sent_message_id / sent_at（幂等）。
 
@@ -770,11 +779,11 @@ def sync_sent(con, env, days=30):
             return 1
         M.select('"' + sent + '"', readonly=True)
         _days = max(1, int(days or 30))
-        since = (date.today() - timedelta(days=_days)).strftime("%d-%b-%Y")
+        since = imap_since_date(_days)
         typ, data = M.search(None, "SINCE", since)
         ids = (data[0].split() if typ == "OK" and data and data[0] else [])
         print("近 %d 天 Sent 邮件 %d 封" % (_days, len(ids)))
-        stats = {"scanned": len(ids), "matched": 0, "msgid_filled": 0, "sent_on_filled": 0, "sent_at_filled": 0}
+        stats = {"matched": 0, "msgid_filled": 0, "sent_on_filled": 0, "sent_at_filled": 0}
         for i in ids:
             typ, msg = M.fetch(i, "(BODY.PEEK[HEADER.FIELDS (TO DATE SUBJECT MESSAGE-ID)])")
             if typ != "OK" or not msg or not msg[0]:

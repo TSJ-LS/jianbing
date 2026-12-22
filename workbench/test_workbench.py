@@ -2077,6 +2077,8 @@ def test_reply_api_and_confirm():
                 d2 = client.get("/api/replies", params={"event_type": "bounced"}).json()
                 check("GET /api/replies: event_type=bounced 过滤", d2.get("total") == 2
                       and all(x["event_type"] == "bounced" for x in d2["items"]))
+                check("GET /api/replies: event_type 过滤时 counts 同步收窄", d2["counts"].get("pending") == 2
+                      and d2["counts"].get("all") == 2, str(d2.get("counts")))
                 check("GET /api/replies: 非法 status/event_type → 400",
                       client.get("/api/replies", params={"status": "bogus"}).status_code == 400
                       and client.get("/api/replies", params={"event_type": "bogus"}).status_code == 400)
@@ -2391,6 +2393,169 @@ def test_reply_auto_scheduler():
             reset_state()
 
 
+def test_review_fixes_round2():
+    print("\n[M6] 审查修复回归：原子确认 / 跨进程锁 / IMAP 日期 locale / 连接错误摘要 / cron 归因 / 预检 sent_at")
+    import reply_sync_cron as rsc
+
+    # 1) IMAP SINCE 日期固定英文月份（不受 locale 影响）
+    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    ok_m = all(outreach_push.imap_since_date(1, today=date(2026, m, 15)) == "14-%s-2026" % months[m - 1]
+               for m in range(1, 13))
+    check("imap_since_date: 12 个月都为固定英文缩写", ok_m)
+    check("imap_since_date: 跨年/跨月正确（2026-01-05 - 10 天 → 26-Dec-2025）",
+          outreach_push.imap_since_date(10, today=date(2026, 1, 5)) == "26-Dec-2025",
+          outreach_push.imap_since_date(10, today=date(2026, 1, 5)))
+    src_push = (ROOT / "tools" / "outreach_push.py").read_text(encoding="utf-8")
+    src_rs = (ROOT / "tools" / "reply_sync.py").read_text(encoding="utf-8")
+    check("locale 修复: 两处均不再用 strftime('%d-%b-%Y')，统一走 imap_since_date",
+          "%d-%b-%Y" not in src_push and "%d-%b-%Y" not in src_rs
+          and "imap_since_date(_days)" in src_push and "outreach_push.imap_since_date(days)" in src_rs)
+    check("清理: outreach_push 去掉未消费的 stats['scanned']；reply_sync 去掉 EVENT_TYPES 与死参数",
+          '"scanned": len(ids)' not in src_push and "EVENT_TYPES" not in src_rs
+          and "def _classify(con, msg, full_raw, from_email, subject):" in src_rs
+          and "_classify(con, msg, raw_hdr" not in src_rs)
+    wl = (ROOT / "tools" / "workbench.py").read_text(encoding="utf-8")
+    check("预检: 同时要求 sent_message_id 与 sent_at 两列",
+          '{"sent_message_id", "sent_at"} <= cols' in wl)
+
+    with tempfile.TemporaryDirectory(prefix="wb_r2_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            # 2) confirm 并发双击：只成功一次 + feedback 只入账一条
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            a = dict(con.execute("SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1").fetchone())
+            fb_before = con.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
+            cur = con.execute(
+                "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, created_at) "
+                "VALUES ('INBOX','1','901','replied','<m901@x>','', ?, 'race subj', 'snip', '2026-12-21 12:00:00', 840, ?, 'in_reply_to', 0, 0, '2026-12-22 00:00:00')",
+                (a["recipient_email"], a["id"]))
+            eid = cur.lastrowid
+            con.commit()
+            con.close()
+            barrier = threading.Barrier(2)
+            results = []
+
+            def _confirm_worker():
+                barrier.wait()
+                try:
+                    wbapp.api_reply_confirm(eid, {"action": "confirm"})
+                    results.append(200)
+                except wbapp.HTTPException as he:
+                    results.append(he.status_code)
+                except Exception as ex:  # noqa: BLE001
+                    results.append(repr(ex))
+
+            ths = [threading.Thread(target=_confirm_worker) for _ in range(2)]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join(timeout=30)
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            fb_after = con.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
+            ev_row = dict(con.execute("SELECT confirmed, ignored FROM reply_events WHERE id=?", (eid,)).fetchone() or {})
+            con.close()
+            check("原子确认: 并发两次 confirm → 恰一次 200 + 一次 409，feedback 只多 1 条",
+                  sorted(results) == [200, 409] and fb_after - fb_before == 1 and ev_row.get("confirmed") == 1,
+                  "results=%s fb+%s ev=%s" % (results, fb_after - fb_before, ev_row))
+
+            # 3) 手动同步接口与外部/后台共用跨进程 file_lock
+            def fake_sent(con_, mailbox_id="default", days=30):
+                return 0
+
+            def fake_replies_ok(con_, mailbox_id="default", days=30, activity_path=None, db_path=None):
+                return {"ok": True, "new": 0, "scanned": 0, "deduped": 0, "by_type": {}, "folders": {}}
+
+            with wdb.file_lock(out / ".reply_sync_cron.lock", timeout=2):
+                with patch.object(wbmailbox, "sync_sent", side_effect=fake_sent), \
+                        patch.object(wbmailbox, "sync_replies", side_effect=fake_replies_ok), \
+                        TestClient(wbapp.app) as client:
+                    r_locked1 = client.post("/api/replies/sync")
+                    r_locked2 = client.post("/api/drafts/sync-sent")
+            check("跨进程锁: 外部持有 .reply_sync_cron.lock 时手动两条同步接口 → 409",
+                  r_locked1.status_code == 409 and r_locked2.status_code == 409,
+                  "replies=%s sync-sent=%s" % (r_locked1.status_code, r_locked2.status_code))
+            with patch.object(wbmailbox, "sync_sent", side_effect=fake_sent), \
+                    patch.object(wbmailbox, "sync_replies", side_effect=fake_replies_ok), \
+                    TestClient(wbapp.app) as client:
+                r_free = client.post("/api/replies/sync")
+            check("跨进程锁: 锁释放后手动 POST /api/replies/sync → 200", r_free.status_code == 200, r_free.text[:120])
+
+            # 4) 计数与 event_type 过滤一致
+            with TestClient(wbapp.app) as client:
+                dj = client.get("/api/replies", params={"event_type": "replied", "status": "all"}).json()
+            check("GET /api/replies: event_type 过滤时 counts 同步收窄（与 total 一致）",
+                  dj.get("total") == 1 and dj["counts"].get("pending") == 0 and dj["counts"].get("all") == 1
+                  and dj["counts"].get("confirmed") == 1,
+                  "total=%s counts=%s" % (dj.get("total"), dj.get("counts")))
+
+            # 5) reply_sync：IMAP 连接失败走结构化摘要（不再抛 traceback）
+            con = wdb.get_conn(dst)
+            try:
+                with patch.object(rs.outreach_push, "imap_connect", side_effect=ConnectionError("conn boom")):
+                    s_res = rs.sync_replies(con, {}, days=30, db_path=dst)
+            finally:
+                con.close()
+            check("reply_sync: imap_connect 失败 → ok=False + error 摘要（不抛出）",
+                  isinstance(s_res, dict) and s_res.get("ok") is False
+                  and "conn boom" in (s_res.get("error") or ""), str(s_res)[:140])
+
+            # 6) reply_sync_cron.run_once：OSError 不冒泡 + 错误归因分别指向 sync_sent / reply_sync
+            with patch.object(rsc, "file_lock", side_effect=OSError("disk full")):
+                r_os = rsc.run_once(days=30, force=True, db_path=dst,
+                                    lock_path=Path(tmp) / "l1.lock", log=None)
+            check("run_once: file_lock OSError → skipped=lock_error 不抛出",
+                  r_os.get("ok") is False and r_os.get("skipped") == "lock_error"
+                  and "disk full" in (r_os.get("message") or ""), str(r_os)[:140])
+            with patch.object(rsc.outreach_push, "load_env", lambda: {}), \
+                    patch.object(rsc.outreach_push, "sync_sent", lambda con_, env_, days=30: 1), \
+                    patch.object(rsc.reply_sync, "sync_replies",
+                                 lambda con_, env_, days=30, db_path=None: {"ok": True, "new": 0, "scanned": 0,
+                                                                             "by_type": {}, "folders": {}, "deduped": 0}):
+                r_attr1 = rsc.run_once(days=30, force=True, db_path=dst,
+                                       lock_path=Path(tmp) / "l2.lock", log=None)
+            check("run_once: sync_sent rc=1 时 error 归因 sync_sent（不再误报 reply_sync）",
+                  r_attr1.get("ok") is False and r_attr1.get("error") == "sync_sent rc=1", str(r_attr1)[:140])
+            with patch.object(rsc.outreach_push, "load_env", lambda: {}), \
+                    patch.object(rsc.outreach_push, "sync_sent", lambda con_, env_, days=30: 0), \
+                    patch.object(rsc.reply_sync, "sync_replies",
+                                 lambda con_, env_, days=30, db_path=None: {"ok": False, "error": "scan boom"}):
+                r_attr2 = rsc.run_once(days=30, force=True, db_path=dst,
+                                       lock_path=Path(tmp) / "l3.lock", log=None)
+            check("run_once: reply_sync 失败时 error 保留原文",
+                  r_attr2.get("ok") is False and r_attr2.get("error") == "scan boom", str(r_attr2)[:120])
+
+            # 7) 启动预检：缺 sent_at（半迁移）也能被 ensure_reply_sync_migration 补齐
+            spec = importlib.util.spec_from_file_location("wb_launcher_mod_r2", str(ROOT / "tools" / "workbench.py"))
+            lmod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(lmod)
+            lcon = sqlite3.connect(str(dst))
+            lcon.execute("ALTER TABLE outreach_drafts DROP COLUMN sent_at")
+            lcon.commit()
+            lcon.close()
+            with patch.object(lmod, "DB", dst), patch.object(wdb, "BACKUP_DIR", Path(tmp) / "bk2"):
+                mig = lmod.ensure_reply_sync_migration()
+            lcon = sqlite3.connect(str(dst))
+            cols_after = {r[1] for r in lcon.execute("PRAGMA table_info(outreach_drafts)")}
+            lcon.close()
+            check("预检: reply_events/imap_cursors/sent_message_id 都在但缺 sent_at → 仍执行迁移补齐",
+                  mig is not None and "sent_at" in (mig.get("added_columns") or []) and "sent_at" in cols_after,
+                  str(mig)[:160])
+
+    # 8) 前端静态断言
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("前端: 回复确认/忽略防双击（按钮 disabled + finally 恢复）",
+          "btns.forEach(b => { b.disabled = true; })" in html
+          and "finally { btns.forEach(b => { b.disabled = false; }); }" in html)
+    check("前端: 确认入账后 loadFeedbackTab(true) 保留未保存勾选/备注",
+          "await loadFeedbackTab(true)" in html and "if (!preserveEdits)" in html)
+    check("前端: 退信复选框从行内取（不再把 rid 拼进 CSS 选择器）+ toast 用中文事件名",
+          "tr.querySelector('.reply-invalid')" in html
+          and '.reply-invalid[data-rid="' not in html
+          and "REPLY_TYPE_META[k] || {}" in html)
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -2536,7 +2701,8 @@ def main():
                test_mailbox_init_cleanup, test_confirm_dialog_js, test_frontend_guards,
                test_reply_sync_migration, test_sync_sent_upgrade, test_reply_sync_scan_and_cursor,
                test_reply_api_and_confirm, test_reply_frontend_guards,
-               test_reply_auto_scheduler, test_static_page_and_api_alignment, test_launcher_m4):
+               test_reply_auto_scheduler, test_review_fixes_round2,
+               test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

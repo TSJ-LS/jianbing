@@ -71,7 +71,7 @@ def ensure_reply_sync_migration():
             con.close()
     except sqlite3.Error:
         return None
-    if {"reply_events", "imap_cursors"} <= tables and "sent_message_id" in cols:
+    if {"reply_events", "imap_cursors"} <= tables and {"sent_message_id", "sent_at"} <= cols:
         return None
     from workbench.db import get_conn, migrate_reply_sync
     con = get_conn(DB)

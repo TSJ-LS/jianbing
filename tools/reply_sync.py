@@ -42,7 +42,6 @@ sys.path.insert(0, str(ROOT))
 import outreach_push  # noqa: E402
 
 DB = ROOT / "02-线索" / "leads.db"
-EVENT_TYPES = ("replied", "referral", "ooo", "bounced")
 SNIPPET_LEN = 200
 HEADER_FIELDS = ("FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES "
                  "AUTO-SUBMITTED X-AUTOREPLY X-AUTORESPONDER PRECEDENCE CONTENT-TYPE")
@@ -365,7 +364,7 @@ def _find_sent_draft_by_domain_subject(con, from_email, subject):
     return None
 
 
-def _classify(con, msg, raw_hdr, full_raw, from_email, subject, mid):
+def _classify(con, msg, full_raw, from_email, subject):
     """返回 (event_type, candidate_id, draft_id, match_method) 或 None（无关邮件，跳过）。"""
     ctype = (msg.get_content_type() or "").lower()
     auto_sub = _hdr(msg, "Auto-Submitted").lower()
@@ -435,7 +434,7 @@ def _process_message(con, folder, uidvalidity, uid, M):
     needs_full = (bool(_BOUNCE_SENDER_RE.search(from_email or "")) or ctype == "multipart/report"
                   or "delivery-status" in ctype)
     full_raw = _fetch_full(M, uid) if needs_full else None
-    cls = _classify(con, msg, raw_hdr, full_raw, from_email, subject, mid)
+    cls = _classify(con, msg, full_raw, from_email, subject)
     if cls is None:
         return None, None
     event_type, cid, did, method = cls
@@ -495,10 +494,11 @@ def sync_replies(con, env, days=30, activity_path=None, db_path=None):
         migrate_reply_sync(con, db_path=(db_path or DB))
     except Exception as e:  # noqa: BLE001
         summary["migration_error"] = str(e)
-    M = outreach_push.imap_connect(env)
+    M = None
     try:
+        M = outreach_push.imap_connect(env)
         folders = discover_folders(M)
-        since = (date.today() - timedelta(days=max(1, int(days or 30)))).strftime("%d-%b-%Y")
+        since = outreach_push.imap_since_date(days)
         for f in folders:
             name, kind = f["name"], f["kind"]
             typ, _ = M.select('"' + name + '"', readonly=True)
@@ -546,10 +546,11 @@ def sync_replies(con, env, days=30, activity_path=None, db_path=None):
         summary["ok"] = False
         summary["error"] = "%s: %s" % (type(e).__name__, e)
     finally:
-        try:
-            M.logout()
-        except Exception:
-            pass
+        if M is not None:
+            try:
+                M.logout()
+            except Exception:
+                pass
         _ACTIVITY_PATH = None
     return summary
 

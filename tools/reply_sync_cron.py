@@ -82,6 +82,12 @@ def run_once(days=30, force=False, db_path=None, lock_path=None, log=print):
                         "new": 0, "by_type": {}, "scanned": 0, "folders": {}, "deduped": 0}
             ssum = ssum if isinstance(ssum, dict) else {}
             ok = bool(rc in (0, None) and ssum.get("ok"))
+            if ok:
+                err = ""
+            elif rc not in (0, None):
+                err = "sync_sent rc=%s" % rc
+            else:
+                err = ssum.get("error") or "reply_sync 返回失败"
             line = ("[reply_sync_cron] %s sync_sent rc=%s · reply_sync ok=%s scanned=%s new=%s by_type=%s" % (
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"), rc, ssum.get("ok"), ssum.get("scanned"),
                 ssum.get("new"), ssum.get("by_type")))
@@ -89,11 +95,16 @@ def run_once(days=30, force=False, db_path=None, lock_path=None, log=print):
             return {"ok": ok, "rc": rc, "new": int(ssum.get("new") or 0),
                     "by_type": ssum.get("by_type") or {}, "scanned": int(ssum.get("scanned") or 0),
                     "folders": ssum.get("folders") or {}, "deduped": int(ssum.get("deduped") or 0),
-                    "error": "" if ok else (ssum.get("error") or "reply_sync 返回失败"), "line": line}
+                    "error": err, "line": line}
     except TimeoutError:
         msg = "已有同步在跑（lock），跳过本轮"
         _log("[reply_sync_cron] " + msg)
         return {"ok": False, "skipped": "locked", "message": msg, "rc": 0,
+                "new": 0, "by_type": {}, "scanned": 0, "folders": {}, "deduped": 0}
+    except OSError as e:
+        msg = "锁获取失败：%s: %s" % (type(e).__name__, e)
+        _log("[reply_sync_cron] " + msg)
+        return {"ok": False, "skipped": "lock_error", "message": msg, "rc": 0,
                 "new": 0, "by_type": {}, "scanned": 0, "folders": {}, "deduped": 0}
 
 
