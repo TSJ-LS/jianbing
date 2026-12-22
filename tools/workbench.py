@@ -81,6 +81,26 @@ def ensure_reply_sync_migration():
         con.close()
 
 
+def ensure_touch2_migration():
+    """followup_drafts 表缺失时先 backup 再迁移（已就位返回 None）。"""
+    try:
+        con = _ro_conn()
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    if "followup_drafts" in tables:
+        return None
+    from workbench.db import get_conn, migrate_touch2
+    con = get_conn(DB)
+    try:
+        return migrate_touch2(con, db_path=DB)
+    finally:
+        con.close()
+
+
 def startup_health():
     """只读体检，返回 (ok, lines)。不写库、不切 journal_mode。"""
     if not DB.is_file():
@@ -110,6 +130,10 @@ def startup_health():
         lines.append("✅ reply_sync 表就位（reply_events / imap_cursors）")
     else:
         lines.append("⚠️ reply_sync 表缺失（启动时会先 backup 再迁移）")
+    if "followup_drafts" in tables:
+        lines.append("✅ Touch 2 表就位（followup_drafts）")
+    else:
+        lines.append("⚠️ followup_drafts 缺失（启动时会先 backup 再迁移）")
     try:
         import llm_client
         try:
@@ -144,6 +168,9 @@ def main(argv=None):
         mig2 = ensure_reply_sync_migration()
         if mig2:
             print("  ✅ reply_sync 已完成一次性迁移：%s" % {k: v for k, v in mig2.items() if k != "backup"})
+        mig3 = ensure_touch2_migration()
+        if mig3:
+            print("  ✅ Touch 2 已完成一次性迁移：%s" % {k: v for k, v in mig3.items() if k != "backup"})
     except Exception as e:  # noqa: BLE001
         print("  ❌ 数据库迁移失败：%s" % e)
         return 1

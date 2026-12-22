@@ -415,3 +415,78 @@ def migrate_reply_sync(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
     con.commit()
     return {"added_columns": missing_cols, "created_tables": missing_tables,
             "backup": str(backup_path) if backup_path else None}
+
+# ─────────────────────────── Touch 2 跟进草稿增量迁移 ───────────────────────────
+FOLLOWUP_COLUMNS = (
+    ("parent_draft_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("candidate_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("touch_no", "INTEGER NOT NULL DEFAULT 2"),
+    ("recipient_email", "TEXT NOT NULL DEFAULT ''"),
+    ("in_reply_to_message_id", "TEXT NOT NULL DEFAULT ''"),
+    ("angle", "TEXT NOT NULL DEFAULT ''"),
+    ("subject", "TEXT NOT NULL DEFAULT ''"),
+    ("body", "TEXT NOT NULL DEFAULT ''"),
+    ("qa_passed", "INTEGER DEFAULT 0"),
+    ("qa_errors", "TEXT DEFAULT ''"),
+    ("status", "TEXT DEFAULT 'draft'"),
+    ("imap_pushed_on", "TEXT"),
+    ("sent_message_id", "TEXT"),
+    ("sent_at", "TEXT"),
+    ("skip_reason", "TEXT DEFAULT ''"),
+    ("created_at", "TEXT"),
+    ("updated_at", "TEXT"),
+)
+FOLLOWUP_DDL = """
+CREATE TABLE IF NOT EXISTS followup_drafts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  parent_draft_id INTEGER NOT NULL,
+  candidate_id INTEGER NOT NULL,
+  touch_no INTEGER NOT NULL DEFAULT 2,
+  recipient_email TEXT NOT NULL,
+  in_reply_to_message_id TEXT NOT NULL,
+  angle TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  qa_passed INTEGER DEFAULT 0,
+  qa_errors TEXT DEFAULT '',
+  status TEXT DEFAULT 'draft',
+  imap_pushed_on TEXT,
+  sent_message_id TEXT,
+  sent_at TEXT,
+  skip_reason TEXT DEFAULT '',
+  created_at TEXT,
+  updated_at TEXT,
+  UNIQUE(parent_draft_id, touch_no)
+)"""
+
+
+def migrate_touch2(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
+    """Touch 2 增量迁移（幂等）：新建独立表 followup_drafts（UNIQUE(parent_draft_id, touch_no)）。
+
+    缺表 / 缺列时先 backup_db("before-touch2")；绝不改 outreach_drafts 的已有约束。
+    返回 {"created": bool, "added_columns": [...], "backup": path|None}。
+    """
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    created = False
+    missing_cols = []
+    if "followup_drafts" not in tables:
+        created = True
+    else:
+        have = {r[1] for r in con.execute("PRAGMA table_info(followup_drafts)")}
+        missing_cols = [name for name, _ in FOLLOWUP_COLUMNS if name not in have]
+        if not missing_cols:
+            return {"created": False, "added_columns": [], "backup": None}
+    backup_path = None
+    if Path(db_path).exists() and str(db_path) != ":memory:":
+        backup_path = backup_db("before-touch2", db_path=db_path, backup_dir=backup_dir, keep=keep)
+    if created:
+        con.execute(FOLLOWUP_DDL)
+    else:
+        for name in missing_cols:
+            ddl = dict(FOLLOWUP_COLUMNS)[name]
+            # ALTER ADD COLUMN 不接受无默认值的 NOT NULL；已带 DEFAULT 的按原样加
+            con.execute("ALTER TABLE followup_drafts ADD COLUMN %s %s" % (name, ddl))
+    con.commit()
+    return {"created": created, "added_columns": missing_cols,
+            "backup": str(backup_path) if backup_path else None}
+

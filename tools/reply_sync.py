@@ -316,6 +316,11 @@ def _match_by_addr(con, addr):
 
 
 def _find_sent_draft_by_mids(con, mids):
+    """In-Reply-To / References 命中已发 Message-ID：先 outreach_drafts（首封），再 followup_drafts（Touch 2）。
+
+    Touch 2 命中时返回的 draft 行 id 回填为 parent_draft_id（原首封草稿），并带 _touch2_id 标记。
+    """
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for mid in mids:
         key = _norm_mid(mid)
         if not key:
@@ -327,6 +332,17 @@ def _find_sent_draft_by_mids(con, mids):
             "REPLACE(REPLACE(LOWER(COALESCE(sent_message_id,'')),'<',''),'>','')=? LIMIT 1", (key,))
         if rows:
             return rows[0], mid
+        if "followup_drafts" in tables:
+            frows = _dict_rows(
+                con,
+                "SELECT id, parent_draft_id, candidate_id, recipient_email, subject FROM followup_drafts "
+                "WHERE COALESCE(sent_message_id,'')<>'' AND "
+                "REPLACE(REPLACE(LOWER(COALESCE(sent_message_id,'')),'<',''),'>','')=? LIMIT 1", (key,))
+            if frows:
+                f = frows[0]
+                return {"id": f["parent_draft_id"], "candidate_id": f["candidate_id"],
+                        "recipient_email": f["recipient_email"], "subject": f["subject"],
+                        "_touch2_id": f["id"]}, mid
     return None, None
 
 
@@ -389,8 +405,11 @@ def _classify(con, msg, full_raw, from_email, subject):
     d, mid_hit = _find_sent_draft_by_mids(con, mids)
     if d:
         same_sender = (d.get("recipient_email") or "").strip().lower() == (from_email or "").strip().lower()
-        matched = (d["candidate_id"], d["id"], "in_reply_to" if same_sender else "in_reply_to_other_sender",
-                   not same_sender)
+        if d.get("_touch2_id"):
+            method = "in_reply_to_touch2" if same_sender else "in_reply_to_touch2_other_sender"
+        else:
+            method = "in_reply_to" if same_sender else "in_reply_to_other_sender"
+        matched = (d["candidate_id"], d["id"], method, not same_sender)
     if matched is None:
         d = _find_sent_draft_by_from(con, from_email)
         if d:

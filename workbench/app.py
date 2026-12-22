@@ -40,10 +40,11 @@ import outreach_push         # noqa: E402
 import outreach_route        # noqa: E402
 import plan as plan_tool     # noqa: E402
 import reply_sync_cron        # noqa: E402
+import touch2                 # noqa: E402
 from workbench import activity as wb_activity   # noqa: E402
 from workbench import mailbox                   # noqa: E402
 from workbench.db import (                      # noqa: E402
-    feedback_attribution, file_lock, get_conn, migrate_reply_sync,
+    backup_db, feedback_attribution, file_lock, get_conn, migrate_reply_sync, migrate_touch2,
 )
 
 # 测试可 patch 的模块级路径
@@ -1907,6 +1908,247 @@ def api_feedback_add(payload: dict = Body(...)):
     return {"ok": True, "id": fb_id, "candidate_id": candidate_id, "draft_id": draft_id,
             "email": email, "result": result_val, "summary": summary, "activity": rec,
             "schedule_note": SCHEDULE_NOTE}
+
+
+# ─────────────────────────── Touch 2 二次轻跟进（v3.1 阶段 1，纯后端） ───────────────────────────
+def _ensure_touch2(con):
+    """幂等确保 followup_drafts 表存在（首次创建前先 backup before-touch2）。"""
+    return migrate_touch2(con, db_path=DB, backup_dir=BACKUP_DIR)
+
+
+def _touch2_err(e):
+    return HTTPException(getattr(e, "status_code", 400) or 400, detail=str(e))
+
+
+def _followup_response(row):
+    d = touch2.followup_dict(row)
+    d.pop("parent_body", None)
+    return d
+
+
+@app.get("/api/followups/eligible")
+def api_followups_eligible():
+    """只读（?mode=ro）：待跟进清单 + blocked_summary 拦截计数 + upcoming 未满 5 工作日预览数。"""
+    con = sqlite3.connect(Path(DB).resolve().as_uri() + "?mode=ro", uri=True)   # 严格只读连接
+    try:
+        res = touch2.eligible_followups(con)
+    finally:
+        con.close()
+    res["schedule_note"] = SCHEDULE_NOTE
+    return res
+
+
+@app.get("/api/followups")
+def api_followups(status: str = "all"):
+    con = get_conn(DB)
+    try:
+        _ensure_touch2(con)
+        try:
+            res = touch2.list_followups(con, status=status)
+        except touch2.Touch2Error as e:
+            raise _touch2_err(e)
+    finally:
+        con.close()
+    res["schedule_note"] = SCHEDULE_NOTE
+    return res
+
+
+@app.post("/api/followups/generate")
+def api_followup_generate(payload: dict = Body(default={})):
+    """调 DeepSeek 生成/重写 Touch 2 草稿并入库（status='draft'，绝不自动推草稿箱）。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    try:
+        parent_id = int(payload.get("parent_draft_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, detail="parent_draft_id 必须是整数")
+    angle = str(payload.get("angle") or "").strip()
+    instruction = str(payload.get("instruction") or "").strip()[:1000]
+    con = get_conn(DB)
+    try:
+        _ensure_touch2(con)
+        try:
+            ctx = touch2.prepare_generation(con, parent_id, angle, instruction=instruction)
+        except touch2.Touch2Error as e:
+            raise _touch2_err(e)
+    finally:
+        con.close()
+    try:
+        outcome = touch2.generate_with_llm(ctx, instruction)
+    except llm_client.LLMConfigError as e:
+        raise HTTPException(400, detail=str(e))
+    except llm_client.LLMError as e:
+        raise HTTPException(502, detail=str(e))
+    con = get_conn(DB)
+    try:
+        _ensure_touch2(con)
+        try:
+            row = touch2.save_generation(con, ctx, outcome)
+        except touch2.Touch2Error as e:
+            raise _touch2_err(e)
+    finally:
+        con.close()
+    rec = wb_activity.log_activity(
+        "followup", row["id"], "generated", company=row.get("company") or "",
+        field=row.get("angle") or "", old_val="",
+        new_val="qa=%s attempts=%s | %s" % ("pass" if row.get("qa_passed") else "fail",
+                                           outcome.get("attempts"), (row.get("subject") or "")[:50]),
+        path=ACTIVITY_FILE)
+    res = _followup_response(row)
+    res["attempts"] = outcome.get("attempts")
+    res["activity"] = rec
+    res["schedule_note"] = SCHEDULE_NOTE
+    return res
+
+
+@app.put("/api/followups/{followup_id}")
+def api_followup_save(followup_id: int, payload: dict = Body(...)):
+    """手工修改主题/正文 → 重算 QA 并落 qa_passed/qa_errors（只允许改 draft）。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    subject = payload.get("subject")
+    body = payload.get("body")
+    if subject is not None and not isinstance(subject, str):
+        raise HTTPException(400, detail="subject 必须是字符串")
+    if body is not None and not isinstance(body, str):
+        raise HTTPException(400, detail="body 必须是字符串")
+    con = get_conn(DB)
+    try:
+        _ensure_touch2(con)
+        try:
+            row = touch2.update_followup_text(con, followup_id, subject=subject, body=body)
+        except touch2.Touch2Error as e:
+            raise _touch2_err(e)
+    finally:
+        con.close()
+    rec = wb_activity.log_activity(
+        "followup", followup_id, "edited", company=row.get("company") or "", field="text",
+        old_val="", new_val="qa=%s | %s" % ("pass" if row.get("qa_passed") else "fail",
+                                           (row.get("subject") or "")[:50]), path=ACTIVITY_FILE)
+    res = _followup_response(row)
+    res["activity"] = rec
+    res["schedule_note"] = SCHEDULE_NOTE
+    return res
+
+
+@app.post("/api/followups/{followup_id}/qa")
+def api_followup_qa(followup_id: int):
+    con = get_conn(DB)
+    try:
+        _ensure_touch2(con)
+        try:
+            res = touch2.run_followup_qa(con, followup_id)
+        except touch2.Touch2Error as e:
+            raise _touch2_err(e)
+    finally:
+        con.close()
+    res["schedule_note"] = SCHEDULE_NOTE
+    return res
+
+
+@app.post("/api/followups/{followup_id}/push")
+def api_followup_push(followup_id: int):
+    """二次复查 6 锁 + QA → backup → 同线程推入草稿箱（只替换同收件人同 Re: 主题旧草稿）→ pushed；不代发。"""
+    if not _REPLY_SYNC_MUTEX.acquire(blocking=False):
+        raise HTTPException(409, detail="已有同步在运行（后台自动同步或手动同步），请稍后重试")
+    try:
+        con = get_conn(DB)
+        try:
+            _ensure_touch2(con)
+            try:
+                pre = touch2.precheck_push(con, followup_id)
+            except touch2.Touch2Error as e:
+                raise _touch2_err(e)
+            if pre["blocked_reasons"]:
+                raise HTTPException(409, detail="推箱前二次复查被拦截：%s" % ", ".join(pre["blocked_reasons"]))
+            if pre["qa_errors"]:
+                now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                con.execute("UPDATE followup_drafts SET qa_passed=0, qa_errors=?, updated_at=? WHERE id=?",
+                            (json.dumps(pre["qa_errors"], ensure_ascii=False), now, followup_id))
+                con.commit()
+                raise HTTPException(409, detail="QA 未通过：" + "；".join(pre["qa_errors"]))
+        finally:
+            con.close()
+        row, parent = pre["row"], pre["parent"]
+        # 第 2 步：备份 + 找同收件人同 Re: 主题旧草稿（绝不碰首封）
+        backup_db("before-touch2-push", db_path=DB, backup_dir=BACKUP_DIR)
+        subject, body = row.get("subject") or "", row.get("body") or ""
+        to_addr = row.get("recipient_email") or parent.get("recipient_email") or ""
+        in_reply_to = row.get("in_reply_to_message_id") or parent.get("sent_message_id") or ""
+        new_mid, deleted, kept, warning, row2 = "", [], [], "", None
+        try:
+            with mailbox.ImapSession() as sess:
+                old = sess.find_old_drafts(to_addr, subject)
+                old_uids = [h["uid"] for h in old]
+                raw, new_mid = mailbox.build_followup_message(sess.env, to_addr, subject, body, in_reply_to)
+                sess.append(raw)                                        # 第 3 步：推新 + 读回确认
+                if not sess.find_by_message_id(new_mid):
+                    raise mailbox.MailboxError("新草稿读回确认失败（Message-ID=%s），旧草稿保留" % new_mid)
+                con = get_conn(DB)
+                try:
+                    try:
+                        row2 = touch2.mark_pushed(con, followup_id, datetime.now().isoformat(timespec="seconds"))
+                    except touch2.Touch2Error as e:
+                        raise _touch2_err(e)
+                finally:
+                    con.close()
+                if old_uids:                                            # 第 5 步：本地成功后才删旧
+                    try:
+                        deleted = sess.delete(old_uids)
+                    except mailbox.MailboxError as e:
+                        kept = old_uids
+                        warning = "新草稿已推入，但删除旧草稿失败：%s；旧 UID 保留：%s" % (e, old_uids)
+        except HTTPException:
+            raise
+        except mailbox.MailboxError as e:
+            raise HTTPException(502, detail=str(e))
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, detail="IMAP 推送失败：%s: %s" % (type(e).__name__, e))
+        rec = wb_activity.log_activity(
+            "followup", followup_id, "pushed", company=row2.get("company") if row2 else "",
+            field="imap_pushed", old_val="draft", new_val="pushed | %s" % (subject or "")[:50],
+            path=ACTIVITY_FILE)
+        return {"ok": True, "id": followup_id, "status": "pushed",
+                "imap_pushed_on": row2.get("imap_pushed_on") if row2 else "",
+                "message_id": new_mid, "new_draft_pushed": True,
+                "old_drafts_deleted": deleted, "old_drafts_kept": kept, "warning": warning,
+                "followup": _followup_response(row2) if row2 else None,
+                "activity": rec, "schedule_note": SCHEDULE_NOTE}
+    finally:
+        _REPLY_SYNC_MUTEX.release()
+
+
+@app.post("/api/followups/{followup_id}/skip")
+def api_followup_skip(followup_id: int, payload: dict = Body(default={})):
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    reason = payload.get("reason") if payload.get("reason") is not None else payload.get("skip_reason")
+    if reason is None:
+        reason = ""
+    if not isinstance(reason, str):
+        raise HTTPException(400, detail="reason 必须是字符串")
+    con = get_conn(DB)
+    try:
+        _ensure_touch2(con)
+        try:
+            row = touch2.skip_followup(con, followup_id, reason)
+        except touch2.Touch2Error as e:
+            raise _touch2_err(e)
+    finally:
+        con.close()
+    rec = wb_activity.log_activity(
+        "followup", followup_id, "skipped", company=row.get("company") or "", field="skip_reason",
+        old_val="draft", new_val=(reason or "skipped")[:60], path=ACTIVITY_FILE)
+    res = _followup_response(row)
+    res["activity"] = rec
+    res["schedule_note"] = SCHEDULE_NOTE
+    return res
 
 
 # ─────────────────────────── 静态单页（M3） ───────────────────────────

@@ -154,6 +154,22 @@ def build_message(env, to_addr, subject, body):
     return raw, (msg.get("Message-ID") or "").strip()
 
 
+def build_followup_message(env, to_addr, subject, body, in_reply_to):
+    """构造 Touch 2 同线程回复草稿：Subject: Re: ... + In-Reply-To / References 指向首封已发 Message-ID。
+
+    返回 (raw_bytes, message_id)；Message-ID 由 build_msg 新生成（用于读回确认新草稿）。
+    """
+    raw = outreach_push.build_msg(env, to_addr, subject, body)
+    msg = _email.message_from_bytes(raw)
+    mid_ref = (in_reply_to or "").strip()
+    if mid_ref and not mid_ref.startswith("<"):
+        mid_ref = "<" + mid_ref.strip("<>") + ">"
+    if mid_ref:
+        msg["In-Reply-To"] = mid_ref
+        msg["References"] = mid_ref
+    return msg.as_bytes(), (msg.get("Message-ID") or "").strip()
+
+
 def sync_sent(con, mailbox_id=DEFAULT_MAILBOX_ID, days=30):
     """扫已发箱（readonly + BODY.PEEK）：回填 sent_on 与 sent_message_id / sent_at。"""
     env = load_env(mailbox_id)

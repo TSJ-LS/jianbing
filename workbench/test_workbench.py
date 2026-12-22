@@ -36,6 +36,7 @@ import daily_card             # noqa: E402
 import llm_client             # noqa: E402
 import outreach_push          # noqa: E402
 import reply_sync as rs        # noqa: E402
+import touch2                  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from workbench import activity as wbact     # noqa: E402
 from workbench import app as wbapp          # noqa: E402
@@ -635,8 +636,9 @@ class FakeImapSession:
         uid = str(self.next_uid)
         self.next_uid += 1
         subject = wbmailbox._decode_header_value(msg.get("Subject", "")).strip()
-        self.drafts.append({"uid": uid, "message_id": mid, "subject": subject, "to": msg.get("To", "")})
-        self.appended.append({"uid": uid, "message_id": mid, "subject": subject})
+        self.drafts.append({"uid": uid, "message_id": mid, "subject": subject,
+                            "to": msg.get("To", ""), "raw": raw})
+        self.appended.append({"uid": uid, "message_id": mid, "subject": subject, "raw": raw})
         if self.on_append:
             self.on_append(self)
         return True
@@ -2556,6 +2558,605 @@ def test_review_fixes_round2():
           and "REPLY_TYPE_META[k] || {}" in html)
 
 
+def _cand_of(con, d):
+    return _row1(con, "SELECT * FROM candidates WHERE id=?", (d.get("candidate_id"),)) or {}
+
+
+def test_touch2_migration():
+    print("\n[M7] migrate_touch2：before-touch2 备份 · 幂等 · followup_drafts 表结构 + UNIQUE(parent_draft_id, touch_no)")
+    with tempfile.TemporaryDirectory(prefix="wb_t2m_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        bdir = Path(tmp) / "backups"
+        con = wdb.get_conn(dst)
+        try:
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_drafts'").fetchone():
+                con.execute("DROP TABLE followup_drafts")
+                con.commit()
+            m1 = wdb.migrate_touch2(con, db_path=dst, backup_dir=bdir)
+            cols = {r[1] for r in con.execute("PRAGMA table_info(followup_drafts)")}
+            need = {"id", "parent_draft_id", "candidate_id", "touch_no", "recipient_email", "in_reply_to_message_id",
+                    "angle", "subject", "body", "qa_passed", "qa_errors", "status", "imap_pushed_on",
+                    "sent_message_id", "sent_at", "skip_reason", "created_at", "updated_at"}
+            check("migrate_touch2: 建表且列齐全", m1.get("created") is True and need <= cols, str(sorted(need - cols)))
+            check("migrate_touch2: 首次创建前有 before-touch2 备份",
+                  bool(m1.get("backup")) and Path(m1["backup"]).is_file(), str(m1.get("backup")))
+            n_bk = len(list(bdir.glob("leads-*before-touch2.db")))
+            m2 = wdb.migrate_touch2(con, db_path=dst, backup_dir=bdir)
+            check("migrate_touch2: 幂等（第二次无变更、无新备份）",
+                  m2.get("created") is False and m2.get("backup") is None
+                  and len(list(bdir.glob("leads-*before-touch2.db"))) == n_bk, str(m2))
+            d583 = _row1(con, "SELECT id, candidate_id, recipient_email FROM outreach_drafts WHERE id=583")
+            ins = ("INSERT INTO followup_drafts (parent_draft_id, candidate_id, touch_no, recipient_email, "
+                   "in_reply_to_message_id, angle, subject, body) VALUES (?,?,2,?,'', 'step_cad', 'Re: x', 'b')")
+            con.execute(ins, (d583["id"], d583["candidate_id"], d583["recipient_email"]))
+            con.commit()
+            dup = False
+            try:
+                con.execute(ins, (d583["id"], d583["candidate_id"], d583["recipient_email"]))
+                con.commit()
+            except sqlite3.IntegrityError:
+                dup = True
+                con.rollback()
+            check("migrate_touch2: UNIQUE(parent_draft_id, touch_no) 生效", dup)
+            con.execute("ALTER TABLE followup_drafts DROP COLUMN skip_reason")
+            con.commit()
+            m3 = wdb.migrate_touch2(con, db_path=dst, backup_dir=bdir)
+            cols3 = {r[1] for r in con.execute("PRAGMA table_info(followup_drafts)")}
+            check("migrate_touch2: 缺列（skip_reason）补齐 + 备份", m3.get("added_columns") == ["skip_reason"]
+                  and "skip_reason" in cols3 and bool(m3.get("backup")), str(m3))
+            od_cols = {r[1] for r in con.execute("PRAGMA table_info(outreach_drafts)")}
+            check("migrate_touch2: 不改 outreach_drafts 结构（仅独立表）",
+                  {"sent_message_id", "sent_at"} <= od_cols and "parent_draft_id" not in od_cols)
+        finally:
+            con.close()
+
+
+def test_touch2_biz_days_and_eligibility():
+    print("\n[M7] Touch 2 资格：5 个工作日硬口径（sent_at）· 30 天超窗 · upcoming/blocked 汇总 · 只读")
+    check("biz_days: 周五 12-18 → 周五 12-25 = 5", touch2.biz_days_between(date(2026, 12, 18), date(2026, 12, 25)) == 5)
+    check("biz_days: 周一 12-21 → 周一 12-28 = 5", touch2.biz_days_between(date(2026, 12, 21), date(2026, 12, 28)) == 5)
+    check("biz_days: 周五 12-18 → 周一 12-21 = 1", touch2.biz_days_between(date(2026, 12, 18), date(2026, 12, 21)) == 1)
+    check("biz_days: 同日/倒序 = 0", touch2.biz_days_between(date(2026, 12, 21), date(2026, 12, 21)) == 0
+          and touch2.biz_days_between(date(2026, 12, 21), date(2026, 12, 18)) == 0)
+    with tempfile.TemporaryDirectory(prefix="wb_t2e_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_touch2(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            # 本组只测 5 工作日资格数学：清掉临时副本里的拦截源，避免生产数据演进导致计数漂移
+            con.execute("DELETE FROM followup_drafts")
+            con.execute("DELETE FROM reply_events")
+            con.execute("DELETE FROM unsubscribe_blacklist")
+            con.execute("DELETE FROM feedback")
+            con.execute("UPDATE candidates SET status='delivered' WHERE status IN ('rejected','parked_qdd')")
+            con.execute("UPDATE candidates SET verify_status='safe' WHERE verify_status IN ('invalid','spamtrap')")
+            con.commit()
+            total = con.execute("SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(sent_message_id,'')<>'' "
+                                "AND COALESCE(sent_at,'')<>''").fetchone()[0]
+            res = touch2.eligible_followups(con, today=date(2026, 12, 22))
+            check("eligible(12-22): eligible=0 · upcoming=total_sent · blocked_summary={}",
+                  res["eligible_count"] == 0 and res["total_sent"] == total and res["upcoming"] == total
+                  and res["blocked_summary"] == {},
+                  "total=%s up=%s blocked=%s" % (res["total_sent"], res["upcoming"], res["blocked_summary"]))
+            up583 = next((x for x in res["upcoming_items"] if x["parent_draft_id"] == 583), None)
+            check("eligible(12-22): #583（sent_at 12-21）入 upcoming，biz_days=1、wait_reason=biz_days",
+                  bool(up583) and up583["biz_days"] == 1 and up583["wait_reason"] == "biz_days"
+                  and up583["had_ooo"] is False and up583["recommended_angle"] == "step_cad", str(up583)[:160])
+            up653 = next((x for x in res["upcoming_items"] if x["parent_draft_id"] == 653), None)
+            check("eligible(12-22): 通用邮箱 #653（infodesk@vstone）recommended_angle=referral_nudge",
+                  bool(up653) and up653["recommended_angle"] == "referral_nudge", str(up653)[:160])
+            n_le21 = con.execute("SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(sent_message_id,'')<>'' "
+                                 "AND COALESCE(sent_at,'')<>'' AND substr(sent_at,1,10)<='2026-12-21'").fetchone()[0]
+            n_gt21 = total - n_le21
+            res28 = touch2.eligible_followups(con, today=date(2026, 12, 28))
+            check("eligible(12-28): 12-21 及以前满 5 工作日 → eligible=%d；12-22 批仍 upcoming=%d" % (n_le21, n_gt21),
+                  res28["eligible_count"] == n_le21 and res28["upcoming"] == n_gt21
+                  and any(x["parent_draft_id"] == 583 for x in res28["eligible"]),
+                  "elig=%s up=%s" % (res28["eligible_count"], res28["upcoming"]))
+            dc = _row1(con, "SELECT id, card_date, sent_at FROM outreach_drafts WHERE COALESCE(sent_message_id,'')<>'' "
+                            "AND COALESCE(sent_at,'')<>'' AND COALESCE(card_date,'')<>'' "
+                            "AND card_date<>substr(sent_at,1,10) ORDER BY id LIMIT 1")
+            check("夹具: 存在 card_date≠sent_at 的已发草稿（12-15 批 12-21 才发）", bool(dc), str(dc))
+            if dc:
+                drow = _row1(con, "SELECT * FROM outreach_drafts WHERE id=?", (dc["id"],))
+                ev = touch2._evaluate(con, drow, _cand_of(con, drow), date(2026, 12, 24))
+                check("5 工作日硬口径: 按 sent_at（12-21）算 biz_days=3 <5 → 未就绪（不按 card_date=12-15 误触发）",
+                      ev["biz_days"] == 3 and ev["ready"] is False and ev["not_ready"] == "biz_days", str(ev)[:140])
+            d583 = _row1(con, "SELECT * FROM outreach_drafts WHERE id=583")
+            evw = touch2._evaluate(con, d583, _cand_of(con, d583), date(2027, 2, 1))
+            check("30 天上限: 超窗 → blocked out_of_window", "out_of_window" in evw["blocked"] and evw["ready"] is False,
+                  str(evw["blocked"]))
+        finally:
+            con.close()
+
+
+def test_touch2_locks():
+    print("\n[M7] Touch 2 免打扰锁：reply/ooo+7/feedback/unsubscribe/candidate/followup 状态")
+    with tempfile.TemporaryDirectory(prefix="wb_t2k_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_touch2(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            con.execute("DELETE FROM followup_drafts")
+            con.execute("DELETE FROM reply_events")
+            con.commit()
+            p = _row1(con, "SELECT * FROM outreach_drafts WHERE id=583")
+            cand0 = _row1(con, "SELECT * FROM candidates WHERE id=?", (p["candidate_id"],))
+            today = date(2026, 12, 28)
+
+            def ev():
+                return touch2.evaluate_parent(con, 583, today=today)[2]
+
+            base = ev()
+            check("baseline: #583 于 12-28 满 5 工作日 → ready，无拦截",
+                  base["blocked"] == [] and base["ready"] is True and base["biz_days"] == 5
+                  and base["had_ooo"] is False, str(base)[:140])
+            ins_ev = ("INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                      "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, "
+                      "confirmed, ignored, created_at) VALUES ('INBOX','1',?,?,'','','','','',?,?,583,'',0,0,'')")
+            for et in ("replied", "referral", "bounced"):
+                con.execute(ins_ev, ("k-" + et, et, "2026-12-22 10:00:00", p["candidate_id"]))
+                con.commit()
+                e = ev()
+                check("lock1 %s（confirmed=0 也算）→ blocked" % et,
+                      ("reply_event:%s" % et) in e["blocked"] and e["ready"] is False, str(e["blocked"]))
+                con.execute("DELETE FROM reply_events")
+                con.commit()
+            con.execute(ins_ev, ("k-ooo", "ooo", "2026-12-25 09:00:00", p["candidate_id"]))
+            con.commit()
+            e = ev()
+            check("lock1 OOO: 收到 12-25 +7 天 → 12-28 仍在顺延期（had_ooo=True, gate=2027-01-01）",
+                  e["blocked"] == [] and e["ready"] is False and e["had_ooo"] is True
+                  and e["ooo_gate_date"] == "2027-01-01" and e["not_ready"] == "ooo_gate", str(e)[:160])
+            e_after = touch2.evaluate_parent(con, 583, today=date(2027, 1, 1))[2]
+            check("lock1 OOO: 过 7 天（2027-01-01）且满 5 工作日 → ready 且附 had_ooo=True",
+                  e_after["ready"] is True and e_after["had_ooo"] is True
+                  and "out_of_window" not in e_after["blocked"], str(e_after)[:120])
+            con.execute("DELETE FROM reply_events")
+            con.commit()
+            con.execute("INSERT INTO feedback (candidate_id, company, person, email, result, note, logged_at) "
+                        "VALUES (?, '', '', '', '有回复', '', '2026-12-22')", (p["candidate_id"],))
+            con.commit()
+            check("lock2 feedback(candidate_id) → blocked feedback", "feedback" in ev()["blocked"], str(ev()["blocked"]))
+            con.execute("DELETE FROM feedback WHERE candidate_id=?", (p["candidate_id"],))
+            con.execute("INSERT INTO feedback (company, email, result, logged_at) VALUES ('', ?, '要样', '2026-12-22')",
+                        (p["recipient_email"],))
+            con.commit()
+            check("lock2 feedback(同邮箱，candidate_id 为空) → blocked feedback", "feedback" in ev()["blocked"],
+                  str(ev()["blocked"]))
+            con.execute("DELETE FROM feedback WHERE email=?", (p["recipient_email"],))
+            con.commit()
+            con.execute("INSERT INTO unsubscribe_blacklist (email, root_domain, added_on, reason) VALUES (?, '', '2026-12-22', 'test')",
+                        (p["recipient_email"],))
+            con.commit()
+            check("lock3 unsubscribe(邮箱) → blocked unsubscribe:email", "unsubscribe:email" in ev()["blocked"],
+                  str(ev()["blocked"]))
+            con.execute("DELETE FROM unsubscribe_blacklist")
+            con.commit()
+            con.execute("INSERT INTO unsubscribe_blacklist (email, root_domain, added_on, reason) VALUES ('', ?, '2026-12-22', 'test')",
+                        (cand0["root_domain"],))
+            con.commit()
+            check("lock3 unsubscribe(root_domain) → blocked unsubscribe:domain", "unsubscribe:domain" in ev()["blocked"],
+                  str(ev()["blocked"]))
+            con.execute("DELETE FROM unsubscribe_blacklist")
+            con.commit()
+            con.execute("UPDATE candidates SET verify_status='invalid' WHERE id=?", (p["candidate_id"],))
+            con.commit()
+            check("lock4 verify_status=invalid → blocked", "verify_status:invalid" in ev()["blocked"], str(ev()["blocked"]))
+            con.execute("UPDATE candidates SET verify_status='spamtrap' WHERE id=?", (p["candidate_id"],))
+            con.commit()
+            check("lock4 verify_status=spamtrap → blocked", "verify_status:spamtrap" in ev()["blocked"], str(ev()["blocked"]))
+            con.execute("UPDATE candidates SET verify_status=? WHERE id=?", (cand0["verify_status"], p["candidate_id"]))
+            con.execute("UPDATE candidates SET status='rejected' WHERE id=?", (p["candidate_id"],))
+            con.commit()
+            check("lock4 status=rejected → blocked", "candidate_status:rejected" in ev()["blocked"], str(ev()["blocked"]))
+            con.execute("UPDATE candidates SET status='parked_qdd' WHERE id=?", (p["candidate_id"],))
+            con.commit()
+            check("lock4 status=parked_qdd → blocked", "candidate_status:parked_qdd" in ev()["blocked"], str(ev()["blocked"]))
+            con.execute("UPDATE candidates SET status=? WHERE id=?", (cand0["status"], p["candidate_id"]))
+            con.commit()
+            con.execute("INSERT INTO followup_drafts (parent_draft_id, candidate_id, touch_no, recipient_email, "
+                        "in_reply_to_message_id, angle, subject, body, qa_passed, qa_errors, status, created_at, updated_at) "
+                        "VALUES (583, ?, 2, ?, ?, 'step_cad', 'Re: x', 'b', 1, '', 'draft', '2026-12-22 00:00:00', '2026-12-22 00:00:00')",
+                        (p["candidate_id"], p["recipient_email"], p["sent_message_id"]))
+            con.commit()
+            e_draft = ev()
+            check("lock5 已有 followup 但 status=draft → 不拦截（可重写）",
+                  e_draft["blocked"] == [] and e_draft["ready"] is True, str(e_draft["blocked"]))
+            for st in ("pushed", "sent", "skipped"):
+                con.execute("UPDATE followup_drafts SET status=? WHERE parent_draft_id=583", (st,))
+                con.commit()
+                e = ev()
+                check("lock5 已有 followup status=%s → blocked followup_status:%s" % (st, st),
+                      ("followup_status:%s" % st) in e["blocked"] and e["ready"] is False, str(e["blocked"]))
+        finally:
+            con.close()
+
+
+def test_touch2_qa():
+    print("\n[M7] qa_check_touch2：55 词 / 空话黑名单 / 禁新 SKU·改价 / ASCII / 外链 / 问号 / Re: / 署名")
+    parent = ("Hi Weiss Robotics team,\n\nWeiss Robotics builds grippers ... our 140 g DS-R014 is 40 kgf-cm on 10 to 14.8V "
+              "with a hollow-cup motor in a CNC case.\n\nWould you confirm whether this fits your fixtures?\nBest,\nSuzhi Ou")
+    good_body = ("Hi team,\n\nFor your bench tests, we can share the 3D STEP file of the DS-R014 so you can check the mount and shaft fit.\n\n"
+                 "Would that help?\n\nBest,\nSuzhi Ou")
+    subj = "Re: CNC servo options for Weiss Robotics fixtures"
+    e0 = touch2.qa_check_touch2(subj, good_body, parent)
+    check("qa_touch2: 合法短文（提首封已有 SKU DS-R014）→ 通过", e0 == [], str(e0))
+    long_body = "Hi team,\n\n" + " ".join(["word"] * 56) + "?\n\nBest,\nSuzhi Ou"
+    e1 = touch2.qa_check_touch2(subj, long_body, parent)
+    check("qa_touch2: 去签名 > 55 词 → 词数报错", any("词数" in x for x in e1), str(e1)[:100])
+    e2 = touch2.qa_check_touch2(subj, "Hi team,\n\nJust checking in about the servo specs.\n\nBest,\nSuzhi Ou", parent)
+    check("qa_touch2: 空话黑名单（just checking in）→ 报错", any("空话黑名单" in x for x in e2), str(e2)[:100])
+    e3 = touch2.qa_check_touch2(subj, "Hi team,\n\nWe also have the DS-X999 in stock.\n\nBest,\nSuzhi Ou", parent)
+    check("qa_touch2: 新 SKU（DS-X999 未在首封出现）→ 报错", any("DS-X999" in x for x in e3), str(e3)[:100])
+    e4 = touch2.qa_check_touch2(subj, "Hi team,\n\nWe can hold this at $3.80 per unit.\n\nBest,\nSuzhi Ou", parent)
+    check("qa_touch2: 新增/改价（$3.80 首封没有）→ 报错", any("禁改价" in x for x in e4), str(e4)[:100])
+    e5 = touch2.qa_check_touch2(subj, "Hi team,\n\nOur 140 g DS-R014 gives 40 kgf\u00b7cm torque.\n\nBest,\nSuzhi Ou", parent)
+    check("qa_touch2: 非 ASCII（·）→ 报错", any("非 ASCII" in x for x in e5), str(e5)[:100])
+    e6 = touch2.qa_check_touch2(subj, "Hi team,\n\nPlease see https://robotreal.cn for details.\n\nBest,\nSuzhi Ou", parent)
+    check("qa_touch2: 外链 → 报错", any("外链" in x for x in e6), str(e6)[:100])
+    e7 = touch2.qa_check_touch2(subj, "Hi team,\n\nIs this useful? Can we send data?\n\nBest,\nSuzhi Ou", parent)
+    check("qa_touch2: 两个问号 → 报错", any("问号多于 1" in x for x in e7), str(e7)[:100])
+    e8 = touch2.qa_check_touch2(subj, "Hi team,\n\nWould a STEP file help? We can share it today.\n\nBest,\nSuzhi Ou", parent)
+    check("qa_touch2: 问号未落结尾 → 报错", any("未落在结尾" in x for x in e8), str(e8)[:100])
+    e9 = touch2.qa_check_touch2(subj, "Hi team,\n\nWe can share the STEP file now.\n\nThanks,\nSuzhi", parent)
+    check("qa_touch2: 缺极简署名 Best,\\nSuzhi Ou → 报错", any("极简署名" in x for x in e9), str(e9)[:100])
+    e10 = touch2.qa_check_touch2("CNC servos for fixtures", good_body, parent)
+    check("qa_touch2: 主题未以 Re: 开头 → 报错", any("Re:" in x for x in e10), str(e10)[:100])
+    parent2 = parent + "\nReference price $3.80."
+    e12 = touch2.qa_check_touch2(subj, "Hi team,\n\nSame $3.80 as before for the DS-R014.\n\nBest,\nSuzhi Ou", parent2)
+    check("qa_touch2: 价与首封一致（$3.80 首封已出现）→ 放行", not any("禁改价" in x for x in e12), str(e12))
+    env_m = {"MAIL_USER": "suzhi@robotreal.cn", "MAIL_SENDER_NAME": "Suzhi Ou"}
+    raw, mid = wbmailbox.build_followup_message(env_m, "buyer@example.com", "Re: CNC servo options",
+                                                "Hi,\n\nok?\n\nBest,\nSuzhi Ou", "parent-mid@x")
+    import email as _em
+    m = _em.message_from_bytes(raw)
+    check("build_followup_message: In-Reply-To/References 自动补 <> 且同值；Subject/Message-ID 正确",
+          m.get("In-Reply-To") == "<parent-mid@x>" and m.get("References") == "<parent-mid@x>"
+          and wbmailbox._decode_header_value(m.get("Subject")) == "Re: CNC servo options"
+          and (m.get("Message-ID") or "").endswith(">"),
+          str(dict(m.items()))[:240])
+
+
+def test_touch2_generate_push_api():
+    print("\n[M7] Touch 2 API：eligible/list/generate/PUT/qa/push/skip（Mock LLM + Mock IMAP + 临时库）")
+    import email as _em
+    with tempfile.TemporaryDirectory(prefix="wb_t2a_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            p_abs = dst.resolve()
+            before = (p_abs.stat().st_mtime_ns, p_abs.stat().st_size)
+            with TestClient(wbapp.app) as client:
+                r = client.get("/api/followups/eligible")
+                d = r.json()
+            after = (p_abs.stat().st_mtime_ns, p_abs.stat().st_size)
+            check("GET /api/followups/eligible: 200 + 字段齐全（eligible/blocked_summary/upcoming）",
+                  r.status_code == 200 and isinstance(d.get("eligible"), list)
+                  and isinstance(d.get("blocked_summary"), dict) and "upcoming" in d and "total_sent" in d,
+                  r.text[:160])
+            blocked_n = sum((d.get("blocked_summary") or {}).values())
+            check("GET /api/followups/eligible: 只读不写库（mtime/size 不变）+ 当日 eligible=0 · upcoming=total−blocked",
+                  before == after and d.get("eligible_count") == 0
+                  and d.get("upcoming") == d.get("total_sent", 0) - blocked_n and d.get("total_sent", 0) >= 32,
+                  "%s vs %s | up=%s total=%s blocked=%s" % (before, after, d.get("upcoming"),
+                                                           d.get("total_sent"), d.get("blocked_summary")))
+            routes = {(tuple(sorted(rr.methods - {"HEAD", "OPTIONS"})), rr.path)
+                      for rr in wbapp.app.routes if getattr(rr, "methods", None)}
+            want = [("GET", "/api/followups/eligible"), ("GET", "/api/followups"), ("POST", "/api/followups/generate"),
+                    ("PUT", "/api/followups/{followup_id}"), ("POST", "/api/followups/{followup_id}/qa"),
+                    ("POST", "/api/followups/{followup_id}/push"), ("POST", "/api/followups/{followup_id}/skip")]
+            miss = [x for x in want if (tuple(sorted([x[0]])), x[1]) not in routes]
+            check("路由: Touch 2 7 条接口已注册", not miss, str(miss))
+
+            con = wdb.get_conn(dst)
+            try:
+                p583 = _row1(con, "SELECT * FROM outreach_drafts WHERE id=583")
+                p653 = _row1(con, "SELECT * FROM outreach_drafts WHERE id=653")
+                p584 = _row1(con, "SELECT * FROM outreach_drafts WHERE id=584")
+                con.execute("UPDATE outreach_drafts SET sent_at='2026-12-01 10:00:00' WHERE id=583")
+                con.commit()
+            finally:
+                con.close()
+            valid_body = ("Hi team,\n\nFor your bench tests, we can share the 3D STEP file of this servo "
+                          "so you can check the mount and shaft fit.\n\nWould that help?\n\nBest,\nSuzhi Ou")
+            good = {"subject": "Re: " + p583["subject"], "body": valid_body}
+            fake_chat = lambda system, user, **kw: dict(good)
+
+            with TestClient(wbapp.app) as client:
+                d2 = client.get("/api/followups/eligible").json()
+                check("eligible: #583 调成 12-01 后进入 eligible（其余保持 upcoming）",
+                      d2.get("eligible_count") == 1 and d2["eligible"][0]["parent_draft_id"] == 583
+                      and d2["eligible"][0]["recipient_email"] == "c.weiss@weiss-robotics.com", str(d2)[:160])
+                fl0 = client.get("/api/followups").json()
+                check("GET /api/followups: 初始 0 条（首次访问自动迁移建表）",
+                      fl0.get("total") == 0 and fl0.get("items") == [], str(fl0)[:120])
+                rbad = client.get("/api/followups", params={"status": "weird"})
+                check("GET /api/followups: 非法 status → 400", rbad.status_code == 400)
+                r1 = client.post("/api/followups/generate", json={"parent_draft_id": 583, "angle": "bogus"})
+                r2 = client.post("/api/followups/generate", json={"angle": "step_cad"})
+                r3 = client.post("/api/followups/generate", json={"parent_draft_id": 999999, "angle": "step_cad"})
+                r4 = client.post("/api/followups/generate", json={"parent_draft_id": 653, "angle": "step_cad"})
+            check("generate: 非法 angle → 400", r1.status_code == 400, r1.text[:120])
+            check("generate: 缺 parent_draft_id → 400", r2.status_code == 400, r2.text[:120])
+            check("generate: 首封不存在 → 404", r3.status_code == 404, r3.text[:120])
+            check("generate: 未满 5 工作日（#653）→ 409", r4.status_code == 409, r4.text[:120])
+
+            with patch.object(llm_client, "chat_json", side_effect=fake_chat), TestClient(wbapp.app) as client:
+                rg = client.post("/api/followups/generate", json={"parent_draft_id": 583, "angle": "step_cad"})
+                dg = rg.json()
+            fid = dg.get("id")
+            check("generate: 200 + QA 通过 + 落库 draft + in_reply_to 指向首封 sent_message_id",
+                  rg.status_code == 200 and dg.get("qa_passed") is True and dg.get("qa_errors") == []
+                  and dg.get("status") == "draft" and dg.get("attempts") == 1
+                  and dg.get("parent_draft_id") == 583
+                  and dg.get("in_reply_to_message_id") == p583["sent_message_id"]
+                  and dg.get("recipient_email") == p583["recipient_email"]
+                  and dg.get("subject") == "Re: " + p583["subject"], rg.text[:200])
+            evs = [json.loads(x) for x in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+            check("generate: _activity.jsonl 记 followup_generated（group=followup）",
+                  any(x.get("type") == "followup_generated" and x.get("group") == "followup"
+                      and x.get("entity_id") == fid for x in evs), str(evs[-1:])[:160])
+
+            seq = [{"subject": "Re: " + p583["subject"], "body": "Just checking in on this.\n\nBest,\nSuzhi Ou"}, dict(good)]
+            with patch.object(llm_client, "chat_json", side_effect=seq), TestClient(wbapp.app) as client:
+                rr = client.post("/api/followups/generate", json={"parent_draft_id": 583, "angle": "wire_custom"})
+                dr = rr.json()
+            con = wdb.get_conn(dst)
+            n_rows = con.execute("SELECT COUNT(*) FROM followup_drafts WHERE parent_draft_id=583").fetchone()[0]
+            con.close()
+            check("generate: 首轮 QA 失败（空话黑名单）→ 自动打回重试 attempts=2 通过；同 parent 覆盖同一行",
+                  rr.status_code == 200 and dr.get("attempts") == 2 and dr.get("qa_passed") is True
+                  and dr.get("id") == fid and dr.get("angle") == "wire_custom" and n_rows == 1,
+                  "attempts=%s id=%s/%s rows=%s" % (dr.get("attempts"), dr.get("id"), fid, n_rows))
+
+            bad = {"subject": "Re: " + p583["subject"], "body": "Bumping this thread again.\n\nBest,\nSuzhi Ou"}
+            with patch.object(llm_client, "chat_json", return_value=dict(bad)), TestClient(wbapp.app) as client:
+                rf = client.post("/api/followups/generate", json={"parent_draft_id": 583, "angle": "step_cad"})
+                df = rf.json()
+            check("generate: 始终 QA 不过 → 最多 3 次（1+2 重试），qa_passed=false + errors 落库",
+                  rf.status_code == 200 and df.get("attempts") == 3 and df.get("qa_passed") is False
+                  and any("空话黑名单" in x for x in df.get("qa_errors") or []), rf.text[:160])
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "", "LLM_API_KEY": ""}), \
+                    patch.object(llm_client, "ENV_FILE", envfile), TestClient(wbapp.app) as client:
+                rk = client.post("/api/followups/generate", json={"parent_draft_id": 583, "angle": "step_cad"})
+            check("generate: 缺 Key → 400 明确报错", rk.status_code == 400 and "未配置 DEEPSEEK_API_KEY" in rk.text,
+                  rk.text[:120])
+            with patch.object(llm_client, "chat_json", side_effect=llm_client.LLMError("mock upstream 500")), \
+                    TestClient(wbapp.app) as client:
+                re_ = client.post("/api/followups/generate", json={"parent_draft_id": 583, "angle": "step_cad"})
+            check("generate: 模型异常 → 502（不写库）", re_.status_code == 502 and "mock upstream 500" in re_.text,
+                  re_.text[:120])
+
+            with TestClient(wbapp.app) as client:
+                rput_bad = client.put("/api/followups/%d" % fid, json={
+                    "subject": "Re: " + p583["subject"],
+                    "body": "Hi team,\n\n\u00b7non-ascii\n\nBest,\nSuzhi Ou"})
+                dpb = rput_bad.json()
+                rput = client.put("/api/followups/%d" % fid, json={"subject": "Re: " + p583["subject"], "body": valid_body})
+                dpu = rput.json()
+                rput_bug = client.put("/api/followups/%d" % fid, json={"subject": 123})
+                rmiss = client.put("/api/followups/999999", json={"subject": "Re: x"})
+                rq = client.post("/api/followups/%d/qa" % fid)
+            check("PUT: 改成非 ASCII 正文 → qa_passed=false + qa_errors",
+                  rput_bad.status_code == 200 and dpb.get("qa_passed") is False and dpb.get("qa_errors"),
+                  str(dpb.get("qa_errors"))[:80])
+            check("PUT: 改回合法正文 → qa_passed=true",
+                  rput.status_code == 200 and dpu.get("qa_passed") is True and dpu.get("qa_errors") == [])
+            check("PUT: 非字符串字段 → 400 / 不存在 → 404", rput_bug.status_code == 400 and rmiss.status_code == 404)
+            check("POST qa: 返回 qa_passed/qa_errors",
+                  rq.status_code == 200 and rq.json().get("qa_passed") is True and rq.json().get("qa_errors") == [])
+
+            # 推箱前二次复查拦截：生成后客户恰好回信 → 409 且未 APPEND
+            con = wdb.get_conn(dst)
+            cur = con.execute(
+                "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, "
+                "ignored, created_at) VALUES ('INBOX','1','7001','replied','<race-r@x>','',?,'Re: x','s',"
+                "'2026-12-02 10:00:00',?,583,'in_reply_to',0,0,'2026-12-02 10:00:00')", (p583["recipient_email"], p583["candidate_id"]))
+            rid_ev = cur.lastrowid
+            con.commit()
+            con.close()
+            fake0 = FakeImapSession(drafts=[])
+            with patch.object(wbmailbox, "ImapSession", lambda mailbox_id="default": fake0), \
+                    TestClient(wbapp.app) as client:
+                rblk = client.post("/api/followups/%d/push" % fid)
+            check("push: 二次复查命中新回信（reply_event:replied）→ 409 且未 APPEND",
+                  rblk.status_code == 409 and "reply_event:replied" in rblk.text and not fake0.appended,
+                  rblk.text[:160])
+            con = wdb.get_conn(dst)
+            con.execute("DELETE FROM reply_events WHERE id=?", (rid_ev,))
+            con.commit()
+            con.close()
+
+            old_re = {"uid": "500", "message_id": "<old-re-583@robotreal.cn>",
+                      "subject": "Re: " + p583["subject"], "to": p583["recipient_email"]}
+            first_mail = {"uid": "501", "message_id": "<first-583@robotreal.cn>",
+                          "subject": p583["subject"], "to": p583["recipient_email"]}
+            fake = FakeImapSession(drafts=[old_re, first_mail])
+            with patch.object(wbmailbox, "ImapSession", lambda mailbox_id="default": fake), \
+                    TestClient(wbapp.app) as client:
+                rp = client.post("/api/followups/%d/push" % fid)
+                dp = rp.json()
+            con = wdb.get_conn(dst)
+            frow = _row1(con, "SELECT * FROM followup_drafts WHERE id=?", (fid,))
+            con.close()
+            raw_app = fake.appended[-1].get("raw") if fake.appended else b""
+            msg = _em.message_from_bytes(raw_app) if raw_app else None
+            check("push: 200 + 同线程头 In-Reply-To/References == 首封 sent_message_id + Subject Re:",
+                  rp.status_code == 200 and dp.get("ok") is True and msg is not None
+                  and msg.get("In-Reply-To") == p583["sent_message_id"]
+                  and msg.get("References") == p583["sent_message_id"]
+                  and wbmailbox._decode_header_value(msg.get("Subject")).startswith("Re: "),
+                  str(dict(msg.items()))[:240])
+            check("push: 只替换同收件人同 Re: 主题旧草稿（500 删除），首封草稿 501 保留 + 新稿读回确认",
+                  dp.get("old_drafts_deleted") == ["500"] and dp.get("old_drafts_kept") == []
+                  and any(x["uid"] == "501" for x in fake.drafts) and len(fake.appended) == 1,
+                  "deleted=%s kept=%s drafts=%s" % (dp.get("old_drafts_deleted"), dp.get("old_drafts_kept"),
+                                                    [x["uid"] for x in fake.drafts]))
+            check("push: DB 置 pushed + imap_pushed_on",
+                  frow and frow["status"] == "pushed" and bool(frow["imap_pushed_on"]),
+                  str(frow and frow["status"]))
+            check("push: 推前备份 before-touch2-push",
+                  any("before-touch2-push" in p_.name for p_ in (Path(tmp) / "backups").glob("*.db")))
+            evs = [json.loads(x) for x in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+            check("push: _activity.jsonl 记 followup_pushed",
+                  any(x.get("type") == "followup_pushed" and x.get("entity_id") == fid for x in evs))
+            with TestClient(wbapp.app) as client:
+                rp_again = client.post("/api/followups/%d/push" % fid)
+                rput2 = client.put("/api/followups/%d" % fid, json={"subject": "Re: x"})
+                rskip2 = client.post("/api/followups/%d/skip" % fid)
+            check("push 后: 再推/改/跳过 → 409",
+                  rp_again.status_code == 409 and rput2.status_code == 409 and rskip2.status_code == 409)
+
+            # #653：读回失败 / 删旧失败
+            con = wdb.get_conn(dst)
+            con.execute("UPDATE outreach_drafts SET sent_at='2026-12-02 10:00:00' WHERE id=653")
+            con.commit()
+            con.close()
+            good653 = {"subject": "Re: " + p653["subject"], "body": valid_body}
+            with patch.object(llm_client, "chat_json", return_value=dict(good653)), TestClient(wbapp.app) as client:
+                rg653 = client.post("/api/followups/generate", json={"parent_draft_id": 653, "angle": "referral_nudge"})
+                f653 = rg653.json().get("id")
+            fake_rb = FakeImapSession(drafts=[{"uid": "600", "message_id": "<old-653@x>",
+                                               "subject": "Re: " + p653["subject"], "to": p653["recipient_email"]}],
+                                      fail_readback=True)
+            with patch.object(wbmailbox, "ImapSession", lambda mailbox_id="default": fake_rb), \
+                    TestClient(wbapp.app) as client:
+                rrb = client.post("/api/followups/%d/push" % f653)
+            con = wdb.get_conn(dst)
+            row653 = _row1(con, "SELECT status FROM followup_drafts WHERE id=?", (f653,))
+            con.close()
+            check("push: 读回确认失败 → 502，旧草稿不删、DB 仍 draft",
+                  rrb.status_code == 502 and fake_rb.deleted == [] and row653["status"] == "draft",
+                  "rc=%s del=%s st=%s" % (rrb.status_code, fake_rb.deleted, row653 and row653["status"]))
+            fake_dl = FakeImapSession(drafts=[{"uid": "601", "message_id": "<old-653b@x>",
+                                               "subject": "Re: " + p653["subject"], "to": p653["recipient_email"]}],
+                                      fail_delete=True)
+            with patch.object(wbmailbox, "ImapSession", lambda mailbox_id="default": fake_dl), \
+                    TestClient(wbapp.app) as client:
+                rdl = client.post("/api/followups/%d/push" % f653)
+                ddl = rdl.json()
+            con = wdb.get_conn(dst)
+            row653 = _row1(con, "SELECT status FROM followup_drafts WHERE id=?", (f653,))
+            con.close()
+            check("push: 删旧失败 → 200 + warning + old_drafts_kept + DB 仍 pushed",
+                  rdl.status_code == 200 and bool(ddl.get("warning")) and ddl.get("old_drafts_kept") == ["601"]
+                  and row653["status"] == "pushed", rdl.text[:160])
+
+            # #584：QA 过期 / 互斥 / skip / 列表过滤
+            con = wdb.get_conn(dst)
+            con.execute("UPDATE outreach_drafts SET sent_at='2026-12-02 10:00:00' WHERE id=584")
+            con.commit()
+            con.close()
+            good584 = {"subject": "Re: " + p584["subject"], "body": valid_body}
+            with patch.object(llm_client, "chat_json", return_value=dict(good584)), TestClient(wbapp.app) as client:
+                rg584 = client.post("/api/followups/generate", json={"parent_draft_id": 584, "angle": "sample_spec"})
+                f584 = rg584.json().get("id")
+            con = wdb.get_conn(dst)
+            con.execute("UPDATE followup_drafts SET body=?, qa_passed=1 WHERE id=?",
+                        ("Just checking in again.\n\nBest,\nSuzhi Ou", f584))
+            con.commit()
+            con.close()
+            with TestClient(wbapp.app) as client:
+                rq_stale = client.post("/api/followups/%d/push" % f584)
+            con = wdb.get_conn(dst)
+            row_q = _row1(con, "SELECT qa_passed FROM followup_drafts WHERE id=?", (f584,))
+            con.close()
+            check("push: 库内 qa_passed=1 但实时 QA 不过 → 409 + qa_passed 被纠正为 0",
+                  rq_stale.status_code == 409 and "QA 未通过" in rq_stale.text and row_q["qa_passed"] == 0,
+                  "rc=%s qa=%s %s" % (rq_stale.status_code, row_q["qa_passed"], rq_stale.text[:100]))
+            with TestClient(wbapp.app) as client:
+                _ = client.post("/api/followups/%d/qa" % f584)
+                _ = client.put("/api/followups/%d" % f584,
+                               json={"subject": "Re: " + p584["subject"], "body": valid_body})
+            wbapp._REPLY_SYNC_MUTEX.acquire()
+            try:
+                with TestClient(wbapp.app) as client:
+                    rmx = client.post("/api/followups/%d/push" % f584)
+            finally:
+                wbapp._REPLY_SYNC_MUTEX.release()
+            check("push: 与 _REPLY_SYNC_MUTEX 互斥（占用时 409）",
+                  rmx.status_code == 409 and "已有同步在运行" in rmx.text, rmx.text[:100])
+            with TestClient(wbapp.app) as client:
+                rsk = client.post("/api/followups/%d/skip" % f584, json={"reason": "客户太早，跳过"})
+                dsk = rsk.json()
+                rsk_again = client.post("/api/followups/%d/push" % f584)
+                rsk_gen = client.post("/api/followups/generate", json={"parent_draft_id": 584, "angle": "sample_spec"})
+                rlist_sk = client.get("/api/followups", params={"status": "skipped"}).json()
+                rlist_dr = client.get("/api/followups", params={"status": "draft"}).json()
+                rlist_all = client.get("/api/followups").json()
+            check("skip: 200 → status=skipped + skip_reason + 动态 followup_skipped",
+                  rsk.status_code == 200 and dsk.get("status") == "skipped"
+                  and dsk.get("skip_reason") == "客户太早，跳过"
+                  and any(x.get("type") == "followup_skipped" for x in
+                          [json.loads(l) for l in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]),
+                  rsk.text[:120])
+            check("skip 后: push → 409 / 再次 generate → 409（lock5 followup_status:skipped）",
+                  rsk_again.status_code == 409 and rsk_gen.status_code == 409 and "followup_status" in rsk_gen.text,
+                  "push=%s gen=%s %s" % (rsk_again.status_code, rsk_gen.status_code, rsk_gen.text[:100]))
+            check("GET /api/followups?status= 过滤 + counts 正确",
+                  all(x.get("status") == "skipped" for x in rlist_sk.get("items") or [])
+                  and rlist_sk.get("total") == 1 and rlist_dr.get("total") == 0
+                  and rlist_all.get("total") == 3
+                  and rlist_all.get("counts", {}).get("pushed") == 2, str(rlist_all.get("counts")))
+
+
+def test_touch2_sync_links():
+    print("\n[M7] Touch 2 双向联动：sync_sent 回填 followup UUID / reply_sync 命中 Touch 2 回信回原 candidate+parent")
+    with tempfile.TemporaryDirectory(prefix="wb_t2l_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        act = Path(tmp) / "_activity.jsonl"
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            wdb.migrate_touch2(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            p = _row1(con, "SELECT * FROM outreach_drafts WHERE id=583")
+            con.execute("DELETE FROM followup_drafts")
+            con.execute("DELETE FROM reply_events")
+            con.execute("DELETE FROM imap_cursors")
+            con.execute(
+                "INSERT INTO followup_drafts (parent_draft_id, candidate_id, touch_no, recipient_email, "
+                "in_reply_to_message_id, angle, subject, body, qa_passed, qa_errors, status, created_at, updated_at) "
+                "VALUES (583, ?, 2, ?, ?, 'step_cad', ?, ?, 1, '', 'pushed', '2026-12-22 00:00:00', '2026-12-22 00:00:00')",
+                (p["candidate_id"], p["recipient_email"], p["sent_message_id"], "Re: " + p["subject"],
+                 "Hi team,\n\nWould that help?\n\nBest,\nSuzhi Ou"))
+            fid = con.execute("SELECT id FROM followup_drafts WHERE parent_draft_id=583").fetchone()[0]
+            con.commit()
+            msgs = [_mail(["To: %s" % p["recipient_email"], "Subject: Re: %s" % p["subject"],
+                           "Date: Tue, 22 Dec 2026 13:05:00 +0800",
+                           "Message-ID: <touch2-uuid-583@robotreal.cn>"])]
+            fake = FakeSentIMAP(msgs)
+            with patch.object(outreach_push, "imap_connect", lambda env: fake), \
+                    patch.object(outreach_push, "find_folder", lambda M, flag, hint=(): "Sent Messages"):
+                rc = outreach_push.sync_sent(con, {"MAIL_USER": "x"}, days=30)
+            fu = _row1(con, "SELECT * FROM followup_drafts WHERE id=?", (fid,))
+            par = _row1(con, "SELECT * FROM outreach_drafts WHERE id=583")
+            check("sync_sent: Sent 匹配 followup（同收件人+Re: 主题）→ 回填 sent_message_id/sent_at/status=sent",
+                  rc == 0 and fu["sent_message_id"] == "<touch2-uuid-583@robotreal.cn>"
+                  and fu["sent_at"] == "2026-12-22 13:05:00" and fu["status"] == "sent", str(fu)[:180])
+            check("sync_sent: 首封 outreach_drafts 未被误改（sent_message_id / sent_at 原值）",
+                  par["sent_message_id"] == p["sent_message_id"] and par["sent_at"] == p["sent_at"])
+            with patch.object(outreach_push, "imap_connect", lambda env: fake), \
+                    patch.object(outreach_push, "find_folder", lambda M, flag, hint=(): "Sent Messages"):
+                outreach_push.sync_sent(con, {"MAIL_USER": "x"})
+            fu2 = _row1(con, "SELECT * FROM followup_drafts WHERE id=?", (fid,))
+            check("sync_sent: followup 回填幂等", fu2["sent_message_id"] == fu["sent_message_id"]
+                  and fu2["sent_at"] == fu["sent_at"])
+            inbox = [{"uid": 30, "raw": _mail(
+                ["From: %s" % p["recipient_email"], "To: suzhi@robotreal.cn", "Subject: Re: %s" % p["subject"],
+                 "Date: Tue, 22 Dec 2026 14:00:00 +0800", "Message-ID: <reply-t2@weiss-robotics.com>",
+                 "In-Reply-To: <touch2-uuid-583@robotreal.cn>"],
+                "Thanks, the STEP file would help.")}]
+            fake_r = FakeReplyIMAP({"INBOX": {"flags": "", "uidvalidity": "1", "msgs": inbox}})
+            with patch.object(outreach_push, "imap_connect", lambda env: fake_r):
+                summ = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+            row = _row1(con, "SELECT * FROM reply_events WHERE uid='30'")
+            check("reply_sync: In-Reply-To 命中 followup_drafts.sent_message_id → replied 关联回原 candidate + parent_draft_id 583",
+                  summ.get("ok") is True and bool(row) and row["event_type"] == "replied"
+                  and row["candidate_id"] == p["candidate_id"] and row["draft_id"] == 583
+                  and row["match_method"] == "in_reply_to_touch2", str(row)[:200])
+        finally:
+            con.close()
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -2702,6 +3303,8 @@ def main():
                test_reply_sync_migration, test_sync_sent_upgrade, test_reply_sync_scan_and_cursor,
                test_reply_api_and_confirm, test_reply_frontend_guards,
                test_reply_auto_scheduler, test_review_fixes_round2,
+               test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,
+               test_touch2_qa, test_touch2_generate_push_api, test_touch2_sync_links,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()

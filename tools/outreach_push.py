@@ -751,6 +751,43 @@ def _match_sent_draft(con, addr, subject, sent_day):
     return best[1] if best else None
 
 
+def _sync_sent_followups(con, addr, subject, mid, sent_day, sent_dt):
+    """sync_sent 联动：Sent 箱匹配 followup_drafts（同收件人 + 同 Re: 主题，status pushed/sent）
+    → 自动回填 sent_message_id / sent_at / status='sent'。表不存在时静默跳过；只填空字段，幂等。"""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "followup_drafts" not in tables:
+        return {"msgid_filled": 0, "sent_at_filled": 0}
+    rows = _dict_rows(
+        con,
+        "SELECT id, subject, COALESCE(sent_message_id,'') AS sent_message_id, "
+        "COALESCE(sent_at,'') AS sent_at FROM followup_drafts "
+        "WHERE LOWER(recipient_email)=LOWER(?) AND COALESCE(status,'') IN ('pushed','sent') ORDER BY id DESC",
+        (addr,))
+
+    def _base(s):
+        return _norm_subject(re.sub(r"^\s*(?:re|aw|sv|vs|fw|fwd|tr|wg)\s*(?:\[\d+\])?\s*[:：]\s*",
+                                    "", s or "", flags=re.I))
+
+    key, key_base = _norm_subject(subject), _base(subject)
+    hit = next((r for r in rows if _norm_subject(r["subject"]) == key or _base(r["subject"]) == key_base), None)
+    if not hit:
+        return {"msgid_filled": 0, "sent_at_filled": 0}
+    out = {"msgid_filled": 0, "sent_at_filled": 0}
+    if mid and not (hit["sent_message_id"] or "").strip():
+        cur = con.execute("UPDATE followup_drafts SET sent_message_id=? WHERE id=? AND COALESCE(sent_message_id,'')=''",
+                          (mid, hit["id"]))
+        if cur.rowcount:
+            out["msgid_filled"] += 1
+    if sent_dt and not (hit["sent_at"] or "").strip():
+        cur = con.execute("UPDATE followup_drafts SET sent_at=? WHERE id=? AND COALESCE(sent_at,'')=''",
+                          (sent_dt, hit["id"]))
+        if cur.rowcount:
+            out["sent_at_filled"] += 1
+    con.execute("UPDATE followup_drafts SET status='sent', updated_at=? WHERE id=? AND COALESCE(status,'')<>'sent'",
+                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), hit["id"]))
+    return out
+
+
 _IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
@@ -783,7 +820,9 @@ def sync_sent(con, env, days=30):
         typ, data = M.search(None, "SINCE", since)
         ids = (data[0].split() if typ == "OK" and data and data[0] else [])
         print("近 %d 天 Sent 邮件 %d 封" % (_days, len(ids)))
-        stats = {"matched": 0, "msgid_filled": 0, "sent_on_filled": 0, "sent_at_filled": 0}
+        stats = {"matched": 0, "msgid_filled": 0, "sent_on_filled": 0, "sent_at_filled": 0,
+                 "followup_msgid_filled": 0, "followup_sent_at_filled": 0}
+        has_fu = bool(_dict_rows(con, "SELECT name FROM sqlite_master WHERE type='table' AND name='followup_drafts'"))
         for i in ids:
             typ, msg = M.fetch(i, "(BODY.PEEK[HEADER.FIELDS (TO DATE SUBJECT MESSAGE-ID)])")
             if typ != "OK" or not msg or not msg[0]:
@@ -799,6 +838,10 @@ def sync_sent(con, env, days=30):
             sent_day, sent_dt = _parse_mail_date_local(_hdr(m, "Date"))
             addrs = [a for _, a in getaddresses([_hdr(m, "To")]) if a]
             for a in addrs:
+                if has_fu:
+                    fu = _sync_sent_followups(con, a, subj, mid, sent_day, sent_dt)
+                    stats["followup_msgid_filled"] += fu["msgid_filled"]
+                    stats["followup_sent_at_filled"] += fu["sent_at_filled"]
                 d = _match_sent_draft(con, a, subj, sent_day)
                 if not d:
                     continue
@@ -824,6 +867,9 @@ def sync_sent(con, env, days=30):
         con.commit()
         print("回填 sent_on %d 家 · sent_message_id %d 条 · sent_at %d 条（匹配 Sent %d 封）" % (
             stats["sent_on_filled"], stats["msgid_filled"], stats["sent_at_filled"], stats["matched"]))
+        if stats["followup_msgid_filled"] or stats["followup_sent_at_filled"]:
+            print("  followup_drafts 联动回填：sent_message_id %d 条 · sent_at %d 条" % (
+                stats["followup_msgid_filled"], stats["followup_sent_at_filled"]))
         return 0
     finally:
         try:
