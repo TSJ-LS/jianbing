@@ -359,3 +359,59 @@ def feedback_attribution(con):
             "resolved": bool(cid is not None),
         })
     return out
+
+
+# ─────────────────────────── reply_sync 增量迁移 ───────────────────────────
+REPLY_DRAFT_COLUMNS = (("sent_message_id", "TEXT DEFAULT ''"), ("sent_at", "TEXT DEFAULT ''"))
+REPLY_EVENTS_DDL = """
+CREATE TABLE IF NOT EXISTS reply_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  folder TEXT NOT NULL,
+  uidvalidity TEXT NOT NULL DEFAULT '',
+  uid TEXT NOT NULL,
+  event_type TEXT NOT NULL DEFAULT '',
+  message_id TEXT DEFAULT '',
+  in_reply_to TEXT DEFAULT '',
+  from_email TEXT DEFAULT '',
+  subject TEXT DEFAULT '',
+  snippet TEXT DEFAULT '',
+  received_at TEXT DEFAULT '',
+  candidate_id INTEGER,
+  draft_id INTEGER,
+  match_method TEXT DEFAULT '',
+  confirmed INTEGER DEFAULT 0,
+  ignored INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(folder, uidvalidity, uid)
+)"""
+IMAP_CURSORS_DDL = """
+CREATE TABLE IF NOT EXISTS imap_cursors (
+  folder TEXT PRIMARY KEY,
+  uidvalidity TEXT DEFAULT '',
+  last_uid INTEGER DEFAULT 0,
+  updated_at TEXT DEFAULT ''
+)"""
+
+
+def migrate_reply_sync(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
+    """reply_sync 增量迁移（幂等）：outreach_drafts 补 sent_message_id / sent_at，
+    新建 reply_events（UNIQUE(folder, uidvalidity, uid)）与 imap_cursors。有缺列/缺表时先 backup_db("before-reply-sync")。"""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    have = {r[1] for r in con.execute("PRAGMA table_info(outreach_drafts)")} if "outreach_drafts" in tables else set()
+    missing_cols = [name for name, _ in REPLY_DRAFT_COLUMNS if name not in have] if "outreach_drafts" in tables else []
+    missing_tables = [t for t in ("reply_events", "imap_cursors") if t not in tables]
+    if not missing_cols and not missing_tables:
+        return {"added_columns": [], "created_tables": [], "backup": None}
+    backup_path = None
+    if Path(db_path).exists() and str(db_path) != ":memory:":
+        backup_path = backup_db("before-reply-sync", db_path=db_path, backup_dir=backup_dir, keep=keep)
+    for name, ddl in REPLY_DRAFT_COLUMNS:
+        if name in missing_cols:
+            con.execute("ALTER TABLE outreach_drafts ADD COLUMN %s %s" % (name, ddl))
+    if "reply_events" in missing_tables:
+        con.execute(REPLY_EVENTS_DDL)
+    if "imap_cursors" in missing_tables:
+        con.execute(IMAP_CURSORS_DDL)
+    con.commit()
+    return {"added_columns": missing_cols, "created_tables": missing_tables,
+            "backup": str(backup_path) if backup_path else None}

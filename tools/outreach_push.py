@@ -25,9 +25,10 @@ import ssl
 import sys
 import time
 from datetime import date, datetime, timedelta
-from email.header import Header
+from email import message_from_bytes
+from email.header import Header, decode_header, make_header
 from email.mime.text import MIMEText
-from email.utils import formataddr, formatdate, getaddresses, make_msgid
+from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -666,47 +667,160 @@ def push_test(env, to_addr, drafts_json):
     return 0
 
 
-def sync_sent(con, env):
-    """扫 Sent 近 7 天收件人，回填 candidates.sent_on（幂等）"""
-    M = imap_connect(env)
-    sent = find_folder(M, "\\Sent", ("sent",))
-    if not sent:
-        print("找不到已发送文件夹"); M.logout(); return 1
-    M.select('"' + sent + '"', readonly=True)
-    _d = date.today() - timedelta(days=7)
-    _months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    since = "%02d-%s-%d" % (_d.day, _months[_d.month - 1], _d.year)
-    typ, data = M.search(None, "SINCE", since)
-    ids = (data[0].split() if typ == "OK" and data and data[0] else [])
-    print("近 7 天 Sent 邮件 %d 封" % len(ids))
-    hit = 0
-    for i in ids:
-        typ, msg = M.fetch(i, "(BODY.PEEK[HEADER.FIELDS (TO DATE SUBJECT)])")
-        if typ != "OK" or not msg or not msg[0]:
+def _ensure_sent_cols(con):
+    """幂等补列：outreach_drafts.sent_message_id / sent_at（sync_sent 回填用；迁移备份由 workbench.db 负责）。"""
+    have = {r[1] for r in con.execute("PRAGMA table_info(outreach_drafts)")}
+    changed = False
+    for col, ddl in (("sent_message_id", "TEXT DEFAULT ''"), ("sent_at", "TEXT DEFAULT ''")):
+        if col not in have:
+            con.execute("ALTER TABLE outreach_drafts ADD COLUMN %s %s" % (col, ddl))
+            changed = True
+    if changed:
+        con.commit()
+
+
+def _hdr(msg, name):
+    v = msg.get(name)
+    if v is None:
+        return ""
+    try:
+        return str(make_header(decode_header(v))).strip()
+    except Exception:
+        return str(v).strip()
+
+
+def _norm_subject(s):
+    return re.sub(r"\s+", " ", s or "").strip().lower()
+
+
+def _parse_mail_date_local(value):
+    """邮件 Date 头 → (本地日期 YYYY-MM-DD, 本地时间 YYYY-MM-DD HH:MM:SS)；解析失败返回 (None, None)。"""
+    try:
+        dt = parsedate_to_datetime(str(value or "").strip())
+    except Exception:
+        return None, None
+    if dt is None:
+        return None, None
+    try:
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%Y-%m-%d"), dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None, None
+
+
+def _dict_rows(con, sql, args=()):
+    cur = con.execute(sql, args)
+    keys = [d[0] for d in cur.description]
+    return [dict(zip(keys, r)) for r in cur.fetchall()]
+
+
+def _match_sent_draft(con, addr, subject, sent_day):
+    """按收件人找草稿：① 规范化主题一致；② 同收件人 14 天内已推且 sent_message_id 为空的最新一行。"""
+    rows = _dict_rows(
+        con,
+        "SELECT id, candidate_id, recipient_email, subject, COALESCE(sent_message_id,'') AS sent_message_id, "
+        "COALESCE(sent_at,'') AS sent_at, COALESCE(card_date,'') AS card_date, "
+        "COALESCE(imap_pushed_on,'') AS imap_pushed_on FROM outreach_drafts "
+        "WHERE LOWER(recipient_email)=LOWER(?) ORDER BY id DESC", (addr,))
+    if not rows:
+        return None
+    key = _norm_subject(subject)
+    by_subject = [r for r in rows if _norm_subject(r["subject"]) == key]
+    if by_subject:
+        # 同收件人多个草稿主题相同时：优先还没回填 sent_message_id 的
+        by_subject.sort(key=lambda r: (0 if not r["sent_message_id"] else 1, -r["id"]))
+        return by_subject[0]
+    try:
+        d0 = date.fromisoformat(sent_day) if sent_day else date.today()
+    except ValueError:
+        d0 = date.today()
+    best = None
+    for r in rows:
+        if r["sent_message_id"]:
             continue
-        raw = msg[0][1].decode("utf-8", "replace")
-        to_line = ""
-        for line in raw.splitlines():
-            if line.lower().startswith("to:"):
-                to_line = line[3:].strip()
-        addrs = [a for _, a in getaddresses([to_line])]
-        for a in addrs:
-            r = con.execute("""SELECT d.candidate_id FROM outreach_drafts d
-                  WHERE LOWER(d.recipient_email)=LOWER(?)""", (a,)).fetchone()
-            if not r:
+        pushed = (r["imap_pushed_on"] or r["card_date"] or "")[:10]
+        try:
+            pd = date.fromisoformat(pushed)
+        except ValueError:
+            continue
+        delta = (d0 - pd).days
+        if -1 <= delta <= 14:
+            if best is None or pd > best[0]:
+                best = (pd, r)
+    return best[1] if best else None
+
+
+def sync_sent(con, env, days=30):
+    """扫 Sent 近 days 天：回填 candidates.sent_on 与 outreach_drafts.sent_message_id / sent_at（幂等）。
+
+    - 签名向后兼容（原 2 参调用 sync_sent(con, env) 不变）；内部幂等补列 sent_message_id / sent_at。
+    - 解耦回填：即使 candidates.sent_on 已有值，只要匹配草稿的 sent_message_id 为空，
+      也补 Sent 里最终生成的 Message-ID 与 sent_at（Webmail 发送会重生成 Message-ID）。
+    - 草稿匹配：① 收件人 + 规范化主题一致；② 同收件人 14 天内已推且 sent_message_id 为空的最近一行。
+    - sent_on：优先邮件 Date 头（转本地日期），解析失败兜底 date.today()；已有 sent_on 不覆盖。
+    全程 M.select(..., readonly=True) + BODY.PEEK，不改邮箱状态。
+    """
+    _ensure_sent_cols(con)
+    M = imap_connect(env)
+    try:
+        sent = find_folder(M, "\\Sent", ("sent",))
+        if not sent:
+            print("找不到已发送文件夹")
+            return 1
+        M.select('"' + sent + '"', readonly=True)
+        _days = max(1, int(days or 30))
+        since = (date.today() - timedelta(days=_days)).strftime("%d-%b-%Y")
+        typ, data = M.search(None, "SINCE", since)
+        ids = (data[0].split() if typ == "OK" and data and data[0] else [])
+        print("近 %d 天 Sent 邮件 %d 封" % (_days, len(ids)))
+        stats = {"scanned": len(ids), "matched": 0, "msgid_filled": 0, "sent_on_filled": 0, "sent_at_filled": 0}
+        for i in ids:
+            typ, msg = M.fetch(i, "(BODY.PEEK[HEADER.FIELDS (TO DATE SUBJECT MESSAGE-ID)])")
+            if typ != "OK" or not msg or not msg[0]:
                 continue
-            c = con.execute("SELECT sent_on FROM candidates WHERE id=?", (r[0],)).fetchone()
-            if c and not c[0]:
-                con.execute("UPDATE candidates SET sent_on=? WHERE id=?",
-                            (date.today().isoformat(), r[0]))
-                con.execute("UPDATE outreach_drafts SET status='sent' WHERE candidate_id=? AND LOWER(recipient_email)=LOWER(?)", (r[0], a))
-                hit += 1
-                print("  回填 sent_on：%s" % a)
-    con.commit()
-    M.logout()
-    print("回填 %d 家" % hit)
-    return 0
+            try:
+                m = message_from_bytes(msg[0][1])
+            except Exception:
+                continue
+            subj = _hdr(m, "Subject")
+            mid = _hdr(m, "Message-ID").strip()
+            if mid and not mid.startswith("<"):
+                mid = "<" + mid.strip("<>") + ">"
+            sent_day, sent_dt = _parse_mail_date_local(_hdr(m, "Date"))
+            addrs = [a for _, a in getaddresses([_hdr(m, "To")]) if a]
+            for a in addrs:
+                d = _match_sent_draft(con, a, subj, sent_day)
+                if not d:
+                    continue
+                stats["matched"] += 1
+                if mid and not (d["sent_message_id"] or "").strip():
+                    cur = con.execute("UPDATE outreach_drafts SET sent_message_id=?, status='sent' "
+                                      "WHERE id=? AND COALESCE(sent_message_id,'')=''", (mid, d["id"]))
+                    if cur.rowcount:
+                        stats["msgid_filled"] += 1
+                if sent_dt and not (d["sent_at"] or "").strip():
+                    cur = con.execute("UPDATE outreach_drafts SET sent_at=? WHERE id=? AND COALESCE(sent_at,'')=''",
+                                      (sent_dt, d["id"]))
+                    if cur.rowcount:
+                        stats["sent_at_filled"] += 1
+                con.execute("UPDATE outreach_drafts SET status='sent' WHERE id=? AND COALESCE(status,'')<>'sent'",
+                            (d["id"],))
+                day = sent_day or date.today().isoformat()
+                cur = con.execute("UPDATE candidates SET sent_on=? WHERE id=? AND COALESCE(sent_on,'')=''",
+                                  (day, d["candidate_id"]))
+                if cur.rowcount:
+                    stats["sent_on_filled"] += 1
+                    print("  回填 sent_on：%s (%s)" % (a, day))
+        con.commit()
+        print("回填 sent_on %d 家 · sent_message_id %d 条 · sent_at %d 条（匹配 Sent %d 封）" % (
+            stats["sent_on_filled"], stats["msgid_filled"], stats["sent_at_filled"], stats["matched"]))
+        return 0
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
 
 
 def main():

@@ -362,6 +362,7 @@ select.input { padding-right: 6px; }
           <button class="pill" data-afilter="draft">草稿与发信</button>
           <button class="pill" data-afilter="config">策略配置</button>
           <button class="pill" data-afilter="feedback">销售反馈</button>
+          <button class="pill" data-afilter="reply">回信退信</button>
         </span>
       </div>
       <div class="tl" id="activity-timeline"></div>
@@ -423,7 +424,7 @@ select.input { padding-right: 6px; }
         </label>
         <button class="btn sm" id="btn-sync-sent">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 8a6 6 0 0 1-10.4 4"/><path d="M2 8a6 6 0 0 1 10.4-4"/><path d="M12.6 1.4v2.8H9.8"/><path d="M3.4 14.6v-2.8h2.8"/></svg>
-          同步已发（--sync-sent）
+          同步已发与回信
         </button>
         <span class="hint-tag">v1 只推草稿箱、不代发</span>
         <span class="hint-tag warn">写操作避开 07:00 / 08:15 / 13:00 定时窗口</span>
@@ -572,6 +573,15 @@ select.input { padding-right: 6px; }
 
   <!-- ═══════════ 5. 销售反馈回填 ═══════════ -->
   <section class="tab" id="view-feedback">
+    <div class="card">
+      <div class="card-title"><span>待确认回信 / 退信 <span class="sub">IMAP 只读同步（readonly + BODY.PEEK）· 需人工确认后才入账 feedback / 标失效</span></span><span class="sub" id="reply-count"></span></div>
+      <div class="table-wrap table-scroll">
+        <table class="table" id="reply-table">
+          <thead><tr><th>类型</th><th>客户</th><th>发件人</th><th>主题 / 摘要（前 200 字）</th><th>匹配方式</th><th>时间</th><th>操作</th></tr></thead>
+          <tbody id="reply-tbody"></tbody>
+        </table>
+      </div>
+    </div>
     <div class="grid-2">
       <div class="card">
         <div class="card-title"><span>归因统计 · 按 tree_node_id</span><span class="sub">实发 / 回复 / 要样 / 成单</span></div>
@@ -645,6 +655,7 @@ select.input { padding-right: 6px; }
     drafts: { dates: [], card_date: '', list: [], currentId: null, qa: null, rewrite: null, qaSeq: 0, rewriteSeq: 0, listSeq: 0 },
     queue: { tree_node_id: '', status: '' },
     feedback: { data: null, picks: {}, notes: {} },
+    replies: { items: [], counts: {} },
     drawer: { candidateId: null, data: null, seq: 0 },
     mode: null
   };
@@ -938,9 +949,11 @@ select.input { padding-right: 6px; }
   const TYPE_LABELS = {
     candidate_added: '新增线索', candidate_verified: '验活', candidate_delivered: '出卡', candidate_sent: '已发信', candidate_updated: '线索修改',
     draft_generated: '生成草稿', draft_pushed: '推草稿箱', draft_saved: '保存草稿', draft_repushed: '安全覆推', draft_sync_sent: '同步已发',
-    mode_updated: '策略配置', queue_added: '词库新增', queue_paused: '词库暂停', queue_deleted: '词库删除', feedback_added: '销售反馈'
+    mode_updated: '策略配置', queue_added: '词库新增', queue_paused: '词库暂停', queue_deleted: '词库删除', feedback_added: '销售反馈',
+    reply_replied: '新回信', reply_referral: '转介回信', reply_ooo: 'OOO 自动回复', reply_bounced: '退信',
+    reply_sync: '回信同步', reply_confirmed: '回信入账', reply_ignored: '回信忽略'
   };
-  const GROUP_BADGE = { candidate: 'info', draft: 'ok', config: 'warn', feedback: 'muted' };
+  const GROUP_BADGE = { candidate: 'info', draft: 'ok', config: 'warn', feedback: 'muted', reply: 'info' };
 
   async function loadActivity() {
     try {
@@ -1495,11 +1508,18 @@ select.input { padding-right: 6px; }
     const btn = $('#btn-sync-sent');
     btn.disabled = true;
     try {
-      const res = await api('/api/drafts/sync-sent', { method: 'POST' });
-      const names = (res.synced || []).map(x => x.email || x.company || ('#' + x.candidate_id)).join(', ');
-      toast('同步已发完成：新增 ' + res.count + ' 家' + (names ? '（' + names + '）' : ''), res.count ? 'ok' : 'warn');
+      const res = await api('/api/replies/sync', { method: 'POST' });
+      const sent = res.sent || {};
+      const rep = res.replies || {};
+      const by = rep.by_type || {};
+      const byTxt = ['replied', 'referral', 'ooo', 'bounced'].filter(k => by[k]).map(k => k + ' ' + by[k]).join(' / ');
+      const filled = sent.sent_message_id_filled || 0;
+      const fresh = rep.new || 0;
+      toast('同步完成：补 sent_message_id +' + filled + ' 条 · 新回信/退信 ' + fresh + ' 条' +
+        (byTxt ? '（' + byTxt + '）' : '') + (sent.count ? ' · 新增已发 ' + sent.count + ' 家' : ''),
+        (fresh || filled) ? 'ok' : 'warn');
       await loadDraftsTab();
-    } catch (e) { showErrorModal('同步已发失败', e); }
+    } catch (e) { showErrorModal('同步已发与回信失败', e); }
     finally { btn.disabled = false; }
   }
 
@@ -1668,6 +1688,64 @@ select.input { padding-right: 6px; }
       state.feedback.notes = {};
       renderFeedback();
     } catch (e) { toast('反馈加载失败：' + e.message, 'err'); }
+    await loadReplies();
+  }
+
+  const REPLY_TYPE_META = {
+    replied: { label: '回信', cls: 'ok' }, referral: { label: '转介', cls: 'info' },
+    ooo: { label: 'OOO', cls: 'warn' }, bounced: { label: '退信', cls: 'err' }
+  };
+
+  async function loadReplies() {
+    try {
+      const data = await api('/api/replies?status=pending&limit=200');
+      state.replies = data;
+      renderReplies();
+    } catch (e) { toast('待确认回信加载失败：' + e.message, 'err'); }
+  }
+
+  function renderReplies() {
+    const data = state.replies || { items: [], counts: {} };
+    const list = data.items || [];
+    const cnt = data.counts || {};
+    $('#reply-count').textContent = '待确认 ' + (cnt.pending == null ? list.length : cnt.pending) + ' 条' +
+      (cnt.confirmed ? ' · 已确认 ' + cnt.confirmed : '') + (cnt.ignored ? ' · 已忽略 ' + cnt.ignored : '');
+    const tbody = $('#reply-tbody');
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">暂无待确认回信 / 退信（点审稿台「同步已发与回信」拉取）</div></td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(r => {
+      const meta = REPLY_TYPE_META[r.event_type] || { label: r.event_type || '—', cls: 'muted' };
+      const isBounce = r.event_type === 'bounced';
+      return '<tr data-rid="' + esc(r.id) + '">' +
+        '<td><span class="badge ' + meta.cls + '">' + esc(meta.label) + '</span></td>' +
+        '<td><strong>' + esc(r.company || (r.candidate_id ? ('#' + r.candidate_id) : '未匹配')) + '</strong>' +
+          '<div class="muted">#' + esc(r.candidate_id == null ? '—' : r.candidate_id) + ' · draft ' + esc(r.draft_id == null ? '—' : r.draft_id) + '</div></td>' +
+        '<td>' + esc(r.from_email || '—') + '</td>' +
+        '<td style="max-width:340px"><div>' + esc(r.subject || '(无主题)') + '</div><div class="muted">' + esc(r.snippet || '') + '</div></td>' +
+        '<td><span class="mono">' + esc(r.match_method || '—') + '</span><div class="muted">' + esc(r.folder || '') + '</div></td>' +
+        '<td>' + esc(r.received_at || '—') + '</td>' +
+        '<td><div class="row">' +
+          '<button class="btn primary sm reply-confirm" data-rid="' + esc(r.id) + '">确认入账反馈</button>' +
+          (isBounce ? '<label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px"><input type="checkbox" class="reply-invalid" data-rid="' + esc(r.id) + '"> 同时标记邮箱退信失效</label>' : '') +
+          '<button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button>' +
+        '</div></td></tr>';
+    }).join('');
+  }
+
+  async function replyAction(rid, action, markInvalid) {
+    try {
+      const res = await api('/api/replies/' + encodeURIComponent(rid) + '/confirm',
+        { method: 'POST', body: { action: action, mark_invalid: !!markInvalid } });
+      if (action === 'confirm') {
+        toast('已入账反馈：' + (res.result || '') + (res.validity_marked ? ' · 已标记退信失效' : ''));
+        await loadFeedbackTab();
+      } else {
+        toast('已忽略该条回信/退信');
+        await loadReplies();
+      }
+    } catch (e) { showErrorModal(action === 'confirm' ? '确认入账失败' : '忽略失败', e); }
   }
 
   function renderFeedback() {
@@ -1835,6 +1913,19 @@ select.input { padding-right: 6px; }
       }
       const sb = ev.target.closest('.fb-save');
       if (sb) saveFeedback(sb.getAttribute('data-cid'));
+    });
+
+    // 待确认回信 / 退信
+    $('#reply-tbody').addEventListener('click', (ev) => {
+      const cb = ev.target.closest('.reply-confirm');
+      if (cb) {
+        const rid = cb.getAttribute('data-rid');
+        const box = document.querySelector('.reply-invalid[data-rid="' + rid + '"]');
+        replyAction(rid, 'confirm', box && box.checked);
+        return;
+      }
+      const ig = ev.target.closest('.reply-ignore');
+      if (ig) replyAction(ig.getAttribute('data-rid'), 'ignore', false);
     });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeDrawer(); } });
   }

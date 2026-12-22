@@ -35,6 +35,7 @@ import ai_draft               # noqa: E402
 import daily_card             # noqa: E402
 import llm_client             # noqa: E402
 import outreach_push          # noqa: E402
+import reply_sync as rs        # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from workbench import activity as wbact     # noqa: E402
 from workbench import app as wbapp          # noqa: E402
@@ -1212,7 +1213,7 @@ def test_write_endpoints_log_activity():
             sync_target = row[0] if row else 10
             fake = FakeImapSession(drafts=[_old_840()])
 
-            def fake_sync(con_, mailbox_id="default"):
+            def fake_sync(con_, mailbox_id="default", days=30):
                 con_.execute("UPDATE candidates SET sent_on=? WHERE id=?", ("2026-12-22", sync_target))
                 con_.commit()
                 return 0
@@ -1682,6 +1683,507 @@ def test_frontend_guards():
     check("前端: 内联 JS 语法通过 node --check", nr.returncode == 0, (nr.stderr or "")[:160])
 
 
+# ─────────────────────────── reply_sync（回信 / 退信只读同步）───────────────────────────
+def _mail(headers, body=""):
+    return ("\n".join(headers) + "\n\n" + body).encode("utf-8")
+
+
+class FakeSentIMAP:
+    """sync_sent 用：readonly select + BODY.PEEK header fetch（记录所有调用）。"""
+
+    def __init__(self, msgs):
+        self.msgs = msgs
+        self.calls = []
+
+    def select(self, name, readonly=False):
+        self.calls.append(("select", name, bool(readonly)))
+        return "OK", [b"1"]
+
+    def search(self, charset, *criteria):
+        self.calls.append(("search", charset, criteria))
+        return "OK", [b" ".join(str(i + 1).encode() for i in range(len(self.msgs)))]
+
+    def fetch(self, i, what):
+        idx = int(i) - 1
+        self.calls.append(("fetch", idx + 1, what))
+        raw = self.msgs[idx]
+        return "OK", [(b"1 (BODY[] {%d}" % len(raw), raw)]
+
+    def logout(self):
+        self.calls.append(("logout",))
+
+
+class FakeReplyIMAP:
+    """reply_sync 用：list / select / response / UID search / UID fetch（readonly + BODY.PEEK）。"""
+
+    def __init__(self, folders):
+        self.folders = folders
+        self.current = None
+        self.calls = []
+
+    def list(self):
+        self.calls.append(("list",))
+        return "OK", [('(%s) "/" "%s"' % (f.get("flags", ""), name)).encode("utf-8")
+                      for name, f in self.folders.items()]
+
+    def select(self, name, readonly=False):
+        self.calls.append(("select", name, bool(readonly)))
+        nm = name.strip('"')
+        if nm not in self.folders:
+            return "NO", [b""]
+        self.current = nm
+        return "OK", [b"1"]
+
+    def response(self, key):
+        self.calls.append(("response", key))
+        return key, [str(self.folders[self.current].get("uidvalidity", "1")).encode()]
+
+    def uid(self, cmd, *args):
+        self.calls.append(("uid", cmd) + args)
+        f = self.folders[self.current]
+        msgs = f.get("msgs", [])
+        if cmd == "search":
+            crit = [a for a in args if a is not None]
+            txt = " ".join(str(c) for c in crit).upper()
+            if "SINCE" in txt:
+                uids = [m["uid"] for m in msgs]
+            else:
+                rng = None
+                for c in crit:
+                    if isinstance(c, str) and c.endswith(":*"):
+                        rng = int(c.split(":")[0])
+                uids = [m["uid"] for m in msgs if rng is None or m["uid"] >= rng]
+            return "OK", [b" ".join(str(u).encode() for u in uids)]
+        if cmd == "fetch":
+            uid = int(args[0])
+            what = args[1]
+            m = next((x for x in msgs if x["uid"] == uid), None)
+            if not m:
+                return "NO", [None]
+            raw = m["raw"]
+            if "HEADER.FIELDS" in what:
+                raw = raw.split(b"\n\n", 1)[0] + b"\n\n"
+            return "OK", [(b"1 (UID %d BODY[] {%d}" % (uid, len(raw)), raw)]
+        raise AssertionError("unexpected UID cmd: %r" % (cmd,))
+
+
+def _row1(con, sql, args=()):
+    con.row_factory = sqlite3.Row
+    r = con.execute(sql, args).fetchone()
+    return dict(r) if r else None
+
+
+def test_reply_sync_migration():
+    print("\n[M6] migrate_reply_sync：before-reply-sync 备份 + 幂等 + UNIQUE(folder,uidvalidity,uid)")
+    with tempfile.TemporaryDirectory(prefix="wb_rm_", ignore_cleanup_errors=True) as tmp:
+        dst = Path(tmp) / "legacy.db"          # 自造旧 schema（不依赖生产库是否已迁移）
+        _lc = sqlite3.connect(str(dst))
+        _lc.execute("CREATE TABLE outreach_drafts (id INTEGER PRIMARY KEY, candidate_id INTEGER, "
+                    "recipient_email TEXT, subject TEXT, card_date TEXT, imap_pushed_on TEXT)")
+        _lc.execute("INSERT INTO outreach_drafts (candidate_id, recipient_email, subject) VALUES (1, 'a@b.com', 's')")
+        _lc.commit()
+        _lc.close()
+        bdir = Path(tmp) / "backups"
+        bdir.mkdir()
+        con = wdb.get_conn(dst)
+        try:
+            cols0 = {r[1] for r in con.execute("PRAGMA table_info(outreach_drafts)")}
+            check("migration 前: 无 sent_message_id / sent_at", "sent_message_id" not in cols0 and "sent_at" not in cols0)
+            s1 = wdb.migrate_reply_sync(con, db_path=dst, backup_dir=bdir)
+            check("migrate_reply_sync: 补列 + 建表",
+                  set(s1["added_columns"]) == {"sent_message_id", "sent_at"}
+                  and set(s1["created_tables"]) == {"reply_events", "imap_cursors"}, str(s1)[:140])
+            check("migrate_reply_sync: 首次变更前已 backup before-reply-sync",
+                  len(list(bdir.glob("leads-*-before-reply-sync.db"))) == 1 and s1["backup"] is not None)
+            cols1 = {r[1] for r in con.execute("PRAGMA table_info(outreach_drafts)")}
+            check("migration 后: sent_message_id / sent_at 列存在", {"sent_message_id", "sent_at"} <= cols1)
+            tcols = [r[1] for r in con.execute("PRAGMA table_info(reply_events)")]
+            need = ["id", "folder", "uidvalidity", "uid", "event_type", "message_id", "in_reply_to", "from_email",
+                    "subject", "snippet", "received_at", "candidate_id", "draft_id", "match_method",
+                    "confirmed", "ignored", "created_at"]
+            check("reply_events 列齐全", all(c in tcols for c in need), str([c for c in need if c not in tcols]))
+            ccols = [r[1] for r in con.execute("PRAGMA table_info(imap_cursors)")]
+            check("imap_cursors 列齐全", all(c in ccols for c in ("folder", "uidvalidity", "last_uid", "updated_at")))
+            s2 = wdb.migrate_reply_sync(con, db_path=dst, backup_dir=bdir)
+            check("migrate_reply_sync: 幂等（第二次无变更、无新备份）",
+                  s2["added_columns"] == [] and s2["created_tables"] == [] and s2["backup"] is None
+                  and len(list(bdir.glob("leads-*-before-reply-sync.db"))) == 1)
+            con.execute("INSERT INTO reply_events (folder, uidvalidity, uid, event_type) VALUES ('INBOX','1','7','replied')")
+            con.commit()
+            try:
+                con.execute("INSERT INTO reply_events (folder, uidvalidity, uid, event_type) VALUES ('INBOX','1','7','replied')")
+                con.commit()
+                dup_ok = False
+            except sqlite3.IntegrityError:
+                dup_ok = True
+            check("reply_events: UNIQUE(folder, uidvalidity, uid) 防重复", dup_ok)
+        finally:
+            con.close()
+
+
+def test_sync_sent_upgrade():
+    print("\n[M6] sync_sent 升级：sent_message_id/sent_at 回填 · Date 解析 · 主题微调兜底 · 幂等 · readonly+PEEK")
+    with tempfile.TemporaryDirectory(prefix="wb_ss_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            a = _row1(con, "SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1")
+            b = _row1(con, "SELECT * FROM outreach_drafts WHERE card_date='2026-12-21' AND candidate_id<>840 "
+                           "AND recipient_email<>? ORDER BY id LIMIT 1", (a["recipient_email"],))
+            c = _row1(con, "SELECT * FROM outreach_drafts WHERE card_date='2026-12-21' AND id NOT IN (?,?) "
+                           "ORDER BY id LIMIT 1", (a["id"], b["id"]))
+            check("sync_sent 夹具: 12-21 批有 3 封可测草稿", bool(a and b and c))
+            con.execute("UPDATE outreach_drafts SET sent_message_id='', sent_at='' WHERE id IN (?,?,?)",
+                        (a["id"], b["id"], c["id"]))
+            con.execute("UPDATE candidates SET sent_on='2026-12-21' WHERE id=?", (a["candidate_id"],))
+            con.execute("UPDATE candidates SET sent_on='' WHERE id=?", (b["candidate_id"],))
+            con.execute("UPDATE candidates SET sent_on='' WHERE id=?", (c["candidate_id"],))
+            con.commit()
+            msgs = [
+                _mail(["To: %s" % a["recipient_email"], "Subject: %s" % a["subject"],
+                       "Date: Mon, 21 Dec 2026 09:30:00 +0800", "Message-ID: <uuid-aaa-1111@suzhi@robotreal.cn>"]),
+                _mail(["To: %s" % b["recipient_email"], "Subject: Sales tweaked subject %s" % b["candidate_id"],
+                       "Date: Mon, 21 Dec 2026 23:50:00 +0800", "Message-ID: <uuid-bbb-2222@suzhi@robotreal.cn>"]),
+                _mail(["To: %s" % c["recipient_email"], "Subject: %s" % c["subject"],
+                       "Date: not-a-date", "Message-ID: <uuid-ccc-3333@suzhi@robotreal.cn>"]),
+            ]
+            fake = FakeSentIMAP(msgs)
+            with patch.object(outreach_push, "imap_connect", lambda env: fake), \
+                    patch.object(outreach_push, "find_folder", lambda M, flag, hint=(): "Sent Messages"):
+                rc = outreach_push.sync_sent(con, {"MAIL_USER": "x"}, days=30)
+            check("sync_sent: 返回 0", rc == 0)
+            ra = _row1(con, "SELECT * FROM outreach_drafts WHERE id=?", (a["id"],))
+            rb = _row1(con, "SELECT * FROM outreach_drafts WHERE id=?", (b["id"],))
+            rc_row = _row1(con, "SELECT * FROM outreach_drafts WHERE id=?", (c["id"],))
+            check("sync_sent: 已标 sent_on 的历史草稿也回填 UUID Message-ID",
+                  ra["sent_message_id"] == "<uuid-aaa-1111@suzhi@robotreal.cn>", str(ra["sent_message_id"]))
+            check("sync_sent: sent_at 由 Date 头转本地时间",
+                  ra["sent_at"] == "2026-12-21 09:30:00", str(ra["sent_at"]))
+            check("sync_sent: 已有 sent_on 不被改写（12-21 保持）",
+                  con.execute("SELECT sent_on FROM candidates WHERE id=?", (a["candidate_id"],)).fetchone()[0] == "2026-12-21")
+            check("sync_sent: 销售微调主题 → 14 天内已推草稿兜底命中",
+                  rb["sent_message_id"] == "<uuid-bbb-2222@suzhi@robotreal.cn>", str(rb["sent_message_id"]))
+            day_b = con.execute("SELECT sent_on FROM candidates WHERE id=?", (b["candidate_id"],)).fetchone()[0]
+            check("sync_sent: sent_on 用 Date 头本地日期（非 today）", day_b == "2026-12-21", str(day_b))
+            day_c = con.execute("SELECT sent_on FROM candidates WHERE id=?", (c["candidate_id"],)).fetchone()[0]
+            check("sync_sent: Date 解析失败回落 today", day_c == date.today().isoformat() and rc_row["sent_at"] == "",
+                  "%s / %r" % (day_c, rc_row["sent_at"]))
+            check("sync_sent: status 置 sent", ra["status"] == "sent" and rb["status"] == "sent")
+            sels = [x for x in fake.calls if x[0] == "select"]
+            fetchs = [x for x in fake.calls if x[0] == "fetch"]
+            check("sync_sent: select 全部 readonly=True", bool(sels) and all(x[2] is True for x in sels))
+            check("sync_sent: fetch 全部 BODY.PEEK", bool(fetchs) and all("BODY.PEEK" in x[2] for x in fetchs))
+            with patch.object(outreach_push, "imap_connect", lambda env: fake), \
+                    patch.object(outreach_push, "find_folder", lambda M, flag, hint=(): "Sent Messages"):
+                rc2 = outreach_push.sync_sent(con, {"MAIL_USER": "x"})      # 旧 2 参调用兼容
+            ra2 = _row1(con, "SELECT * FROM outreach_drafts WHERE id=?", (a["id"],))
+            rb2 = _row1(con, "SELECT * FROM outreach_drafts WHERE id=?", (b["id"],))
+            check("sync_sent: 幂等 + 2 参调用兼容",
+                  rc2 == 0 and ra2["sent_message_id"] == ra["sent_message_id"]
+                  and rb2["sent_message_id"] == rb["sent_message_id"] and ra2["sent_at"] == ra["sent_at"]
+                  and con.execute("SELECT sent_on FROM candidates WHERE id=?", (b["candidate_id"],)).fetchone()[0] == "2026-12-21")
+        finally:
+            con.close()
+
+
+def test_reply_sync_scan_and_cursor():
+    print("\n[M6] reply_sync：分类/匹配/只读/游标增量/UIDVALIDITY 变更幂等/审计")
+    with tempfile.TemporaryDirectory(prefix="wb_rs_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        act = Path(tmp) / "_activity.jsonl"
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            a = _row1(con, "SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1")
+            b = _row1(con, "SELECT * FROM outreach_drafts WHERE card_date='2026-12-21' AND candidate_id<>840 "
+                           "AND recipient_email<>? AND COALESCE(root_domain,'')<>? ORDER BY id LIMIT 1",
+                      (a["recipient_email"], a["root_domain"] or "\x00"))
+            check("reply_sync 夹具: 两封已发草稿（不同域名）", bool(a and b))
+            con.execute("UPDATE outreach_drafts SET sent_message_id='<sent-a@robotreal.cn>' WHERE id=?", (a["id"],))
+            con.execute("UPDATE outreach_drafts SET sent_message_id='<sent-b@robotreal.cn>' WHERE id=?", (b["id"],))
+            con.commit()
+            ra, rb = a["recipient_email"], b["recipient_email"]
+            dom_a = ra.split("@")[-1]
+            dom_b = b["root_domain"] or rb.split("@")[-1]
+            inbox = [
+                {"uid": 10, "raw": _mail(["From: Karsten <" + ra + ">", "To: suzhi@robotreal.cn",
+                                          "Subject: Re: " + a["subject"], "Date: Mon, 21 Dec 2026 11:00:00 +0800",
+                                          "Message-ID: <r1@" + dom_a + ">", "In-Reply-To: <sent-a@robotreal.cn>"],
+                                         "Thanks, we are interested in samples.\n> quoted line should be skipped\n")},
+                {"uid": 11, "raw": _mail(["From: " + ra, "To: suzhi@robotreal.cn",
+                                          "Subject: Automatische Antwort: " + a["subject"],
+                                          "Date: Mon, 21 Dec 2026 11:05:00 +0800", "Message-ID: <r2@" + dom_a + ">",
+                                          "In-Reply-To: <sent-a@robotreal.cn>", "Auto-Submitted: auto-replied"],
+                                         "I am out of office until Jan 5.")},
+                {"uid": 12, "raw": _mail(["From: " + ra, "To: suzhi@robotreal.cn",
+                                          "Subject: Re: " + a["subject"], "Date: Tue, 22 Dec 2026 02:00:00 +0800",
+                                          "Message-ID: <r3@" + dom_a + ">"],
+                                         "Please send the datasheet.")},
+                {"uid": 13, "raw": _mail(["From: newsletter@unrelated-shop.com", "To: suzhi@robotreal.cn",
+                                          "Subject: Weekly sale", "Date: Tue, 22 Dec 2026 03:00:00 +0800",
+                                          "Message-ID: <news@unrelated-shop.com>"], "Big discounts!")},
+                {"uid": 14, "raw": _mail(["From: colleague@" + dom_a, "To: suzhi@robotreal.cn",
+                                          "Subject: Fwd: " + a["subject"], "Date: Tue, 22 Dec 2026 04:00:00 +0800",
+                                          "Message-ID: <r4@" + dom_a + ">", "In-Reply-To: <sent-a@robotreal.cn>"],
+                                         "Forwarding to our purchasing lead.")},
+            ]
+            dsn = ("From: Mail Delivery System <MAILER-DAEMON@mx.example.com>\nTo: suzhi@robotreal.cn\n"
+                   "Subject: Undelivered Mail Returned to Sender\nDate: Tue, 22 Dec 2026 05:00:00 +0800\n"
+                   "Message-ID: <dsn-1@mx.example.com>\nMIME-Version: 1.0\n"
+                   "Content-Type: multipart/report; report-type=delivery-status; boundary=\"B1\"\n\n"
+                   "--B1\nContent-Type: text/plain; charset=utf-8\n\nDelivery failed for <%s>.\n\n"
+                   "--B1\nContent-Type: message/delivery-status\n\nReporting-MTA: dns; mx.example.com\n\n"
+                   "Final-Recipient: rfc822; %s\nAction: failed\nStatus: 5.1.1\n\n--B1--\n" % (rb, rb)).encode("utf-8")
+            junk = [
+                {"uid": 20, "raw": dsn},
+                {"uid": 21, "raw": _mail(["From: someone@" + dom_b, "To: suzhi@robotreal.cn",
+                                          "Subject: AW: " + b["subject"], "Date: Tue, 22 Dec 2026 06:00:00 +0800",
+                                          "Message-ID: <r5@" + dom_b + ">"], "Please contact my colleague.")},
+            ]
+            fake = FakeReplyIMAP({
+                "INBOX": {"flags": "", "uidvalidity": "1", "msgs": inbox},
+                "Junk": {"flags": "\\HasNoChildren \\Junk", "uidvalidity": "7", "msgs": junk},
+            })
+            with patch.object(outreach_push, "imap_connect", lambda env: fake):
+                summ = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+            check("reply_sync: ok 且扫描 7 封（INBOX 5 + Junk 2）", summ.get("ok") is True and summ.get("scanned") == 7,
+                  str(summ)[:200])
+            check("reply_sync: 新增 6 条（无关 newsletter 跳过不存）", summ.get("new") == 6, str(summ.get("by_type")))
+            check("reply_sync: 分类计数 replied=2 referral=2 ooo=1 bounced=1",
+                  summ.get("by_type") == {"replied": 2, "referral": 2, "ooo": 1, "bounced": 1}, str(summ.get("by_type")))
+            evs = _rows_as_dicts_for_test(con)
+            check("reply_sync: reply_events 共 6 行且 newsletter 未入库",
+                  len(evs) == 6 and not any("Weekly sale" in (e["subject"] or "") for e in evs))
+            by_uid = {e["uid"]: e for e in evs}
+            e10 = by_uid.get("10", {})
+            check("reply_sync: In-Reply-To 命中 → replied/in_reply_to/cand 840",
+                  e10.get("event_type") == "replied" and e10.get("match_method") == "in_reply_to"
+                  and e10.get("candidate_id") == a["candidate_id"] and e10.get("draft_id") == a["id"], str(e10)[:160])
+            check("reply_sync: snippet 前 200 字跳引用行", "interested" in (e10.get("snippet") or "")
+                  and "quoted line" not in (e10.get("snippet") or "") and len(e10.get("snippet") or "") <= 200)
+            check("reply_sync: OOO 识别（Auto-Submitted / 主题）→ ooo",
+                  by_uid.get("11", {}).get("event_type") == "ooo")
+            check("reply_sync: 发件人邮箱精确命中 → replied/from_email",
+                  by_uid.get("12", {}).get("event_type") == "replied"
+                  and by_uid.get("12", {}).get("match_method") == "from_email")
+            check("reply_sync: 换人回复（In-Reply-To 但发件人不同）→ referral/in_reply_to_other_sender",
+                  by_uid.get("14", {}).get("event_type") == "referral"
+                  and by_uid.get("14", {}).get("match_method") == "in_reply_to_other_sender")
+            check("reply_sync: DSN Final-Recipient 退信 → bounced + 反查草稿",
+                  by_uid.get("20", {}).get("event_type") == "bounced"
+                  and (by_uid.get("20", {}).get("match_method") or "").startswith("dsn_final_recipient")
+                  and by_uid.get("20", {}).get("candidate_id") == b["candidate_id"]
+                  and by_uid.get("20", {}).get("draft_id") == b["id"], str(by_uid.get("20", {}).get("match_method")))
+            check("reply_sync: 同主域+剥 AW: 后主题吻合 → referral/domain_subject",
+                  by_uid.get("21", {}).get("event_type") == "referral"
+                  and by_uid.get("21", {}).get("match_method") == "domain_subject"
+                  and by_uid.get("21", {}).get("candidate_id") == b["candidate_id"])
+            check("reply_sync: 全部 select readonly=True",
+                  all(c[2] is True for c in fake.calls if c[0] == "select"))
+            check("reply_sync: 全部 UID fetch 用 BODY.PEEK（无 STORE/EXPUNGE）",
+                  all("BODY.PEEK" in c[3] for c in fake.calls if c[0] == "uid" and c[1] == "fetch")
+                  and not any(c[0] == "uid" and c[1] in ("store", "expunge", "copy") for c in fake.calls))
+            cur_rows = {r["folder"]: r for r in [dict(x) for x in con.execute("SELECT * FROM imap_cursors").fetchall()]}
+            con.row_factory = sqlite3.Row
+            cur_rows = {r["folder"]: dict(r) for r in con.execute("SELECT * FROM imap_cursors").fetchall()}
+            check("reply_sync: 游标 last_uid INBOX=14 / Junk=21",
+                  cur_rows.get("INBOX", {}).get("last_uid") == 14 and cur_rows.get("Junk", {}).get("last_uid") == 21,
+                  str({k: v.get("last_uid") for k, v in cur_rows.items()}))
+            alines = [json.loads(x) for x in act.read_text(encoding="utf-8").splitlines() if x.strip()]
+            check("reply_sync: 新事件写入 _activity.jsonl（reply_*）",
+                  len(alines) == 6 and all(str(x.get("type", "")).startswith("reply_") for x in alines)
+                  and any(x.get("type") == "reply_bounced" for x in alines), str(sorted({x.get("type") for x in alines})))
+            check("reply_sync: 审计不含正文/摘要原文",
+                  "interested in samples" not in act.read_text(encoding="utf-8"))
+            # 增量：第二次不重复扫描
+            with patch.object(outreach_push, "imap_connect", lambda env: fake):
+                s2 = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+            check("reply_sync: 增量第二次 scanned=0 / new=0",
+                  s2.get("ok") is True and s2.get("scanned") == 0 and s2.get("new") == 0, str(s2)[:120])
+            # 新增 UID 15 → 只拉新邮件
+            inbox.append({"uid": 15, "raw": _mail(["From: " + ra, "To: suzhi@robotreal.cn",
+                                                    "Subject: Re: " + a["subject"],
+                                                    "Date: Tue, 22 Dec 2026 07:00:00 +0800",
+                                                    "Message-ID: <r6@" + dom_a + ">"], "One more question.")})
+            with patch.object(outreach_push, "imap_connect", lambda env: fake):
+                s3 = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+            check("reply_sync: 增量只拉新 UID（scanned=1 / new=1）",
+                  s3.get("scanned") == 1 and s3.get("new") == 1, str(s3)[:140])
+            # UIDVALIDITY 变更 → 重建窗口，但 message_id 去重幂等
+            fake.folders["INBOX"]["uidvalidity"] = "2"
+            with patch.object(outreach_push, "imap_connect", lambda env: fake):
+                s4 = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+            cur2 = {r["folder"]: dict(r) for r in con.execute("SELECT * FROM imap_cursors").fetchall()}
+            check("reply_sync: UIDVALIDITY 变更 → init_since 重扫且按 message_id 去重（new=0）",
+                  s4.get("scanned") == 6 and s4.get("new") == 0 and s4.get("deduped") == 5
+                  and cur2["INBOX"]["uidvalidity"] == "2" and cur2["INBOX"]["last_uid"] == 15,
+                  "scanned=%s new=%s deduped=%s" % (s4.get("scanned"), s4.get("new"), s4.get("deduped")))
+            check("reply_sync: 重扫后 reply_events 仍为 7 行", con.execute("SELECT COUNT(*) FROM reply_events").fetchone()[0] == 7)
+        finally:
+            con.close()
+
+
+def _rows_as_dicts_for_test(con):
+    con.row_factory = sqlite3.Row
+    return [dict(r) for r in con.execute("SELECT * FROM reply_events ORDER BY id").fetchall()]
+
+
+def test_reply_api_and_confirm():
+    print("\n[M6] /api/replies 列表 / sync / confirm（feedback 入账 / 退信显式 mark_invalid / ignore）")
+    with tempfile.TemporaryDirectory(prefix="wb_rapi_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            _rc = sqlite3.connect(str(dst))
+            _rc.execute("DROP TABLE IF EXISTS reply_events")
+            _rc.execute("DROP TABLE IF EXISTS imap_cursors")
+            _rc.execute("ALTER TABLE outreach_drafts DROP COLUMN sent_message_id")
+            _rc.execute("ALTER TABLE outreach_drafts DROP COLUMN sent_at")
+            _rc.commit()
+            _rc.close()
+            with TestClient(wbapp.app) as client:
+                r0 = client.get("/api/replies")
+                check("replies: 首次访问自动迁移并 backup before-reply-sync",
+                      r0.status_code == 200 and len(list((Path(tmp) / "backups").glob("leads-*-before-reply-sync.db"))) == 1,
+                      r0.text[:120])
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                a = dict(con.execute("SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1").fetchone())
+                b = dict(con.execute("SELECT * FROM outreach_drafts WHERE candidate_id=10 ORDER BY id LIMIT 1").fetchone())
+                c10_before = dict(con.execute("SELECT verify_status, verify_note FROM candidates WHERE id=10").fetchone())
+                c840_before = dict(con.execute("SELECT verify_status, verify_note FROM candidates WHERE id=840").fetchone())
+
+                def add_event(uid, et, cid, did, email):
+                    cur = con.execute(
+                        "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                        "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, created_at) "
+                        "VALUES ('INBOX','1',?,?,?,?,?,?,?,?,?,?,?,0,0,'2026-12-22 00:00:00')",
+                        (str(uid), et, "<m-%s@x>" % uid, "", email, "subj %s" % uid, "snippet %s" % uid,
+                         "2026-12-21 12:00:00", cid, did, "in_reply_to"))
+                    con.commit()
+                    return cur.lastrowid
+
+                e_reply = add_event(101, "replied", 840, a["id"], a["recipient_email"])
+                e_bounce1 = add_event(102, "bounced", 10, b["id"], b["recipient_email"])
+                e_ooo = add_event(103, "ooo", 840, a["id"], a["recipient_email"])
+                e_bounce2 = add_event(104, "bounced", 840, a["id"], a["recipient_email"])
+                e_ignore = add_event(105, "referral", 10, b["id"], b["recipient_email"])
+                con.close()
+
+                d = client.get("/api/replies").json()
+                check("GET /api/replies: 默认 pending 5 条 + counts",
+                      d.get("total") == 5 and d["counts"].get("pending") == 5 and d["counts"].get("all") == 5,
+                      str(d.get("counts")))
+                check("GET /api/replies: 联表带出 company", all(x.get("company") is not None for x in d["items"]))
+                d2 = client.get("/api/replies", params={"event_type": "bounced"}).json()
+                check("GET /api/replies: event_type=bounced 过滤", d2.get("total") == 2
+                      and all(x["event_type"] == "bounced" for x in d2["items"]))
+                check("GET /api/replies: 非法 status/event_type → 400",
+                      client.get("/api/replies", params={"status": "bogus"}).status_code == 400
+                      and client.get("/api/replies", params={"event_type": "bogus"}).status_code == 400)
+
+                r1 = client.post("/api/replies/%d/confirm" % e_reply, json={"action": "confirm"})
+                check("confirm(replied): 200 入账 feedback", r1.status_code == 200 and r1.json().get("result") == "有回复"
+                      and r1.json().get("feedback_id"), r1.text[:160])
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                fb = dict(con.execute("SELECT * FROM feedback WHERE id=?", (r1.json()["feedback_id"],)).fetchone())
+                ev = dict(con.execute("SELECT * FROM reply_events WHERE id=?", (e_reply,)).fetchone())
+                con.close()
+                check("confirm: feedback 带 candidate_id/draft_id/from_email/result",
+                      fb["candidate_id"] == 840 and fb["draft_id"] == a["id"] and fb["email"] == a["recipient_email"]
+                      and fb["result"] == "有回复" and fb["logged_at"] == "2026-12-21", str({k: fb[k] for k in ("candidate_id", "draft_id", "result", "logged_at")}))
+                check("confirm: reply_events.confirmed=1", ev["confirmed"] == 1 and ev["ignored"] == 0)
+                r1b = client.post("/api/replies/%d/confirm" % e_reply, json={"action": "confirm"})
+                check("confirm: 重复确认 → 409", r1b.status_code == 409, r1b.text[:100])
+
+                r2 = client.post("/api/replies/%d/confirm" % e_bounce1, json={"action": "confirm"})
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                c10_after = dict(con.execute("SELECT verify_status, verify_note FROM candidates WHERE id=10").fetchone())
+                con.close()
+                check("confirm(bounced) 未勾选 mark_invalid: 不改候选状态",
+                      r2.status_code == 200 and r2.json().get("validity_marked") is False
+                      and c10_after["verify_status"] == c10_before["verify_status"]
+                      and c10_after["verify_note"] == c10_before["verify_note"], str(c10_after)[:80])
+
+                r3 = client.post("/api/replies/%d/confirm" % e_bounce2,
+                                 json={"action": "confirm", "mark_invalid": True})
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                c840_after = dict(con.execute("SELECT verify_status, verify_note FROM candidates WHERE id=840").fetchone())
+                con.close()
+                check("confirm(bounced) 显式 mark_invalid=true → 标退信失效",
+                      r3.status_code == 200 and r3.json().get("validity_marked") is True
+                      and c840_after["verify_status"] == "invalid"
+                      and "[bounce" in (c840_after["verify_note"] or ""), str(c840_after)[:100])
+
+                r4 = client.post("/api/replies/%d/confirm" % e_ignore, json={"action": "ignore"})
+                d3 = client.get("/api/replies").json()
+                d4 = client.get("/api/replies", params={"status": "ignored"}).json()
+                check("ignore: 200 且 pending 不再包含、ignored 可取",
+                      r4.status_code == 200 and d3["total"] == 1 and d4["total"] == 1
+                      and d4["items"][0]["id"] == e_ignore, "pending=%s ignored=%s" % (d3["total"], d4["total"]))
+                check("confirm: 非法 action → 400 / 不存在 → 404",
+                      client.post("/api/replies/%d/confirm" % e_ooo, json={"action": "x"}).status_code == 400
+                      and client.post("/api/replies/999999/confirm", json={"action": "ignore"}).status_code == 404)
+
+                acts = client.get("/api/activity", params={"since": "2026-12-21", "type": "reply", "limit": 500}).json()
+                atypes = {x.get("type") for x in acts}
+                check("activity: /api/activity?type=reply 含 confirmed/ignored 事件",
+                      bool(acts) and all(x.get("group") == "reply" for x in acts)
+                      and {"reply_confirmed", "reply_ignored"} <= atypes, str(atypes))
+
+                # /api/replies/sync：先 sync_sent 再 reply_sync（mock）
+                def fake_sent(con_, mailbox_id="default", days=30):
+                    con_.execute("UPDATE outreach_drafts SET sent_message_id='<zzz@suzhi@robotreal.cn>' "
+                                 "WHERE id=(SELECT id FROM outreach_drafts WHERE COALESCE(sent_message_id,'')='' LIMIT 1)")
+                    con_.commit()
+                    return 0
+
+                def fake_replies_ok(con_, mailbox_id="default", days=30, activity_path=None, db_path=None):
+                    return {"ok": True, "new": 2, "scanned": 4, "deduped": 0, "by_type": {"replied": 1, "bounced": 1},
+                            "folders": {"INBOX": {"kind": "inbox", "mode": "init_since", "fetched": 4, "new": 2}}}
+
+                with patch.object(wbmailbox, "sync_sent", side_effect=fake_sent), \
+                        patch.object(wbmailbox, "sync_replies", side_effect=fake_replies_ok), \
+                        TestClient(wbapp.app) as client:
+                    rs1 = client.post("/api/replies/sync")
+                j = rs1.json()
+                check("POST /api/replies/sync: 200 且汇总 sent + replies",
+                      rs1.status_code == 200 and j.get("ok") is True
+                      and j["sent"]["sent_message_id_filled"] == 1 and j["replies"]["new"] == 2
+                      and j["replies"]["by_type"].get("bounced") == 1, rs1.text[:200])
+                alines = [json.loads(x) for x in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+                check("POST /api/replies/sync: 写 reply_sync 审计",
+                      any(x.get("type") == "reply_sync" for x in alines))
+                with patch.object(wbmailbox, "sync_sent", side_effect=fake_sent), \
+                        patch.object(wbmailbox, "sync_replies",
+                                     side_effect=lambda *a, **k: {"ok": False, "error": "boom"}), \
+                        TestClient(wbapp.app) as client:
+                    rs2 = client.post("/api/replies/sync")
+                check("POST /api/replies/sync: reply_sync 失败 → 502", rs2.status_code == 502, rs2.text[:140])
+
+
+def test_reply_frontend_guards():
+    print("\n[M6] 前端：待确认回信卡片 / 同步已发与回信 / 回信退信徽章")
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("前端: 反馈页有「待确认回信 / 退信」卡片与表格",
+          'id="reply-table"' in html and "待确认回信 / 退信" in html and 'id="reply-tbody"' in html)
+    check("前端: 审稿台按钮升级为「同步已发与回信」并调 /api/replies/sync",
+          "同步已发与回信" in html and "/api/replies/sync" in html and "同步已发（--sync-sent）" not in html)
+    check("前端: 回信确认/忽略按钮 + 退信失效复选框（默认不勾选）",
+          "reply-confirm" in html and "reply-ignore" in html and "reply-invalid" in html
+          and "box && box.checked" in html and 'type="checkbox"' in html)
+    check("前端: 最近动态含回信退信筛选与事件徽章",
+          'data-afilter="reply"' in html and "reply_replied" in html and "reply_bounced" in html
+          and "reply: 'info'" in html)
+    js = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    tjs = Path(tempfile.gettempdir()) / "wb_index_check_reply.js"
+    tjs.write_text(js, encoding="utf-8")
+    nr = subprocess.run(["node", "--check", str(tjs)], capture_output=True, text=True)
+    check("前端: 内联 JS node --check 通过", nr.returncode == 0, (nr.stderr or "")[:160])
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -1765,14 +2267,17 @@ def test_static_page_and_api_alignment():
                 ("POST", "/api/drafts/{draft_id}/qa"), ("POST", "/api/drafts/{draft_id}/ai-rewrite"),
                 ("POST", "/api/drafts/{draft_id}/save-and-repush"), ("POST", "/api/drafts/sync-sent"),
                 ("GET", "/api/mode"), ("PUT", "/api/mode"), ("GET", "/api/queue"), ("POST", "/api/queue"),
-                ("DELETE", "/api/queue"), ("GET", "/api/feedback"), ("POST", "/api/feedback")]
+                ("DELETE", "/api/queue"), ("GET", "/api/feedback"), ("POST", "/api/feedback"),
+                ("POST", "/api/replies/sync"), ("GET", "/api/replies"),
+                ("POST", "/api/replies/{reply_id}/confirm")]
     missing = [x for x in expected if (tuple(sorted([x[0]])), x[1]) not in routes]
-    check("API 对齐: app.py 提供前端用到的全部 20 条路由", not missing, str(missing))
+    check("API 对齐: app.py 提供前端用到的全部 23 条路由", not missing, str(missing))
     needles = ["/api/overview", "/api/activity", "/api/preview-card", "/api/tree-and-sources",
                "/api/candidates", "/api/candidates/' + id", "/api/drafts", "/api/drafts?date=",
-               "/api/drafts/sync-sent", "/api/drafts/' + d.id + '/qa'",
+               "/api/replies/sync", "/api/replies?status=pending&limit=200", "/api/drafts/' + d.id + '/qa'",
                "/api/drafts/' + d.id + '/ai-rewrite'", "/api/drafts/' + d.id + '/save-and-repush'",
-               "/api/drafts/' + d.id", "/api/mode", "/api/queue", "/api/feedback"]
+               "/api/drafts/' + d.id", "/api/mode", "/api/queue", "/api/feedback",
+               "/api/replies/' + encodeURIComponent(rid) + '/confirm'"]
     miss2 = [n for n in needles if n not in html]
     check("API 对齐: index.html 调用路径与 app.py 一一对应", not miss2, str(miss2))
     check("index.html: 无直接代发 / 重置全表入口", "/send" not in html and "0.0.0.0" not in html)
@@ -1818,6 +2323,8 @@ def main():
                test_activity_streaming_since, test_llm_client_and_cleanups,
                test_draft_payload_null_guards, test_draft_save_mtime_before_read,
                test_mailbox_init_cleanup, test_confirm_dialog_js, test_frontend_guards,
+               test_reply_sync_migration, test_sync_sent_upgrade, test_reply_sync_scan_and_cursor,
+               test_reply_api_and_confirm, test_reply_frontend_guards,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()

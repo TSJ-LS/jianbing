@@ -55,6 +55,27 @@ def ensure_feedback_migration():
         con.close()
 
 
+def ensure_reply_sync_migration():
+    """reply_sync 缺表/缺列时先 backup 再迁移（已就位返回 None）。"""
+    try:
+        con = _ro_conn()
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            cols = {r[1] for r in con.execute("PRAGMA table_info(outreach_drafts)")}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    if {"reply_events", "imap_cursors"} <= tables and "sent_message_id" in cols:
+        return None
+    from workbench.db import get_conn, migrate_reply_sync
+    con = get_conn(DB)
+    try:
+        return migrate_reply_sync(con, db_path=DB)
+    finally:
+        con.close()
+
+
 def startup_health():
     """只读体检，返回 (ok, lines)。不写库、不切 journal_mode。"""
     if not DB.is_file():
@@ -65,6 +86,7 @@ def startup_health():
             jm = str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
             n = con.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]
             cols = {r[1] for r in con.execute("PRAGMA table_info(feedback)")}
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         finally:
             con.close()
     except Exception as e:
@@ -79,6 +101,10 @@ def startup_health():
         lines.append("✅ feedback 迁移就位（candidate_id / draft_id）")
     else:
         lines.append("⚠️ feedback 缺 candidate_id / draft_id（启动时会先 backup 再迁移）")
+    if {"reply_events", "imap_cursors"} <= tables:
+        lines.append("✅ reply_sync 表就位（reply_events / imap_cursors）")
+    else:
+        lines.append("⚠️ reply_sync 表缺失（启动时会先 backup 再迁移）")
     try:
         import llm_client
         try:
@@ -106,8 +132,11 @@ def main(argv=None):
         mig = ensure_feedback_migration()
         if mig:
             print("  ✅ feedback 已完成一次性迁移：%s" % mig)
+        mig2 = ensure_reply_sync_migration()
+        if mig2:
+            print("  ✅ reply_sync 已完成一次性迁移：%s" % {k: v for k, v in mig2.items() if k != "backup"})
     except Exception as e:  # noqa: BLE001
-        print("  ❌ feedback 迁移失败：%s" % e)
+        print("  ❌ 数据库迁移失败：%s" % e)
         return 1
     ok, lines = startup_health()
     for line in lines:

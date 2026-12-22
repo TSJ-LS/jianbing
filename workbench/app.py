@@ -42,7 +42,7 @@ import plan as plan_tool     # noqa: E402
 from workbench import activity as wb_activity   # noqa: E402
 from workbench import mailbox                   # noqa: E402
 from workbench.db import (                      # noqa: E402
-    feedback_attribution, file_lock, get_conn,
+    feedback_attribution, file_lock, get_conn, migrate_reply_sync,
 )
 
 # 测试可 patch 的模块级路径
@@ -1162,16 +1162,24 @@ def _backup_before_repush():
     return backup_db("before-repush", db_path=DB, backup_dir=BACKUP_DIR)
 
 
+def _ensure_reply_sync(con):
+    """幂等确保 reply_events / imap_cursors / sent_message_id 列存在（首次变更前先 backup before-reply-sync）。"""
+    return migrate_reply_sync(con, db_path=DB, backup_dir=BACKUP_DIR)
+
+
 @app.post("/api/drafts/sync-sent")
 def api_sync_sent():
     con = get_conn(DB)
     output = io.StringIO()
     try:
+        _ensure_reply_sync(con)
+        msgid_before = con.execute(
+            "SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(sent_message_id,'')<>''").fetchone()[0]
         before = {(r["id"], r["sent_on"]) for r in con.execute(
             "SELECT id, sent_on FROM candidates WHERE COALESCE(sent_on,'')<>''").fetchall()}
         try:
             with contextlib.redirect_stdout(output):
-                rc = mailbox.sync_sent(con, mailbox_id="default")
+                rc = mailbox.sync_sent(con, mailbox_id="default", days=30)
         except Exception as e:
             raise HTTPException(502, detail="同步已发箱失败：%s" % e)
         if rc not in (0, None):
@@ -1182,14 +1190,190 @@ def api_sync_sent():
         newly = [{"candidate_id": r["id"], "company": r["company"] or "",
                   "email": r["verified_email"] or "", "sent_on": r["sent_on"]}
                  for r in after_rows if (r["id"], r["sent_on"]) not in before]
+        msgid_after = con.execute(
+            "SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(sent_message_id,'')<>''").fetchone()[0]
+    finally:
+        con.close()
+    msgid_filled = msgid_after - msgid_before
+    rec = wb_activity.log_activity(
+        "draft", 0, "sync_sent", company="", field="synced",
+        new_val="%d 家 %s | sent_message_id +%d" % (len(newly), ", ".join(x["email"] for x in newly[:3]), msgid_filled),
+        path=ACTIVITY_FILE)
+    return {"ok": True, "count": len(newly), "synced": newly, "output": output.getvalue(),
+            "sent_message_id_filled": msgid_filled, "sent_message_id_total": msgid_after,
+            "activity": rec, "schedule_note": SCHEDULE_NOTE}
+
+
+_REPLY_RESULT_MAP = {"replied": "有回复", "referral": "有回复", "ooo": "OOO休假", "bounced": "退信"}
+_REPLY_TYPES = ("replied", "referral", "ooo", "bounced")
+
+
+def _reply_dict(r):
+    d = dict(r)
+    d["confirmed"] = bool(d.get("confirmed"))
+    d["ignored"] = bool(d.get("ignored"))
+    return d
+
+
+@app.post("/api/replies/sync")
+def api_replies_sync():
+    """先 sync_sent(days=30) 回填 sent_message_id，再 reply_sync 只读扫 INBOX + 垃圾箱。"""
+    con = get_conn(DB)
+    output = io.StringIO()
+    try:
+        _ensure_reply_sync(con)
+        msgid_before = con.execute(
+            "SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(sent_message_id,'')<>''").fetchone()[0]
+        before = {(r["id"], r["sent_on"]) for r in con.execute(
+            "SELECT id, sent_on FROM candidates WHERE COALESCE(sent_on,'')<>''").fetchall()}
+        try:
+            with contextlib.redirect_stdout(output):
+                rc = mailbox.sync_sent(con, mailbox_id="default", days=30)
+        except Exception as e:
+            raise HTTPException(502, detail="同步已发箱失败：%s" % e)
+        if rc not in (0, None):
+            raise HTTPException(502, detail="同步已发箱返回失败（rc=%s）" % rc)
+        try:
+            with contextlib.redirect_stdout(output):
+                rsum = mailbox.sync_replies(con, mailbox_id="default", days=30,
+                                            activity_path=ACTIVITY_FILE, db_path=DB)
+        except Exception as e:
+            raise HTTPException(502, detail="同步回信/退信失败：%s" % e)
+        if isinstance(rsum, dict) and rsum.get("ok") is False:
+            raise HTTPException(502, detail="同步回信/退信失败：%s" % (rsum.get("error") or "unknown"))
+        after_rows = con.execute(
+            "SELECT id, sent_on, COALESCE(NULLIF(company,''), name, '') AS company, verified_email "
+            "FROM candidates WHERE COALESCE(sent_on,'')<>''").fetchall()
+        newly = [{"candidate_id": r["id"], "company": r["company"] or "",
+                  "email": r["verified_email"] or "", "sent_on": r["sent_on"]}
+                 for r in after_rows if (r["id"], r["sent_on"]) not in before]
+        msgid_after = con.execute(
+            "SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(sent_message_id,'')<>''").fetchone()[0]
+    finally:
+        con.close()
+    msgid_filled = msgid_after - msgid_before
+    rsum = rsum if isinstance(rsum, dict) else {}
+    replies = {"new": int(rsum.get("new") or 0), "by_type": rsum.get("by_type") or {},
+               "folders": rsum.get("folders") or {}, "scanned": int(rsum.get("scanned") or 0),
+               "deduped": int(rsum.get("deduped") or 0)}
+    rec = wb_activity.log_activity(
+        "reply", 0, "sync", company="", field="synced",
+        new_val="新回信/退信 %d 条（%s） · sent_message_id +%d" % (
+            replies["new"], ", ".join("%s=%d" % kv for kv in replies["by_type"].items()) or "无", msgid_filled),
+        path=ACTIVITY_FILE)
+    return {"ok": True,
+            "sent": {"count": len(newly), "synced": newly,
+                     "sent_message_id_filled": msgid_filled, "sent_message_id_total": msgid_after},
+            "replies": replies, "output": output.getvalue(), "activity": rec,
+            "schedule_note": SCHEDULE_NOTE}
+
+
+@app.get("/api/replies")
+def api_replies(status: str = "pending", event_type: Optional[str] = None, limit: int = 200):
+    if status not in ("pending", "confirmed", "ignored", "all"):
+        raise HTTPException(400, detail="status 只允许 pending / confirmed / ignored / all")
+    if event_type and event_type not in _REPLY_TYPES:
+        raise HTTPException(400, detail="event_type 只允许 %s" % " / ".join(_REPLY_TYPES))
+    limit = max(1, min(int(limit or 200), 500))
+    con = get_conn(DB)
+    try:
+        _ensure_reply_sync(con)
+        where, args = [], []
+        if status == "pending":
+            where.append("r.confirmed=0 AND r.ignored=0")
+        elif status == "confirmed":
+            where.append("r.confirmed=1")
+        elif status == "ignored":
+            where.append("r.ignored=1")
+        if event_type:
+            where.append("r.event_type=?")
+            args.append(event_type)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        rows = con.execute(
+            "SELECT r.*, COALESCE(NULLIF(c.company,''), c.name, '') AS company, "
+            "COALESCE(c.tree_node_id,'') AS tree_node_id FROM reply_events r "
+            "LEFT JOIN candidates c ON c.id = r.candidate_id" + clause +
+            " ORDER BY COALESCE(r.received_at,'') DESC, r.id DESC LIMIT ?", args + [limit]).fetchall()
+        counts = {}
+        for key, q in (("pending", "confirmed=0 AND ignored=0"), ("confirmed", "confirmed=1"),
+                       ("ignored", "ignored=1"), ("all", "1=1")):
+            counts[key] = con.execute("SELECT COUNT(*) FROM reply_events WHERE " + q).fetchone()[0]
+    finally:
+        con.close()
+    return {"total": len(rows), "counts": counts, "items": [_reply_dict(r) for r in rows]}
+
+
+@app.post("/api/replies/{reply_id}/confirm")
+def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
+    """人工确认：confirm → 写入 feedback；bounced + mark_invalid=true 才把候选标退信失效；ignore → 忽略。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    action = str(payload.get("action") or "").strip().lower()
+    if action not in ("confirm", "ignore"):
+        raise HTTPException(400, detail="action 只允许 confirm / ignore")
+    want_invalid = payload.get("mark_invalid") is True
+    note_extra = str(payload.get("note") or "").strip()[:300]
+    con = get_conn(DB)
+    try:
+        _ensure_reply_sync(con)
+        r = con.execute("SELECT * FROM reply_events WHERE id=?", (reply_id,)).fetchone()
+        if not r:
+            raise HTTPException(404, detail="回信事件不存在：id=%s" % reply_id)
+        ev = dict(r)
+        if ev.get("confirmed") or ev.get("ignored"):
+            raise HTTPException(409, detail="该回信事件已处理（confirmed=%s, ignored=%s）"
+                                % (ev.get("confirmed"), ev.get("ignored")))
+        company = ""
+        if action == "ignore":
+            con.execute("UPDATE reply_events SET ignored=1 WHERE id=?", (reply_id,))
+            con.commit()
+            info = {"ok": True, "id": reply_id, "action": "ignore"}
+        else:
+            cid, did = ev.get("candidate_id"), ev.get("draft_id")
+            if cid is None:
+                raise HTTPException(400, detail="该事件未匹配到候选线索，无法自动入账")
+            cand = con.execute("SELECT id, company, name FROM candidates WHERE id=?", (cid,)).fetchone()
+            if not cand:
+                raise HTTPException(404, detail="候选线索不存在：id=%s" % cid)
+            company = cand["company"] or cand["name"] or ""
+            result_val = _REPLY_RESULT_MAP.get(ev.get("event_type") or "", "有回复")
+            bits = ["回信同步确认（%s）" % (ev.get("event_type") or "")]
+            if ev.get("match_method"):
+                bits.append("匹配=%s" % ev["match_method"])
+            if (ev.get("event_type") or "") == "referral":
+                bits.append("转介回信")
+            if note_extra:
+                bits.append(note_extra)
+            note = "；".join(bits)[:2000]
+            email = ev.get("from_email") or ""
+            logged_at = (ev.get("received_at") or "")[:10] or date.today().isoformat()
+            cur = con.execute(
+                "INSERT INTO feedback (candidate_id, draft_id, company, person, email, result, note, logged_at) "
+                "VALUES (?,?,?,?,?,?,?,?)", (cid, did, company, "", email, result_val, note, logged_at))
+            fb_id = cur.lastrowid
+            con.execute("UPDATE reply_events SET confirmed=1, ignored=0 WHERE id=?", (reply_id,))
+            invalid_applied = False
+            if (ev.get("event_type") or "") == "bounced" and want_invalid:
+                cur2 = con.execute(
+                    "UPDATE candidates SET verify_status='invalid', "
+                    "verify_note=TRIM(COALESCE(verify_note,'') || ?) WHERE id=?",
+                    (" [bounce %s]" % logged_at, cid))
+                invalid_applied = cur2.rowcount > 0
+            con.commit()
+            info = {"ok": True, "id": reply_id, "action": "confirm", "feedback_id": fb_id,
+                    "candidate_id": cid, "draft_id": did, "result": result_val,
+                    "validity_marked": invalid_applied}
     finally:
         con.close()
     rec = wb_activity.log_activity(
-        "draft", 0, "sync_sent", company="", field="synced",
-        new_val="%d 家 %s" % (len(newly), ", ".join(x["email"] for x in newly[:3])),
-        path=ACTIVITY_FILE)
-    return {"ok": True, "count": len(newly), "synced": newly, "output": output.getvalue(),
-            "activity": rec, "schedule_note": SCHEDULE_NOTE}
+        "reply", reply_id, "confirmed" if action == "confirm" else "ignored",
+        company=company, field=ev.get("event_type") or "", old_val="pending",
+        new_val=(info.get("result") or "忽略"), path=ACTIVITY_FILE)
+    info["activity"] = rec
+    info["schedule_note"] = SCHEDULE_NOTE
+    return info
 
 
 # ─────────────────────────── mode.json ───────────────────────────

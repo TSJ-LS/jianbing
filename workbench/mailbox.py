@@ -154,7 +154,14 @@ def build_message(env, to_addr, subject, body):
     return raw, (msg.get("Message-ID") or "").strip()
 
 
-def sync_sent(con, mailbox_id=DEFAULT_MAILBOX_ID):
-    """扫已发箱回填 sent_on（经 mailbox_id='default' 的 env）。"""
+def sync_sent(con, mailbox_id=DEFAULT_MAILBOX_ID, days=30):
+    """扫已发箱（readonly + BODY.PEEK）：回填 sent_on 与 sent_message_id / sent_at。"""
     env = load_env(mailbox_id)
-    return outreach_push.sync_sent(con, env)
+    return outreach_push.sync_sent(con, env, days=days)
+
+
+def sync_replies(con, mailbox_id=DEFAULT_MAILBOX_ID, days=30, activity_path=None, db_path=None):
+    """只读同步收件箱 / 垃圾箱的回信与退信 → reply_events（待人工确认，不自动入账）。"""
+    env = load_env(mailbox_id)
+    import reply_sync as reply_sync_tool
+    return reply_sync_tool.sync_replies(con, env, days=days, activity_path=activity_path, db_path=db_path)
