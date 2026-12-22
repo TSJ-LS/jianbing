@@ -111,10 +111,10 @@ HARD = [
      r"equipment\s+broker|studio\s+rental", "影视租赁/二手器材经纪"),
 
     # 2026-12-22：工业机器人系统集成商（FANUC/ABB/KUKA 等）不是舵机渠道，也不是终端
-    (r"(?:fanuc|abb|kuka|yaskawa|motoman|universal\s+robots?|industrial\s+robot)"
+    (r"(?:fanuc|kuka|yaskawa|motoman|\babb\b|universal\s+robots?|industrial\s+robot)"
      r"[\s\S]{0,160}?(?:system\s+integrator|systems?\s+integrat(?:or|ion)|系统集成|集成商)"
      r"|(?:system\s+integrator|systems?\s+integrat(?:or|ion)|系统集成|集成商)"
-     r"[\s\S]{0,160}?(?:fanuc|abb|kuka|yaskawa|motoman|universal\s+robots?|industrial\s+robot)",
+     r"[\s\S]{0,160}?(?:fanuc|kuka|yaskawa|motoman|\babb\b|universal\s+robots?|industrial\s+robot)",
      "工业机器人系统集成商（非舵机渠道/终端）"),
     # 2026-12-21：综合商城/比价站短语兜底（域名级在 classify() 先拦）
     (r"department\s+store|price\s+comparison\s+(?:site|website)|"

@@ -1522,6 +1522,17 @@ def main():
     check("classify: FANUC 系统集成商 → 硬拦截，不再落渠道池",
           _b26 == "hard_reject" and _s26 == "rejected" and "集成" in _why26,
           f"{_b26}/{_s26}/{_why26}")
+    for _badword in ("rabbit", "abbott", "abbreviation"):
+        _rw26 = dict(_row26, name="TestCo", summary=f"{_badword} system integrator",
+                     f_what="", f_supplier="", note="")
+        _bw26, _sw26, _wy26 = _cl26.classify(_rw26)
+        check(f"classify: {_badword} 不因 abb 子串误判系统集成商",
+              _bw26 != "hard_reject", f"{_bw26}/{_sw26}/{_wy26}")
+    _ra26 = dict(_row26, name="ABB Integrator", summary="ABB system integrator",
+                 f_what="", f_supplier="", note="")
+    _br26, _sr26, _wr26 = _cl26.classify(_ra26)
+    check("classify: ABB 独立词 + system integrator → 硬拦截",
+          _br26 == "hard_reject", f"{_br26}/{_sr26}/{_wr26}")
     check("email_hunt: f_contact/hunter_name 直推不把猜想灌进 emails",
           _eh26.merge_learned_emails("shop@pib.rocks", ["shota@pib.rocks", "s.okujava@pib.rocks"], "hunter_name") == ["shop@pib.rocks"])
     check("email_hunt: 普通 --infer-dm 仍保留候选人+原公开邮箱",
