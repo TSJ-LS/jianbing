@@ -1500,6 +1500,33 @@ def main():
     check("harvest_tavily: 未使用的 urllib.error import 已移除",
           "import urllib.error" not in (Path(__file__).resolve().parent / "harvest_tavily.py").read_text(encoding="utf-8"))
 
+
+    # ── [26] 2026-12-22 小修：infodesk 通用前缀 / 系统集成商硬拦截 / 直推候选不灌 emails ──
+    print()
+    print("[26] 2026-12-22 小修：infodesk / 工业系统集成商 / 直推候选不灌 emails")
+    import status_map as _sm26
+    import outreach_route as _or26
+    import classify as _cl26
+    import email_hunt as _eh26
+    check("status_map: safe + infodesk@ → role",
+          _sm26.map_status("safe", "infodesk@acme.com") == ("valid", "role"))
+    check("outreach_route: infodesk@ → generic",
+          _or26.is_generic_email("infodesk@acme.com") is True)
+    _row26 = {"domain": "automatedsolutions.com.au", "location": "澳大利亚",
+              "name": "Automatedsolutions", "title": "Automated Solutions Australia",
+              "summary": "we design, engineer and integrate systems", "bio": "",
+              "f_what": "FANUC 工业/协作机器人系统集成商", "f_supplier": "核心为 FANUC 机器人",
+              "note": "FANUC 机器人集成商", "suppliers": "", "emails": "sales@automatedsolutions.com.au",
+              "verified_email": "sales@automatedsolutions.com.au"}
+    _b26, _s26, _why26 = _cl26.classify(_row26)
+    check("classify: FANUC 系统集成商 → 硬拦截，不再落渠道池",
+          _b26 == "hard_reject" and _s26 == "rejected" and "集成" in _why26,
+          f"{_b26}/{_s26}/{_why26}")
+    check("email_hunt: f_contact/hunter_name 直推不把猜想灌进 emails",
+          _eh26.merge_learned_emails("shop@pib.rocks", ["shota@pib.rocks", "s.okujava@pib.rocks"], "hunter_name") == ["shop@pib.rocks"])
+    check("email_hunt: 普通 --infer-dm 仍保留候选人+原公开邮箱",
+          _eh26.merge_learned_emails("info@x.com", ["jane@x.com"], "tavily") == ["jane@x.com", "info@x.com"])
+
     return 1 if FAILED else 0
 
 

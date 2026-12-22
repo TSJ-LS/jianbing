@@ -81,7 +81,7 @@ SOFT_DROP_LOCAL = SOFT_DROP
 BUYER_FUNC = ("purchas", "procure", "buying", "buyer", "supply", "sourcing",
               "engineer", "engineering", "hardware", "r&d", "rd", "tech",
               "technical", "design", "development", "manufactur", "production")
-GENERIC_LOCAL = {"info", "sales", "contact", "hello", "admin", "office", "mail",
+GENERIC_LOCAL = {"info", "infodesk", "sales", "contact", "hello", "admin", "office", "mail",
                  "marketing", "team", "inquiry", "enquiry", "enquiries", "export",
                  "orders", "order", "service", "services", "help", "feedback",
                  "webmaster", "postmaster", "billing", "accounts", "finance",

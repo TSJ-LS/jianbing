@@ -15,7 +15,7 @@ from pathlib import Path
 
 DB = Path(__file__).resolve().parent.parent / "02-线索" / "leads.db"
 
-ROLE_LOCALS = {"info", "sales", "hello", "contact", "orders", "sav", "support",
+ROLE_LOCALS = {"info", "infodesk", "sales", "hello", "contact", "orders", "sav", "support",
                "office", "service", "bestellung", "ordini", "commande", "admin",
                "team", "mail", "kontakt", "contacto", "servicio",
                # 2026-12-18：marketing 与多语种非采购部门/职能词 → role（不是 personal）
@@ -64,6 +64,7 @@ if __name__ == "__main__":
     print("映射自测：")
     CASES = [
         ("safe", "james@fashionstar.com.hk", ("valid", "personal")),
+        ("safe", "infodesk@example.com", ("valid", "role")),
         ("safe", "lextronic@lextronic.fr", ("valid", "role")),
         ("role_account", "info@mchobby.be", ("valid", "role")),
         ("catch_all", "alfonso@alpibru.com", ("catch_all", "")),

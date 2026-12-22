@@ -51,7 +51,7 @@ FORMAT = re.compile(r"(?:most common (?:email )?format is|email format)[^.]{0,60
 
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
-GENERIC_LOCAL = {"info", "sales", "contact", "hello", "admin", "office", "mail", "support",
+GENERIC_LOCAL = {"info", "infodesk", "sales", "contact", "hello", "admin", "office", "mail", "support",
                  "enquiries", "enquiry", "service", "services", "team", "marketing", "hr",
                  "press", "media", "billing", "accounts", "export", "orders", "jobs", "careers",
                  "noreply", "no-reply", "postmaster", "webmaster", "processing", "usa", "uk",
@@ -580,6 +580,20 @@ def select_infer_targets(con, upgrade=False):
     return out
 
 
+def merge_learned_emails(old_emails, cand_list, source):
+    """把推导出的候选写回 emails 时的收口规则。
+
+    f_contact / hunter_name 直推只是姓名推导：候选邮箱留在 inferred_dm 供验证，
+    不能把 4~16 条未验证猜想灌进 emails（会污染客户卡【备选地址】）。
+    普通 --infer-dm 仍沿用原行为（候选 + 原有公开邮箱）。
+    """
+    old = [x.strip() for x in (old_emails or "").split(",") if x.strip()]
+    if source in ("f_contact", "hunter_name"):
+        return old
+    seen = {c.lower() for c in cand_list}
+    return list(cand_list) + [m for m in old if m.lower() not in seen]
+
+
 def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_domains=None):
     con = sqlite3.connect(DB, timeout=30)
     con.row_factory = sqlite3.Row
@@ -631,8 +645,7 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
         payload = {"email": email, "emails": cand_list, "name": name, "title": title}
         if dm.get("source"):
             payload["source"] = dm["source"]
-        old_mails = [x.strip() for x in (r["emails"] or "").split(",") if x.strip()]
-        new_mails = list(cand_list) + [m for m in old_mails if m.lower() not in {c.lower() for c in cand_list}]
+        new_mails = merge_learned_emails(r["emails"], cand_list, dm.get("source"))
         print(f"  ✅ {r['name'][:24]:<26}{dom:<28}{name} / {title or '—'} → {' | '.join(cand_list)}")
         if not dry_run:
             con.execute("UPDATE candidates SET inferred_dm=?, emails=? WHERE id=?",
