@@ -1534,6 +1534,12 @@ def main():
     _br26, _sr26, _wr26 = _cl26.classify(_ra26)
     check("classify: ABB 独立词 + system integrator → 硬拦截",
           _br26 == "hard_reject", f"{_br26}/{_sr26}/{_wr26}")
+    _br26c, _sr26c, _wr26c = _cl26.classify(dict(_ra26, name="TestCo", summary="ABB系统集成商"))
+    check("classify: ABB紧邻中文(ABB系统集成商)仍命中硬拦截",
+          _br26c == "hard_reject", f"{_br26c}/{_sr26c}/{_wr26c}")
+    _br26r, _sr26r, _wr26r = _cl26.classify(dict(_ra26, name="TestCo", summary="rabbit系统集成商"))
+    check("classify: rabbit紧邻中文不被 abb 子串误伤",
+          _br26r != "hard_reject", f"{_br26r}/{_sr26r}/{_wr26r}")
     check("email_hunt: f_contact/hunter_name 直推不把猜想灌进 emails",
           _eh26.merge_learned_emails("shop@pib.rocks", ["shota@pib.rocks", "s.okujava@pib.rocks"], "hunter_name") == ["shop@pib.rocks"])
     check("email_hunt: 普通 --infer-dm 仍保留候选人+原公开邮箱",
