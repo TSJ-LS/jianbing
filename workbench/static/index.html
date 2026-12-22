@@ -574,7 +574,7 @@ select.input { padding-right: 6px; }
   <!-- ═══════════ 5. 销售反馈回填 ═══════════ -->
   <section class="tab" id="view-feedback">
     <div class="card">
-      <div class="card-title"><span>待确认回信 / 退信 <span class="sub">IMAP 只读同步（readonly + BODY.PEEK）· 需人工确认后才入账 feedback / 标失效</span></span><span class="sub" id="reply-count"></span></div>
+      <div class="card-title"><span>待确认回信 / 退信 <span class="sub">IMAP 只读同步（readonly + BODY.PEEK）· 需人工确认后才入账 feedback / 标失效</span></span><span class="sub"><span id="reply-count"></span> · <span id="reply-sched"></span></span></div>
       <div class="table-wrap table-scroll">
         <table class="table" id="reply-table">
           <thead><tr><th>类型</th><th>客户</th><th>发件人</th><th>主题 / 摘要（前 200 字）</th><th>匹配方式</th><th>时间</th><th>操作</th></tr></thead>
@@ -951,7 +951,8 @@ select.input { padding-right: 6px; }
     draft_generated: '生成草稿', draft_pushed: '推草稿箱', draft_saved: '保存草稿', draft_repushed: '安全覆推', draft_sync_sent: '同步已发',
     mode_updated: '策略配置', queue_added: '词库新增', queue_paused: '词库暂停', queue_deleted: '词库删除', feedback_added: '销售反馈',
     reply_replied: '新回信', reply_referral: '转介回信', reply_ooo: 'OOO 自动回复', reply_bounced: '退信',
-    reply_sync: '回信同步', reply_confirmed: '回信入账', reply_ignored: '回信忽略'
+    reply_sync: '回信同步', reply_confirmed: '回信入账', reply_ignored: '回信忽略',
+    reply_auto_sync: '自动同步', reply_auto_sync_failed: '自动同步失败'
   };
   const GROUP_BADGE = { candidate: 'info', draft: 'ok', config: 'warn', feedback: 'muted', reply: 'info' };
 
@@ -1710,6 +1711,20 @@ select.input { padding-right: 6px; }
     const cnt = data.counts || {};
     $('#reply-count').textContent = '待确认 ' + (cnt.pending == null ? list.length : cnt.pending) + ' 条' +
       (cnt.confirmed ? ' · 已确认 ' + cnt.confirmed : '') + (cnt.ignored ? ' · 已忽略 ' + cnt.ignored : '');
+    const sc = data.scheduler || {};
+    const sched = $('#reply-sched');
+    if (sched) {
+      const hm = (v) => (v || '').length >= 16 ? String(v).slice(11, 16) : String(v || '');
+      if (sc.enabled) {
+        sched.textContent = '自动同步运行中 :' + (sc.minute == null ? 35 : sc.minute) +
+          (sc.last_run_at ? ' · 上次 ' + hm(sc.last_run_at) : '') +
+          (sc.next_run_at ? ' · 下次 ' + hm(sc.next_run_at) : '') +
+          (sc.last_ok === false ? ' · 最近失败' : '');
+      } else {
+        sched.textContent = '自动同步未开启';
+      }
+      sched.title = sc.last_error ? ('最近错误：' + sc.last_error) : '';
+    }
     const tbody = $('#reply-tbody');
     if (!list.length) {
       tbody.innerHTML = '<tr><td colspan="7"><div class="empty">暂无待确认回信 / 退信（点审稿台「同步已发与回信」拉取）</div></td></tr>';

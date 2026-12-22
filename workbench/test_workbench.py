@@ -2174,6 +2174,9 @@ def test_reply_frontend_guards():
     check("前端: 回信确认/忽略按钮 + 退信失效复选框（默认不勾选）",
           "reply-confirm" in html and "reply-ignore" in html and "reply-invalid" in html
           and "box && box.checked" in html and 'type="checkbox"' in html)
+    check("前端: 待确认回信卡片标题旁显示后台自动同步状态小字（reply-sched）",
+          'id="reply-sched"' in html and "自动同步运行中 :" in html and "data.scheduler" in html
+          and "自动同步未开启" in html and "reply_auto_sync" in html)
     check("前端: 最近动态含回信退信筛选与事件徽章",
           'data-afilter="reply"' in html and "reply_replied" in html and "reply_bounced" in html
           and "reply: 'info'" in html)
@@ -2182,6 +2185,210 @@ def test_reply_frontend_guards():
     tjs.write_text(js, encoding="utf-8")
     nr = subprocess.run(["node", "--check", str(tjs)], capture_output=True, text=True)
     check("前端: 内联 JS node --check 通过", nr.returncode == 0, (nr.stderr or "")[:160])
+
+
+def test_reply_auto_scheduler():
+    print("\n[M6] 内置后台定时器：默认关闭 / 下一 :35 / 成功与异常隔离 / 优雅退出 / 互斥 / scheduler 字段")
+    from datetime import datetime as _dt
+    import reply_sync_cron as rsc
+
+    def reset_state():
+        wbapp._set_reply_sync_state(enabled=False, minute=wbapp.REPLY_SYNC_MINUTE, next_run_at=None,
+                                    last_run_at=None, last_ok=None, last_error=None,
+                                    last_summary=None, running=False)
+
+    # 1) 下一个 :35 时间计算
+    nxt, wait = wbapp.next_reply_sync_run(_dt(2026, 12, 22, 10, 0, 0))
+    check("scheduler: 10:00 → 下一个 10:35（2100 秒）",
+          nxt == _dt(2026, 12, 22, 10, 35, 0) and abs(wait - 2100.0) < 1e-6, "%s %.1f" % (nxt, wait))
+    nxt, wait = wbapp.next_reply_sync_run(_dt(2026, 12, 22, 10, 35, 0))
+    check("scheduler: 正好 10:35 → 下一个 11:35（3600 秒）",
+          nxt == _dt(2026, 12, 22, 11, 35, 0) and abs(wait - 3600.0) < 1e-6, "%s %.1f" % (nxt, wait))
+    nxt, wait = wbapp.next_reply_sync_run(_dt(2026, 12, 22, 10, 35, 1))
+    check("scheduler: 10:35:01 → 11:35（3599 秒）",
+          nxt == _dt(2026, 12, 22, 11, 35, 0) and abs(wait - 3599.0) < 1e-6, "%.1f" % wait)
+    nxt, wait = wbapp.next_reply_sync_run(_dt(2026, 12, 22, 23, 50, 0))
+    check("scheduler: 23:50 → 次日 00:35",
+          nxt == _dt(2026, 12, 23, 0, 35, 0) and abs(wait - 2700.0) < 1e-6, "%s" % nxt)
+
+    with tempfile.TemporaryDirectory(prefix="wb_sched_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            reset_state()
+            # 2) 默认关闭（不设 env）：lifespan 不启线程
+            saved = os.environ.pop("JIANBING_REPLY_AUTO_SYNC", None)
+            try:
+                with TestClient(wbapp.app) as client:
+                    names = [t.name for t in threading.enumerate()]
+                    d = client.get("/api/replies").json()
+                    sc = d.get("scheduler") or {}
+                    check("scheduler: 默认关闭不启动后台线程", "reply-auto-sync" not in names, str(names))
+                    check("GET /api/replies: 附带 scheduler 字段（enabled=false）",
+                          sc.get("enabled") is False and sc.get("minute") == 35
+                          and sc.get("next_run_at") is None and "last_ok" in sc and "last_error" in sc
+                          and "last_summary" in sc and "last_run_at" in sc, str(sc)[:160])
+            finally:
+                if saved is not None:
+                    os.environ["JIANBING_REPLY_AUTO_SYNC"] = saved
+
+            # 3) 显式开启：lifespan 启动守护线程；退出时 stop_event 立刻退出
+            reset_state()
+            with patch.dict(os.environ, {"JIANBING_REPLY_AUTO_SYNC": "1"}):
+                with TestClient(wbapp.app) as client:
+                    alive = [t for t in threading.enumerate() if t.name == "reply-auto-sync"]
+                    sc = client.get("/api/replies").json().get("scheduler") or {}
+                    check("scheduler: JIANBING_REPLY_AUTO_SYNC=1 时 lifespan 启动守护线程",
+                          len(alive) == 1 and alive[0].daemon is True, str(alive))
+                    check("GET /api/replies: enabled=true 且 next_run_at 为下一个 :35",
+                          sc.get("enabled") is True and re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:35$",
+                                                                 sc.get("next_run_at") or "") is not None,
+                          str(sc)[:160])
+                t_after = [t for t in threading.enumerate() if t.name == "reply-auto-sync" and t.is_alive()]
+                sc2 = wbapp.reply_scheduler_status()
+                check("scheduler: 关闭 lifespan 后后台线程退出（enabled=false）",
+                      not t_after and sc2.get("enabled") is False and sc2.get("next_run_at") is None,
+                      str(sc2)[:120])
+
+            # 4) stop_event.wait 优雅退出（毫秒级）
+            reset_state()
+            ev = threading.Event()
+            th = threading.Thread(target=wbapp._reply_sync_loop, args=(ev,), daemon=True)
+            th.start()
+            time.sleep(0.15)
+            t0 = time.time()
+            ev.set()
+            th.join(timeout=2)
+            elapsed = time.time() - t0
+            check("scheduler: stop_event.wait 停止信号毫秒级退出（不卡 sleep）",
+                  (not th.is_alive()) and elapsed < 1.0, "elapsed=%.3fs" % elapsed)
+
+            # 5) Mock 成功：状态 + 审计（无敏感信息）
+            reset_state()
+            ok_res = {"ok": True, "new": 3, "by_type": {"replied": 2, "ooo": 1}, "scanned": 6}
+            with patch.object(rsc, "run_once", return_value=ok_res) as m_run:
+                r = wbapp._reply_sync_tick()
+            st = wbapp.reply_scheduler_status()
+            check("tick 成功: 调用 run_once(共用单次执行函数) 并更新状态",
+                  m_run.called and r.get("ok") and st.get("last_ok") is True and st.get("last_error") is None
+                  and "新回信/退信 3 条" in (st.get("last_summary") or "")
+                  and re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:35$", st.get("next_run_at") or "") is not None
+                  and st.get("running") is False and st.get("busy") is False, str(st)[:180])
+            kw = m_run.call_args.kwargs
+            check("tick: 传给 run_once 的是临时库路径与共用锁文件（db_path/lock_path/days=30）",
+                  str(kw.get("db_path")) == str(dst) and str(kw.get("lock_path")).endswith(".reply_sync_cron.lock")
+                  and kw.get("days") == 30, str(kw)[:160])
+            alines = [json.loads(x) for x in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines()
+                      if x.strip()]
+            auto_ev = [x for x in alines if x.get("type") == "reply_auto_sync"]
+            check("tick 成功: _activity.jsonl 记 reply_auto_sync（group=reply, actor=scheduler）",
+                  bool(auto_ev) and auto_ev[-1].get("group") == "reply" and auto_ev[-1].get("actor") == "scheduler"
+                  and "新回信/退信 3 条" in (auto_ev[-1].get("new_val") or ""), str(auto_ev[-1:])[:160])
+
+            # 6) 失败隔离：run_once 返回 ok=False / 抛异常 → 状态记错 + 轻量失败事件，互斥已释放
+            reset_state()
+            fail_res = {"ok": False, "error": "ConnectionResetError: imap boom"}
+            with patch.object(rsc, "run_once", return_value=fail_res):
+                wbapp._reply_sync_tick()
+            st = wbapp.reply_scheduler_status()
+            check("tick 失败: last_ok=false / last_error 有原因 / busy 释放",
+                  st.get("last_ok") is False and "imap boom" in (st.get("last_error") or "")
+                  and st.get("busy") is False and st.get("running") is False, str(st)[:160])
+            with patch.object(rsc, "run_once", side_effect=RuntimeError("kaboom")):
+                wbapp._reply_sync_tick()
+            st = wbapp.reply_scheduler_status()
+            alines = [json.loads(x) for x in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines()
+                      if x.strip()]
+            fail_ev = [x for x in alines if x.get("type") == "reply_auto_sync_failed"]
+            check("tick 异常: 不抛出、记 reply_auto_sync_failed 失败事件",
+                  "kaboom" in (st.get("last_error") or "") and bool(fail_ev)
+                  and "kaboom" in (fail_ev[-1].get("new_val") or ""), str(fail_ev[-1:])[:150])
+
+            # 7) 异常隔离：tick 抛错也不杀循环
+            reset_state()
+            calls = {"n": 0}
+
+            def boom_tick():
+                calls["n"] += 1
+                raise RuntimeError("tick boom %d" % calls["n"])
+
+            fast_clock = lambda now=None, minute=None: (_dt.now(), 0.01)
+            ev2 = threading.Event()
+            with patch.object(wbapp, "_reply_sync_tick", side_effect=boom_tick), \
+                    patch.object(wbapp, "next_reply_sync_run", side_effect=fast_clock):
+                th2 = threading.Thread(target=wbapp._reply_sync_loop, args=(ev2,), daemon=True)
+                th2.start()
+                time.sleep(0.25)
+                alive2 = th2.is_alive()
+                ev2.set()
+                th2.join(timeout=2)
+            check("scheduler: 单轮异常不杀线程（循环继续多轮）",
+                  calls["n"] >= 2 and alive2 and not th2.is_alive(),
+                  "calls=%d alive=%s err=%s" % (calls["n"], alive2, (wbapp.reply_scheduler_status().get("last_error") or "")))
+
+            # 8) 后台 vs 手动互斥：后台锁定期间手动 POST → 409；后台 tick 在手动持锁期间跳过
+            reset_state()
+            check("scheduler: 互斥锁初始未占用", not wbapp._REPLY_SYNC_MUTEX.locked())
+            wbapp._REPLY_SYNC_MUTEX.acquire()
+
+            def fake_sent(con_, mailbox_id="default", days=30):
+                return 0
+
+            def fake_replies_ok(con_, mailbox_id="default", days=30, activity_path=None, db_path=None):
+                return {"ok": True, "new": 0, "scanned": 0, "deduped": 0, "by_type": {}, "folders": {}}
+
+            try:
+                called = {"n": 0}
+
+                def forbidden_run_once(*a, **k):
+                    called["n"] += 1
+                    return {"ok": True}
+
+                with patch.object(rsc, "run_once", side_effect=forbidden_run_once):
+                    r_busy = wbapp._reply_sync_tick()
+                check("tick: 手动同步在跑（互斥占用）→ 后台当次跳过、不连 IMAP",
+                      r_busy.get("skipped") == "busy" and called["n"] == 0, str(r_busy))
+                with patch.object(wbmailbox, "sync_sent", side_effect=fake_sent), \
+                        patch.object(wbmailbox, "sync_replies", side_effect=fake_replies_ok), \
+                        TestClient(wbapp.app) as client:
+                    r_409 = client.post("/api/replies/sync")
+                    r_409b = client.post("/api/drafts/sync-sent")
+                check("手动 POST /api/replies/sync 与 /api/drafts/sync-sent 在互斥占用时 → 409",
+                      r_409.status_code == 409 and r_409b.status_code == 409,
+                      "replies=%s sync-sent=%s" % (r_409.status_code, r_409b.status_code))
+            finally:
+                wbapp._REPLY_SYNC_MUTEX.release()
+            with patch.object(wbmailbox, "sync_sent", side_effect=fake_sent), \
+                    patch.object(wbmailbox, "sync_replies", side_effect=fake_replies_ok), \
+                    TestClient(wbapp.app) as client:
+                r_ok = client.post("/api/replies/sync")
+            check("互斥释放后手动 POST /api/replies/sync 恢复 200", r_ok.status_code == 200, r_ok.text[:120])
+
+            # 9) reply_sync_cron.run_once：黑名单窗口 / 文件锁占用 / 异常 → 结构化跳过或失败，不抛
+            with patch.object(rsc, "in_blackout", return_value=True):
+                rb = rsc.run_once(days=30, db_path=dst, lock_path=Path(tmp) / "x.lock", log=None)
+            check("reply_sync_cron.run_once: 定时窗口保护期 → skipped=blackout",
+                  rb.get("skipped") == "blackout" and rb.get("ok") is False, str(rb)[:120])
+            with patch.object(rsc, "file_lock", side_effect=TimeoutError):
+                rl = rsc.run_once(days=30, db_path=dst, lock_path=Path(tmp) / "x.lock", log=None)
+            check("reply_sync_cron.run_once: 共用 file_lock 被占 → skipped=locked",
+                  rl.get("skipped") == "locked", str(rl)[:120])
+            with patch.object(rsc.outreach_push, "load_env", side_effect=RuntimeError("env boom")):
+                re77 = rsc.run_once(days=30, force=True, db_path=dst,
+                                    lock_path=Path(tmp) / "x2.lock", log=None)
+            check("reply_sync_cron.run_once: 异常 → 返回 ok=False/error 不抛出",
+                  re77.get("ok") is False and "env boom" in (re77.get("error") or ""), str(re77)[:140])
+            with patch.object(rsc, "in_blackout", return_value=True):
+                rc_main = rsc.main([])
+            check("reply_sync_cron.main: 跳过时退出码 0", rc_main == 0, str(rc_main))
+
+            # 10) 停用开关语义：env=0 不启线程
+            reset_state()
+            with patch.dict(os.environ, {"JIANBING_REPLY_AUTO_SYNC": "0"}):
+                with TestClient(wbapp.app) as client:
+                    names = [t.name for t in threading.enumerate()]
+                    sc = client.get("/api/replies").json().get("scheduler") or {}
+            check("scheduler: JIANBING_REPLY_AUTO_SYNC=0 不启线程、enabled=false",
+                  "reply-auto-sync" not in names and sc.get("enabled") is False, str(sc)[:120])
+            reset_state()
 
 
 def test_static_page_and_api_alignment():
@@ -2293,10 +2500,14 @@ def test_launcher_m4():
           and "uvicorn.run(app, host=HOST" in src)
     check("launcher: 默认端口 8787、只提供 --port", "DEFAULT_PORT = 8787" in src
           and '"--port"' in src and '"--host"' not in src)
+    check("launcher: --no-auto-sync 开关且默认写入 JIANBING_REPLY_AUTO_SYNC=1",
+          '"--no-auto-sync"' in src and 'os.environ["JIANBING_REPLY_AUTO_SYNC"] = "0" if a.no_auto_sync else "1"' in src
+          and "自动同步回信 / 退信" in src)
     hp = subprocess.run([sys.executable, str(ROOT / "tools" / "workbench.py"), "--help"],
                         capture_output=True, text=True, encoding="utf-8", errors="replace")
-    check("launcher: --help exit 0 且无 --host 选项",
-          hp.returncode == 0 and "--port" in (hp.stdout or "") and "--host" not in (hp.stdout or ""),
+    check("launcher: --help exit 0 且无 --host 选项（含 --no-auto-sync）",
+          hp.returncode == 0 and "--port" in (hp.stdout or "") and "--host" not in (hp.stdout or "")
+          and "--no-auto-sync" in (hp.stdout or ""),
           (hp.stdout or hp.stderr or "")[:160])
     spec = importlib.util.spec_from_file_location("wb_launcher_mod", str(ROOT / "tools" / "workbench.py"))
     mod = importlib.util.module_from_spec(spec)
@@ -2325,7 +2536,7 @@ def main():
                test_mailbox_init_cleanup, test_confirm_dialog_js, test_frontend_guards,
                test_reply_sync_migration, test_sync_sent_upgrade, test_reply_sync_scan_and_cursor,
                test_reply_api_and_confirm, test_reply_frontend_guards,
-               test_static_page_and_api_alignment, test_launcher_m4):
+               test_reply_auto_scheduler, test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

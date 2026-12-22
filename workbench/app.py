@@ -39,6 +39,7 @@ import llm_client            # noqa: E402
 import outreach_push         # noqa: E402
 import outreach_route        # noqa: E402
 import plan as plan_tool     # noqa: E402
+import reply_sync_cron        # noqa: E402
 from workbench import activity as wb_activity   # noqa: E402
 from workbench import mailbox                   # noqa: E402
 from workbench.db import (                      # noqa: E402
@@ -63,7 +64,134 @@ QUOTA_CACHE_TTL = 60.0
 _QUOTA_CACHE = {"ts": 0.0, "data": None}
 _QUOTA_LOCK = threading.Lock()
 
-app = FastAPI(title="尖兵外贸获客工作台", version="1.0.0")
+# ───────────────── 后台只读同步调度器（方案 2：内置轻量定时器，默认关闭） ─────────────────
+REPLY_AUTO_SYNC_ENV = "JIANBING_REPLY_AUTO_SYNC"
+REPLY_SYNC_MINUTE = 35          # 每小时第 35 分（00:35 / 01:35 / …），避开 07:00 / 08:15 / 13:00
+REPLY_SYNC_DAYS = 30
+
+# 进程内非阻塞互斥：后台轮次与手动 POST /api/replies/sync（含 /api/drafts/sync-sent）不并发连 IMAP
+_REPLY_SYNC_MUTEX = threading.Lock()
+_REPLY_SYNC_STATE = {
+    "enabled": False,
+    "minute": REPLY_SYNC_MINUTE,
+    "next_run_at": None,      # "YYYY-MM-DD HH:MM"（本地时间）
+    "last_run_at": None,
+    "last_ok": None,
+    "last_error": None,
+    "last_summary": None,
+    "running": False,
+}
+_REPLY_SYNC_STATE_LOCK = threading.Lock()
+
+
+def reply_auto_sync_enabled():
+    """内置后台同步是否开启（默认关闭；tools/workbench.py 启动时显式置 JIANBING_REPLY_AUTO_SYNC=1）。"""
+    return str(os.environ.get(REPLY_AUTO_SYNC_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def next_reply_sync_run(now=None, minute=None):
+    """本地时间到下一个整点 :minute 的 (datetime, 等待秒数)。"""
+    now = now or datetime.now()
+    minute = REPLY_SYNC_MINUTE if minute is None else int(minute)
+    nxt = now.replace(minute=minute, second=0, microsecond=0)
+    if nxt <= now:
+        nxt = nxt + timedelta(hours=1)
+    return nxt, max(0.0, (nxt - now).total_seconds())
+
+
+def _set_reply_sync_state(**kw):
+    with _REPLY_SYNC_STATE_LOCK:
+        _REPLY_SYNC_STATE.update(kw)
+
+
+def reply_scheduler_status():
+    """GET /api/replies 附带的后台调度器只读状态。"""
+    with _REPLY_SYNC_STATE_LOCK:
+        st = dict(_REPLY_SYNC_STATE)
+    st["busy"] = bool(_REPLY_SYNC_MUTEX.locked())
+    return st
+
+
+def _reply_sync_tick():
+    """后台单轮：与手动同步共用进程内互斥（手动在跑则当次跳过）；异常只记状态与动态，不抛出。"""
+    if not _REPLY_SYNC_MUTEX.acquire(blocking=False):
+        return {"ok": False, "skipped": "busy"}
+    try:
+        started = datetime.now().strftime("%Y-%m-%d %H:%M")
+        _set_reply_sync_state(running=True)
+        try:
+            res = reply_sync_cron.run_once(days=REPLY_SYNC_DAYS, db_path=DB,
+                                           lock_path=OUT_DIR / ".reply_sync_cron.lock", log=None)
+        except Exception as e:  # noqa: BLE001
+            res = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+        res = res if isinstance(res, dict) else {}
+        nxt = next_reply_sync_run()[0].strftime("%Y-%m-%d %H:%M")
+        if res.get("skipped"):
+            reason = str(res.get("message") or ("skipped:" + str(res.get("skipped"))))
+            _set_reply_sync_state(running=False, next_run_at=nxt, last_summary="跳过：%s" % reason[:60])
+            return res
+        new = int(res.get("new") or 0)
+        by_type = res.get("by_type") or {}
+        if res.get("ok"):
+            summary = "新回信/退信 %d 条（%s）" % (new, ", ".join("%s=%s" % kv for kv in by_type.items()) or "无")
+            _set_reply_sync_state(running=False, next_run_at=nxt, last_run_at=started,
+                                  last_ok=True, last_error=None, last_summary=summary)
+            try:
+                wb_activity.log_activity("reply", 0, "auto_sync", company="", field="synced",
+                                         new_val=summary, actor="scheduler", path=ACTIVITY_FILE)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            err = str(res.get("error") or "unknown")[:200]
+            _set_reply_sync_state(running=False, next_run_at=nxt, last_run_at=started,
+                                  last_ok=False, last_error=err, last_summary="自动同步失败：%s" % err[:60])
+            try:
+                wb_activity.log_activity("reply", 0, "auto_sync_failed", company="", field="error",
+                                         new_val=err, actor="scheduler", path=ACTIVITY_FILE)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+    finally:
+        _set_reply_sync_state(running=False)
+        _REPLY_SYNC_MUTEX.release()
+
+
+def _reply_sync_loop(stop_event, minute=None):
+    """守护线程主循环：stop_event.wait(到下一个 :minute 的秒数)，收到停止信号立即退出。"""
+    minute = REPLY_SYNC_MINUTE if minute is None else int(minute)
+    while not stop_event.is_set():
+        nxt, wait_s = next_reply_sync_run(minute=minute)
+        _set_reply_sync_state(enabled=True, minute=minute, next_run_at=nxt.strftime("%Y-%m-%d %H:%M"))
+        if stop_event.wait(wait_s):
+            break
+        try:
+            _reply_sync_tick()
+        except Exception as e:  # noqa: BLE001  # 单轮异常绝不杀线程
+            _set_reply_sync_state(running=False, last_ok=False,
+                                  last_error="%s: %s" % (type(e).__name__, e))
+
+
+@contextlib.asynccontextmanager
+async def _app_lifespan(_app):
+    """FastAPI lifespan：仅在显式开启（JIANBING_REPLY_AUTO_SYNC=1）时启动后台同步守护线程。"""
+    stop_event = threading.Event()
+    thread = None
+    if reply_auto_sync_enabled():
+        thread = threading.Thread(target=_reply_sync_loop, args=(stop_event,),
+                                  name="reply-auto-sync", daemon=True)
+        thread.start()
+    else:
+        _set_reply_sync_state(enabled=False, running=False)
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if thread is not None:
+            thread.join(timeout=5.0)
+        _set_reply_sync_state(enabled=False, running=False, next_run_at=None)
+
+
+app = FastAPI(title="尖兵外贸获客工作台", version="1.0.0", lifespan=_app_lifespan)
 
 
 class MtimeConflict(RuntimeError):
@@ -1169,6 +1297,15 @@ def _ensure_reply_sync(con):
 
 @app.post("/api/drafts/sync-sent")
 def api_sync_sent():
+    if not _REPLY_SYNC_MUTEX.acquire(blocking=False):
+        raise HTTPException(409, detail="已有同步在运行（后台自动同步或另一次手动同步），请稍后重试")
+    try:
+        return _api_sync_sent_body()
+    finally:
+        _REPLY_SYNC_MUTEX.release()
+
+
+def _api_sync_sent_body():
     con = get_conn(DB)
     output = io.StringIO()
     try:
@@ -1217,6 +1354,15 @@ def _reply_dict(r):
 
 @app.post("/api/replies/sync")
 def api_replies_sync():
+    if not _REPLY_SYNC_MUTEX.acquire(blocking=False):
+        raise HTTPException(409, detail="已有同步在运行（后台自动同步或另一次手动同步），请稍后重试")
+    try:
+        return _api_replies_sync_body()
+    finally:
+        _REPLY_SYNC_MUTEX.release()
+
+
+def _api_replies_sync_body():
     """先 sync_sent(days=30) 回填 sent_message_id，再 reply_sync 只读扫 INBOX + 垃圾箱。"""
     con = get_conn(DB)
     output = io.StringIO()
@@ -1300,7 +1446,8 @@ def api_replies(status: str = "pending", event_type: Optional[str] = None, limit
             counts[key] = con.execute("SELECT COUNT(*) FROM reply_events WHERE " + q).fetchone()[0]
     finally:
         con.close()
-    return {"total": len(rows), "counts": counts, "items": [_reply_dict(r) for r in rows]}
+    return {"total": len(rows), "counts": counts, "items": [_reply_dict(r) for r in rows],
+            "scheduler": reply_scheduler_status()}
 
 
 @app.post("/api/replies/{reply_id}/confirm")

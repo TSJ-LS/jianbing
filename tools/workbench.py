@@ -4,11 +4,16 @@
 启动时先做只读体检（DB 存在 / WAL / 只读查询 / feedback 列 / DeepSeek Key 尾号），
 若 feedback 缺列则按计划先 backup() 再做一次性迁移；然后打印本机访问地址并启动。
 
+内置后台只读同步（每小时第 35 分跑 sync_sent(30) → reply_sync）默认开启；
+--no-auto-sync 可关闭（多 worker 部署或改用外部 cron 跑 tools/reply_sync_cron.py 时）。
+
 用法：
-    python tools/workbench.py                # 127.0.0.1:8787
+    python tools/workbench.py                # 127.0.0.1:8787（自动同步开启）
     python tools/workbench.py --port 8788
+    python tools/workbench.py --no-auto-sync # 关闭后台自动同步
 """
 import argparse
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -121,9 +126,13 @@ def startup_health():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="尖兵外贸获客工作台 v1（仅监听 127.0.0.1，无 0.0.0.0 选项）")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口（默认 8787；仅绑定 127.0.0.1）")
+    ap.add_argument("--no-auto-sync", action="store_true",
+                    help="关闭内置后台回信/退信自动同步（默认开启；多 worker 或外部 cron 时使用）")
     a = ap.parse_args(argv)
     if not (1 <= a.port <= 65535):
         ap.error("--port 必须在 1–65535 之间")
+    # 必须在 import workbench.app 前显式写入：模块默认关闭（防 TestClient / 普通 import 触发真实 IMAP）
+    os.environ["JIANBING_REPLY_AUTO_SYNC"] = "0" if a.no_auto_sync else "1"
 
     print("=" * 60)
     print("尖兵外贸获客工作台 · v1 本地单操作员工位")
@@ -144,6 +153,13 @@ def main(argv=None):
     if not ok:
         print("\n❌ 启动前体检未通过，已中止。")
         return 1
+    from workbench.app import REPLY_SYNC_MINUTE, next_reply_sync_run
+    if a.no_auto_sync:
+        print("  ⏸ 自动同步回信 / 退信：已关闭（--no-auto-sync；可用外部定时跑 tools/reply_sync_cron.py）")
+    else:
+        _nxt, _wait = next_reply_sync_run()
+        print("  ✅ 自动同步回信 / 退信：已开启（每小时 :%02d，下次 %s；--no-auto-sync 可关闭）"
+              % (REPLY_SYNC_MINUTE, _nxt.strftime("%H:%M")))
     print("\n  访问地址：http://%s:%d/" % (HOST, a.port))
     print("  监听：%s:%d（不提供 0.0.0.0；无鉴权，仅本机可访问）" % (HOST, a.port))
     print("  v1 只推草稿箱、不代发；写操作请避开 07:00 / 08:15 / 13:00 定时任务窗口")
