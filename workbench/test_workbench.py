@@ -4187,23 +4187,25 @@ def test_v34_prompt_and_qa_warnings():
     check("Prompt payload：recipient_name 为空（salutation_mode 非 team）同样 force_team + Hi Vstone team,",
           p2["salutation"]["force_team"] is True
           and p2["salutation"]["required_greeting"] == "Hi Vstone team,", str(p2.get("salutation")))
-    # qa_warnings：真实 B 线函数不存在时返回 []；patch 存在时透传（QA + ai-rewrite）
-    check("当前 outreach_push 尚未合入 qa_warnings（软兼容 getattr 缺失 → []）",
-          getattr(outreach_push, "qa_warnings", None) is None)
+    # qa_warnings：B 线已合入；再分别模拟缺失（getattr→None）与存在透传（QA + ai-rewrite）
+    check("outreach_push.qa_warnings 已合入且 callable（B 线 v3.4）",
+          callable(getattr(outreach_push, "qa_warnings", None)))
     with tempfile.TemporaryDirectory(prefix="wb_v34_api_", ignore_cleanup_errors=True) as tmp:
         with api_env(tmp) as (dst, out, tools, envfile):
             valid = valid_response(840)
-            with TestClient(wbapp.app) as client:
+            with patch.object(outreach_push, "qa_warnings", None, create=True), \
+                    TestClient(wbapp.app) as client:
                 r0 = client.post("/api/drafts/583/qa", json=valid)
                 d0 = r0.json()
                 check("qa（qa_warnings 缺失）：返回 warnings=[]，passed 逻辑不受影响",
                       r0.status_code == 200 and d0.get("warnings") == [] and d0.get("passed") is True, str(d0)[:180])
-                with patch.object(llm_client, "chat_json", return_value=valid_response(840)), \
-                        TestClient(wbapp.app) as client:
-                    ra0 = client.post("/api/drafts/583/ai-rewrite", json={"instruction": ""})
-                    da0 = ra0.json()
-                check("ai-rewrite（qa_warnings 缺失）：返回 warnings=[]",
-                      ra0.status_code == 200 and da0.get("warnings") == [], str(da0)[:160])
+            with patch.object(outreach_push, "qa_warnings", None, create=True), \
+                    patch.object(llm_client, "chat_json", return_value=valid_response(840)), \
+                    TestClient(wbapp.app) as client:
+                ra0 = client.post("/api/drafts/583/ai-rewrite", json={"instruction": ""})
+                da0 = ra0.json()
+            check("ai-rewrite（qa_warnings 缺失）：返回 warnings=[]",
+                  ra0.status_code == 200 and da0.get("warnings") == [], str(da0)[:160])
 
             seen = {}
 
