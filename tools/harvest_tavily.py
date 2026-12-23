@@ -23,6 +23,8 @@ import urllib.request
 from datetime import date
 from pathlib import Path
 
+from doms import clean_brand_name
+
 ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "02-线索" / "leads.db"
 CFG = ROOT / "tools" / "sources.json"
@@ -290,7 +292,7 @@ def main():
                      bio,stars,status,found_on,fetched,emails,servo_hits,
                      contact_url,tree_node_id,bucket,root_domain)
                     VALUES ('tavily',?,'',?,?,?,'','','',?,0,'new',?,0,'',0,?,?, 'unknown',?)""",
-                            (d, d.split(".")[0].capitalize(), d, "https://" + d,
+                            (d, clean_brand_name(d, root_domain(d)), d, "https://" + d,
                              f"queue:{t['tree_node_id']}", date.today().isoformat(),
                              v["urls"][0], t["tree_node_id"], root_domain(d)))
                 if cur.rowcount and cur.lastrowid:

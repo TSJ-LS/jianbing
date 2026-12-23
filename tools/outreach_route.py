@@ -100,6 +100,17 @@ def is_generic_email(email):
     return bool(ROLE_LOCAL.match(local)) or dom in FREEMAIL
 
 
+def salutation_for(mail, orig_name=""):
+    """v3.4：通用箱一律 team 称呼，原联系人留 known_dm_name；个人直邮才用 person。"""
+    generic = is_generic_email(mail)
+    orig = (orig_name or "").strip()
+    return {
+        "salutation_mode": "team" if generic else "person",
+        "recipient_name": "" if generic else orig,
+        "known_dm_name": orig if generic else "",
+    }
+
+
 def route_one(bucket, position, company_size):
     """返回 (route_persona, reason)。bucket 未定性（unknown/空）直接报错，不再默认终端。"""
     bucket = (bucket or "").strip()
@@ -434,6 +445,19 @@ def suggest_skus(row, persona, products):
         if wp:
             return [_sku_summary(p) for p in wp[:3]]
 
+    # 3b) 专业终端（v3.4）：广电/云台/影视/机器人/机电——默认先推中高扭矩，不落 $6 入门款
+    _bucket = ""
+    try:
+        _bucket = (row["bucket"] or "").strip()
+    except Exception:
+        _bucket = (row.get("bucket") or "").strip() if isinstance(row, dict) else ""
+    if _bucket == "terminal" and re.search(
+            r"ptz|broadcast|cinema|gimbal|camera\s*head|pan[- ]?tilt|robotics|mechatronics|云台|广电|影视",
+            text, re.I):
+        picked = ordered(["DS-S020", "DS-S015M", "DS-S014M"])
+        if picked:
+            return [_sku_summary(p) for p in picked[:3]]
+
     # 4) 常规分层：低/中/中高（2–3 款）
     return [_sku_summary(p) for p in ordered(["DS-S014M", "DS-S015M", "DS-S020"])[:3]]
 
@@ -511,10 +535,14 @@ def build_todo(con, card_date):
         review_note = ("通过（%s，审核留意）" % "/".join(misses)) if misses else "通过"
 
         country = (it["card_country"] or r["location"] or "").strip()
+        _orig_name = (r["hunter_name"] or r["f_contact"] or "").strip()
+        _sal = salutation_for(mail, _orig_name)
         drafts.append({
             "candidate_id": r["id"], "company": r["name"],
             "root_domain": r["root_domain"] or "", "recipient_email": mail,
-            "recipient_name": (r["hunter_name"] or r["f_contact"] or "").strip(),
+            "recipient_name": _sal["recipient_name"],
+            "known_dm_name": _sal["known_dm_name"],
+            "salutation_mode": _sal["salutation_mode"],
             "recipient_title": pos, "company_size": size,
             "country": country, "bucket": r["bucket"] or "",
             "priority": it["prio"],

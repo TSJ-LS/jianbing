@@ -304,6 +304,25 @@ def qa_check(subject, body, persona="", today=None, country="", require_private_
     return err
 
 
+_QA_WARNING_PATTERNS = (
+    (r"not a (?:\d+\s*g\s+)?drop-in", "not a drop-in"),
+    (r"not a direct replacement", "not a direct replacement"),
+    (r"doesn'?t fit", "doesn't fit"),
+    (r"won'?t fit", "won't fit"),
+    (r"not compatible with", "not compatible with"),
+)
+
+
+def qa_warnings(subject, body):
+    """v3.4：独立软提醒（不改变 qa_check 签名/通过逻辑）。命中错配自我否定措辞返回列表。"""
+    text = "%s\n%s" % (subject or "", body or "")
+    out = []
+    for pat, label in _QA_WARNING_PATTERNS:
+        if re.search(pat, text, re.I):
+            out.append("疑似型号错配：%s" % label)
+    return out
+
+
 # ─────────────────────────── 数据库 ───────────────────────────
 def ensure_schema(con):
     con.executescript("""
@@ -390,6 +409,10 @@ def write_sheet(card_path, rows):
                                        horizontal="center" if col in (1, 5, 8, 9) else "left")
             if col == 7:
                 cell.font = Font(size=9)
+        if r.get("qa_warning"):
+            c8 = ws.cell(row=row, column=8)
+            c8.fill = PatternFill("solid", fgColor="FFF2CC")
+            c8.font = Font(size=10, bold=True, color="9C6500")
     wb.save(card_path)
 
 
@@ -574,6 +597,7 @@ def push_all(con, env, todo_date, drafts_json, dry_run=False):
                         sku_price_tag=d.get("sku_price_tag") or "",
                         context_text=_ctx_text)
         errs = list(errs) + sim_err.get(cid, []) + hook_err.get(cid, []) + sku_err.get(cid, [])
+        _warns = qa_warnings(d["subject"], d["body"]) if not errs else []
         rec = {**d, "candidate_id": cid, "route_persona": t["route_persona"],
                "angle": t.get("angle") or d.get("angle")}
         rec["qa_errors"] = errs
@@ -604,10 +628,14 @@ def push_all(con, env, todo_date, drafts_json, dry_run=False):
             else:
                 status = "推送失败 typ=%s" % typ
 
+        _qa_status = status if errs else (t.get("review_note") or "通过")
+        if not errs and _warns:
+            _qa_status = ("通过（疑似型号错配，人工复核）" if _qa_status == "通过"
+                          else "%s；疑似型号错配，人工复核" % _qa_status)
         rows.append(dict(company=t["company"], email=d["recipient_email"],
                          recipient_name=t.get("recipient_name") or "",
                          persona_label=t["route_label"], subject=d["subject"], body=d["body"],
-                         qa_status=status if errs else (t.get("review_note") or "通过"),
+                         qa_status=_qa_status, qa_warning=bool(_warns),
                          draft_status=status, attr_tags=attr_tags_of(d)))
 
     for m in todo.get("blocked", []):

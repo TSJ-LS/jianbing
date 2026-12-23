@@ -25,6 +25,7 @@ from pathlib import Path
 
 from openpyxl import Workbook
 from risk_guard import risk_hits
+from doms import clean_brand_name, BRAND_SUBDOMAIN_PREFIXES
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -72,6 +73,14 @@ def clean(t):
     t = re.sub("&quot;", chr(34), t)
     t = re.sub(chr(92)+"s+", " ", t)
     return t.strip()
+
+
+def display_name(r):
+    """展示公司名：DB name 为纯子域脏词时用 clean_brand_name 回退；正常公司名不覆盖。"""
+    nm = clean(field(r, "name"))
+    if nm and nm.strip().lower() not in BRAND_SUBDOMAIN_PREFIXES:
+        return nm
+    return clean_brand_name(field(r, "domain"), field(r, "root_domain")) or nm
 
 
 def country_of(loc, dom):
@@ -648,7 +657,7 @@ def build(con, rows, out_path, forms=None, card_date=None):
         if not site.startswith("http"):
             site = "https://" + site
         ws.append([
-            i, priority_of(r), clean(r["name"]), country_of(r["location"], r["domain"]),
+            i, priority_of(r), display_name(r), country_of(r["location"], r["domain"]),
             site, (field(r, "company_size") or "未知") + (
                 " 人" if (field(r, "company_size") or "").replace("-", "").isdigit() else ""),
             email_cell(r),
@@ -694,7 +703,7 @@ def build(con, rows, out_path, forms=None, card_date=None):
             link_url = form_url.split("（")[0]
             if not is_form:
                 form_url = form_url + "（未找到独立联系页，走首页表单或领英）"
-            kw = clean(r["name"]).replace(" ", "%20")
+            kw = display_name(r).replace(" ", "%20")
             li_url = (f"https://www.linkedin.com/search/results/people/?keywords={kw}")
             if (r["bucket"] or "") == "channel_parked" and (r["verified_email"] or ""):
                 em = r["verified_email"].strip()
@@ -717,7 +726,7 @@ def build(con, rows, out_path, forms=None, card_date=None):
                 else:
                     form_url = form_url + "（该域 catch-all 且无公开地址，优先表单）"
             ws2.append([
-                i, clean(r["name"]), country_of(r["location"], r["domain"]), site,
+                i, display_name(r), country_of(r["location"], r["domain"]), site,
                 field(r, "f_what") or what_they_do(r),
                 field(r, "f_supplier") or (r["suppliers"] or "—"),
                 form_url, li_url,
@@ -795,7 +804,7 @@ def main():
         print("⛔ 出卡拦截：以下候选已背调+验活，但 bucket 未定性或 location 为空（先定性再出卡）：")
         for _r in _gate:
             print("   #%s %-26s bucket=%-14s location=%s" % (
-                _r["id"], clean(_r["name"] if _r["name"] else "")[:24],
+                _r["id"], display_name(_r)[:24],
                 _r["bucket"] or "空", _r["location"] or "空"))
         con.close()
         return 2
@@ -841,15 +850,15 @@ def main():
         if ca_seats:
             print(f"catch_all 单日 {len(ca_seats)}/{ca_cap} 席：")
             for _ca in ca_seats:
-                print(f"  #{_ca['id']} {clean(_ca['name'])}（{_ca['domain']}）")
+                print(f"  #{_ca['id']} {display_name(_ca)}（{_ca['domain']}）")
         else:
             print(f"catch_all 单日上限 {ca_cap} 席：无")
         print(f"主表提货 {len(main_rows)} 条 = 终端 {len(picked_t)} + 渠道 {len(picked_c)}")
         for r in picked_t:
-            print(f"  [终端]{priority_of(r)} {clean(r['name'])[:26]:<28}"
+            print(f"  [终端]{priority_of(r)} {display_name(r)[:26]:<28}"
                   f"{(r['domain'] or '')[:22]:<24}{field(r,'verified_email') or ''}")
         for r in picked_c:
-            print(f"  [渠道]{priority_of(r)} {clean(r['name'])[:26]:<28}"
+            print(f"  [渠道]{priority_of(r)} {display_name(r)[:26]:<28}"
                   f"{(r['domain'] or '')[:22]:<24}{field(r,'verified_email') or ''}")
         left = (len(term_pool) - len(picked_t)) + (len(chan_pool) - len(picked_c))
         print(f"留库安全垫：{left} 条（次日优先）")
@@ -871,12 +880,12 @@ def main():
     print(f"生成 {out.name}")
     print(f"  主表（有邮箱，可直发）{len(rows)} 条")
     for r in rows:
-        print(f"    {priority_of(r)}  {clean(r['name'])[:24]:<26}{(r['domain'] or ''):<22}"
+        print(f"    {priority_of(r)}  {display_name(r)[:24]:<26}{(r['domain'] or ''):<22}"
               f"{clean(field(r, 'verified_email') or r['emails'])[:30]}")
     if forms:
         print(f"  附表（通配域公开地址 / 仅表单）{len(forms)} 条")
         for r in forms:
-            print(f"    ·   {clean(r['name'])[:24]:<26}{(r['domain'] or ''):<22}舵机词{r['servo_hits']}")
+            print(f"    ·   {display_name(r)[:24]:<26}{(r['domain'] or ''):<22}舵机词{r['servo_hits']}")
 
     total = len(rows) + len(forms)
     short = max(0, cap - total)

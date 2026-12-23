@@ -41,6 +41,7 @@ DB = ROOT / "02-线索" / "leads.db"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harvest_tavily as ht          # noqa: E402  （keys() 三把 key 轮换）
 from country_norm import is_banned_location  # noqa: E402
+from doms import BRAND_SUBDOMAIN_PREFIXES  # noqa: E402
 
 EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
 BAD = re.compile(r"(\.png|\.jpg|\.jpeg|\.gif|\.webp|\.svg|example\.|sentry|wixpress|"
@@ -99,6 +100,62 @@ def fetch(url, timeout=15):
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "ignore")
+
+
+# ── v3.4：应用商店 / 开源合规页公开旁证（Tavily 1 条聚合查询）──────────────
+REGISTRY_SITE_FILTER = "(site:play.google.com OR site:apps.apple.com OR site:github.com OR site:pypi.org)"
+
+
+def _registry_base(dom):
+    """公司域名主体：去掉 docs./shop./www. 等纯子域前缀（docs.phospho.ai → phospho.ai）。"""
+    d = str(dom or "").strip().lower()
+    for pre in ("https://", "http://"):
+        if d.startswith(pre):
+            d = d[len(pre):]
+    d = d.strip("/").rstrip(".")
+    labels = [x for x in d.split(".") if x]
+    while len(labels) > 1 and labels[0] in BRAND_SUBDOMAIN_PREFIXES:
+        labels.pop(0)
+    return ".".join(labels)
+
+
+def extract_registry_emails(text, dom):
+    """从公开页片段提取同域非通用个人邮箱（过 BAD + 欧洲通用前缀 GENERIC_LOCAL）。"""
+    base = _registry_base(dom)
+    if not base:
+        return []
+    out = []
+    for em in EMAIL.findall(text or ""):
+        em_l = em.strip().lower()
+        if BAD.search(em_l) or "@" not in em_l:
+            continue
+        local, _, edom = em_l.partition("@")
+        local = local.split("+")[0]
+        if not local or local in GENERIC_LOCAL:
+            continue
+        if not (edom == base or edom.endswith("." + base) or base.endswith("." + edom)):
+            continue
+        if em_l not in out:
+            out.append(em_l)
+    return out
+
+
+def hunt_registry_emails(dom, keys):
+    """聚合查 app store / GitHub / PyPI 公开页；命中同域非通用邮返回带 source_proof 的 dict。"""
+    base = _registry_base(dom)
+    if not base or not keys:
+        return None
+    q = '("@{base}" OR "{base}") {sites}'.format(base=base, sites=REGISTRY_SITE_FILTER)
+    try:
+        txt = tv_rot(q, keys, n=6)
+    except Exception:                  # noqa: BLE001
+        return None
+    found = extract_registry_emails(txt, base)
+    if not found:
+        return None
+    em = found[0]
+    return {"email": em, "emails": [em], "name": "", "title": "",
+            "source": "app_store_registry", "source_proof": "app_store_registry"}
 
 
 def text_of(html):
@@ -333,9 +390,43 @@ def extract_dm_from_text(text, company="", strict_company=False):
     return pick
 
 
+_GITHUB_LINK_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.I)
+
+
+def _extract_github_repo(row):
+    """repo 字段优先；其次 contact_url / f_what / bio 里的 github.com/<org>/<repo> 链接。"""
+    try:
+        repo = (row["repo"] or "").strip()
+    except Exception:
+        repo = (row.get("repo") or "").strip() if isinstance(row, dict) else ""
+    if not repo:
+        for k in ("contact_url", "f_what", "bio"):
+            try:
+                v = str(row[k] or "")
+            except Exception:
+                v = str(row.get(k) or "") if isinstance(row, dict) else ""
+            m = _GITHUB_LINK_RE.search(v)
+            if m:
+                repo = m.group(1)
+                break
+    repo = re.sub(r"\.git$", "", (repo or "").strip().strip("/"))
+    return repo
+
+
 def github_dm(row):
-    """source='github'：看公开 commit 作者里有没有同域邮箱"""
-    repo = (row["repo"] or "").strip()
+    """公开 commit 作者同域邮箱：不限 source='github'；仅高优非鬼屋终端有 GitHub 链接才查。"""
+    try:
+        _bucket = (row["bucket"] or "").strip()
+    except Exception:
+        _bucket = (row.get("bucket") or "").strip() if isinstance(row, dict) else ""
+    if _bucket and _bucket != "terminal":
+        return None
+    try:
+        if _is_animatronics_row(row):
+            return None
+    except Exception:
+        pass
+    repo = _extract_github_repo(row)
     dom = (row["domain"] or "").strip().lower()
     if not repo or not dom:
         return None
@@ -421,8 +512,11 @@ def infer_dm_one(row, keys):
         dm = french_company_dm(dom, co)
         if dm:
             return dm
-    if (row["source"] or "") == "github":
-        dm = github_dm(row)
+    dm = github_dm(row)
+    if dm:
+        return dm
+    if _needs_registry_hunt(row):
+        dm = hunt_registry_emails(dom, keys)
         if dm:
             return dm
     best = None
@@ -451,6 +545,70 @@ def infer_dm_one(row, keys):
     if dm:
         return dm
     return None
+
+
+def _row_val(row, key, default=""):
+    try:
+        return row[key] or default
+    except Exception:
+        return (row.get(key) or default) if isinstance(row, dict) else default
+
+
+def _has_personal_direct(row):
+    addrs = []
+    for k in ("verified_email", "hunter_email"):
+        v = str(_row_val(row, k) or "").strip()
+        if v:
+            addrs.append(v)
+    for e in str(_row_val(row, "emails") or "").split(","):
+        if e.strip():
+            addrs.append(e.strip())
+    for e in addrs:
+        local = e.split("@")[0].strip().lower().split("+")[0]
+        if local and local not in GENERIC_LOCAL:
+            return True
+    return False
+
+
+def _needs_registry_hunt(row):
+    """v3.4：非鬼屋 terminal + 无个人直邮（只有通用箱/纯表单/catch_all）才值得 1 条聚合旁证。"""
+    if str(_row_val(row, "bucket")).strip() != "terminal":
+        return False
+    if str(_row_val(row, "status")).strip() in ("rejected", "parked_qdd", "delivered"):
+        return False
+    if str(_row_val(row, "sent_on")).strip() or str(_row_val(row, "delivered_on")).strip():
+        return False
+    if not str(_row_val(row, "domain")).strip():
+        return False
+    try:
+        if _is_animatronics_row(row):
+            return False
+    except Exception:
+        pass
+    vs = str(_row_val(row, "verify_status")).strip().lower()
+    if vs in ("catch_all", "catch_all_domain"):
+        return True
+    return not _has_personal_direct(row)
+
+
+def select_registry_targets(con, limit=20):
+    rows = con.execute("""
+        SELECT * FROM candidates
+        WHERE bucket='terminal' AND status NOT IN ('rejected','parked_qdd','delivered')
+          AND COALESCE(f_what,'')<>'' AND TRIM(COALESCE(location,''))<>''
+          AND COALESCE(domain,'')<>''
+          AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
+          AND COALESCE(inferred_dm,'')=''
+        ORDER BY COALESCE(servo_hits,0) DESC, id
+    """).fetchall()
+    out = []
+    for r in rows:
+        loc = _row_val(r, "location")
+        if is_banned_location(loc) or _is_animatronics_row(r):
+            continue
+        if _needs_registry_hunt(r):
+            out.append(r)
+    return out[:limit] if limit else out
 
 
 def select_pool(con, limit=20):
@@ -601,6 +759,12 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
     ensure_inferred_col(con)
     keys = load_keys()
     rows = select_infer_targets(con, upgrade=upgrade)
+    if not upgrade:
+        _seen_ids = {r["id"] for r in rows}
+        for _rr in select_registry_targets(con, limit=limit or 0):
+            if _rr["id"] not in _seen_ids:
+                rows.append(_rr)
+                _seen_ids.add(_rr["id"])
     if domains:
         ds = {d.lower().replace("www.", "") for d in domains}
         rows = [r for r in rows if any(
@@ -629,6 +793,7 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
         name, title = (dm.get("name") or "").strip(), (dm.get("title") or "").strip()
         dom = (r["domain"] or "").strip().lower()
         email = (dm.get("email") or "").strip().lower()
+        _is_registry = (dm.get("source") == "app_store_registry")
         if dm.get("source") in ("f_contact", "hunter_name"):
             cand_list = [x.strip().lower() for x in (dm.get("emails") or []) if x]
         else:
@@ -638,7 +803,7 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
                 # 已拿到真名 + 非 catch_all 优质终端（trigger 已保证）→ 允许最多 4 种常见格式
                 cand_list = guess_emails(name, dom, sample, r["company_size"],
                                          r["employees_count"], allow_multi=True)
-        if not name or not cand_list:
+        if not cand_list or (not name and not _is_registry):
             print(f"  · {r['name'][:24]:<26}{dom:<28}信息不全（name={name!r}）")
             continue
         hit += 1
@@ -646,8 +811,10 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
         payload = {"email": email, "emails": cand_list, "name": name, "title": title}
         if dm.get("source"):
             payload["source"] = dm["source"]
+        if dm.get("source_proof"):
+            payload["source_proof"] = dm["source_proof"]
         new_mails = merge_learned_emails(r["emails"], cand_list, dm.get("source"))
-        print(f"  ✅ {r['name'][:24]:<26}{dom:<28}{name} / {title or '—'} → {' | '.join(cand_list)}")
+        print(f"  ✅ {r['name'][:24]:<26}{dom:<28}{name or '(registry)'} / {title or '—'} → {' | '.join(cand_list)}")
         if not dry_run:
             con.execute("UPDATE candidates SET inferred_dm=?, emails=? WHERE id=?",
                         (json.dumps(payload, ensure_ascii=False),

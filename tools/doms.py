@@ -21,6 +21,41 @@ PUBLIC_HOSTS = {
 STRIP_PREFIXES = ("www.", "www2.", "www3.", "shop.", "store.", "en.", "de.",
                   "fr.", "it.", "es.", "jp.", "us.", "eu.")
 
+# 2026-12-23 v3.4：纯子域脏词（不能当公司展示名）；clean_brand_name 命中时回退 root 主体
+BRAND_SUBDOMAIN_PREFIXES = {
+    "docs", "shop", "store", "www", "en", "es", "de", "fr", "uk", "us",
+    "eu", "blog", "app", "portal", "support", "help", "my", "edu",
+}
+
+
+def clean_brand_name(domain, root_dom=""):
+    """从域名推干净公司名：过滤无意义子域前缀，回退 root_domain 主体的首字母大写。
+    例：docs.phospho.ai / docs.phospho.ai -> Phospho；shop.acme.com -> Acme。
+    """
+    def _norm(x):
+        s = str(x or "").strip().lower()
+        for pre in ("https://", "http://"):
+            if s.startswith(pre):
+                s = s[len(pre):]
+        return s.strip("/").rstrip(".")
+
+    d = _norm(domain)
+    r = _norm(root_dom)
+    if not d and not r:
+        return ""
+    first = d.split(".")[0] if d else ""
+    if first and first not in BRAND_SUBDOMAIN_PREFIXES:
+        base = first
+    else:
+        base = ""
+        for label in (r or d).split("."):
+            if label and label not in BRAND_SUBDOMAIN_PREFIXES:
+                base = label
+                break
+        if not base:
+            base = first or (r.split(".")[0] if r else "")
+    return (base[:1].upper() + base[1:]) if base else ""
+
 
 def root_domain(host):
     """把任意 host/域名归一化成主域；返回 '' 表示无法判定（调用方跳过）。"""

@@ -1699,6 +1699,64 @@ def main():
           all(_sm29.map_status("safe", f"{_p}@acme.com") == ("valid", "role")
               and _or29.is_generic_email(f"{_p}@acme.com") for _p in _prefs29))
 
+    # ── [30] 2026-12-23 v3.4：通用箱称呼解耦 / 专业终端 SKU / qa_warnings / 公司名清洗 / registry 旁证 ──
+    print()
+    print("[30] v3.4：salutation_mode / 专业终端 SKU / qa_warnings / clean_brand_name / registry")
+    import outreach_route as _or30
+    import outreach_push as _op30
+    import email_hunt as _eh30
+    import doms as _doms30
+    _sal30 = _or30.salutation_for("contact@acme-robotics.com", "Simon")
+    _sal30p = _or30.salutation_for("simon@acme-robotics.com", "Simon")
+    check("v3.4: 通用箱 salutation_mode=team + recipient_name='' + known_dm_name",
+          _sal30 == {"salutation_mode": "team", "recipient_name": "", "known_dm_name": "Simon"}
+          and _sal30p == {"salutation_mode": "person", "recipient_name": "Simon", "known_dm_name": ""},
+          str(_sal30) + " | " + str(_sal30p))
+
+    _prods30 = _or30.load_products()
+    _sku30 = _or30.suggest_skus(
+        {"bucket": "terminal", "f_what": "broadcast PTZ cinema camera head and gimbal systems"},
+        "mfr_pragmatic", _prods30)
+    _sku30_ids = [x["id"] for x in _sku30]
+    check("v3.4: 广电/云台终端默认先推 DS-S020（再 DS-S015M / DS-S014M）",
+          _sku30_ids == ["DS-S020", "DS-S015M", "DS-S014M"], str(_sku30_ids))
+
+    _warn30 = _op30.qa_warnings(
+        "Servo options", "Our 52 g unit is not a 20 g drop-in for the mount; not a direct replacement either.")
+    check("v3.4: qa_warnings 命中错配自述，且 qa_check 原通过逻辑不受影响",
+          bool(_warn30) and any("型号错配" in w for w in _warn30)
+          and _op30.qa_check("Servo options", _good, "mfr_eng", _today, "美国") == [],
+          str(_warn30))
+
+    _nm30 = _doms30.clean_brand_name("docs.phospho.ai", "docs.phospho.ai")
+    check("v3.4: clean_brand_name(docs.phospho.ai) → Phospho",
+          _nm30 == "Phospho" and _doms30.clean_brand_name("docs.phospho.ai", "phospho.ai") == "Phospho",
+          str(_nm30))
+
+    _orig_tv30 = _eh30.tv_rot
+    _seen_q30 = []
+    def _fake_tv30(q, keys, n=6):
+        _seen_q30.append(q)
+        return ("Google Play listing: sales@acme-robot.com (store), "
+                "Alice <alice@acme-robot.com>, bob@other-vendor.com, noreply@acme-robot.com")
+    try:
+        _eh30.tv_rot = _fake_tv30
+        _reg30 = _eh30.hunt_registry_emails("www.acme-robot.com", ["k"])
+    finally:
+        _eh30.tv_rot = _orig_tv30
+    check("v3.4: registry 旁证提取同域个人邮并过滤通用/异域/BAD 邮箱",
+          bool(_reg30) and _reg30.get("email") == "alice@acme-robot.com"
+          and _reg30.get("source_proof") == "app_store_registry"
+          and _reg30.get("emails") == ["alice@acme-robot.com"]
+          and _seen_q30 and "site:play.google.com" in _seen_q30[0],
+          str(_reg30) + " | " + str(_seen_q30)[:120])
+    _gh_repo30 = _eh30._extract_github_repo(
+        {"contact_url": "https://github.com/acme-robotics/robot-arm/issues"})
+    _gh_none30 = _eh30._extract_github_repo({"contact_url": "https://example.com/about"})
+    check("v3.4: github_dm 可从 contact_url/f_what/bio 提取 repo，无链接返回空",
+          _gh_repo30 == "acme-robotics/robot-arm" and _gh_none30 == "",
+          f"{_gh_repo30!r}/{_gh_none30!r}")
+
     return 1 if FAILED else 0
 
 
