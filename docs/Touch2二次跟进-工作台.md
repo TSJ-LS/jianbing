@@ -99,7 +99,7 @@ Touch 2 子视图操作步骤：
 
 ## 8. 回归与验收
 
-- `python workbench/test_workbench.py` → **665 通过 / 0 失败**（v3.4.1 + v4.0-Shadow P1/P2 后；v3.2 阶段 2：tree-graph 三层 / 状态 / 漏斗 / 查询词 / 活水预留 / sandbox·pending_approval 注入、overview 5 计数、Touch 2 前端静态 DOM、qa 覆盖态 `persisted=false`、API 路由 31 条；审查修复 `[M9]` 18 条：首封无 Re: 不命中 followup、父子同 Message-ID 拒写、多 parent 按 `imap_pushed_on <= sent_day` 消歧、`bucket='hard_reject'` 仍被拦、小写新 SKU 拦且 `low-cost` 不误伤、`precheck_push` 拦 OOO 顺延与 30 天超窗、`ensure_touch2_migration` 缺列补修、前端 4 项静态）
+- `python workbench/test_workbench.py` → **697 通过 / 0 失败**（v3.4.1 + v4.0-Shadow P1/P2/P3 + 审查修复后；v3.2 阶段 2：tree-graph 三层 / 状态 / 漏斗 / 查询词 / 活水预留 / sandbox·pending_approval 注入、overview 5 计数、Touch 2 前端静态 DOM、qa 覆盖态 `persisted=false`、API 路由 31 条；审查修复 `[M9]` 18 条：首封无 Re: 不命中 followup、父子同 Message-ID 拒写、多 parent 按 `imap_pushed_on <= sent_day` 消歧、`bucket='hard_reject'` 仍被拦、小写新 SKU 拦且 `low-cost` 不误伤、`precheck_push` 拦 OOO 顺延与 30 天超窗、`ensure_touch2_migration` 缺列补修、前端 4 项静态）
 - `node --check`（内联 JS）0 报错；`python tools/test_invariants.py` 411 ✅；`python tools/health_check.py` ✅
 - 8788 端到端冒烟（临时库快照 + 真实前后端）：5 页 console 0 报错；首封审稿列表 / 编辑区 / QA 灯零回归；Touch 2 冷却中 32 + 拦截 1 + 首封摘要；图谱 33 叶 + ptz 溯源抽屉（漏斗 / 11 条查询词 / 活水空态）；线索池 6 列 + 25 行详情；反馈 112 行 + 归因统计。
 

@@ -1,6 +1,6 @@
 # v4.0-Shadow 双轨实时获客与动态种树执行计划
 
-> **文档状态**：实施中（Phase 1 / Phase 2 已完成，待启动 Phase 3）
+> **文档状态**：实施中（Phase 1 / Phase 2 / Phase 3 已完成并通过审查修复，待启动 Phase 4）
 > **制定日期**：2026-12-23  
 > **核心目标**：在不影响现有 Hermes 定时任务稳定产出的前提下，通过物理隔离的「影子轨（Shadow Mode）」跑通**动态种新树 + 外部情报雷达 + 本地实时 Worker**，达标后再平滑切出卡并解耦 Hermes 定时。
 
@@ -34,7 +34,7 @@
   - `tools/enrich_candidates.py`、`classify.py`、`deep_probe.py`、`email_hunt.py`：统一新增 `--db` 支持，所有内部辅助连接接通传入库。
   - `tools/verify_api.py`：新增 `--db`、`--reserve-daily N`（底仓熔断）、`--daily-only`（与 `--allow-instant` 互斥）。
   - 同步更新 `README.md`、`docs/变更记录-2026-12-15.md`、`00-方案/14-日更管线.md`。
-- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后累计 665）**
+- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后累计 697）**
   - `tools/living_water.py`：修复引号单边截断 Bug，改为成对包裹且内部平衡时才剥离外层引号。
   - `workbench/shadow_db.py`：实现 `init_shadow_db()` 幂等建表（7 张兼容基础表 + `tree_nodes` / `intel_signals` / `shadow_jobs` 3 张核心表），已初始化 `02-线索/shadow_leads.db`（同步 3 树干 + 33 叶子 = 36 个基线节点）；封装 `get_main_ro_conn()` 与 4 个只读汲取函数。
 
@@ -66,9 +66,17 @@
 
 ---
 
-### Phase 3：外部情报雷达 + 本地实时 Worker（待启动 ⏳ · A 线）
+### Phase 3：外部情报雷达 + 本地实时 Worker（已完成 ✅ · A 线，commit `2839a51`；审查修复 `186365b`）
 
-**目标**：打破“闭关锁国”，结合旧树经验与外部实事/政策/竞品断货自动出种树提案，并脱离 Hermes 定时实现事件驱动秒级执行。
+**落地结果（2026-12-23，commit `2839a51`；审查修复 `186365b`，workbench 697/0，invariants 411 ✅）**：
+
+- **树谱增强（`workbench/shadow_trees.py`）**：`create_branch` 支持 `parent_id` 指向已有 `branch/sub_branch/leaf` → 3–4 层递归 `sub_branch`（`industry/animatronics/de-sfx → .../sound`）；`build_forest` 按 `parent_id` 递归组装并向上汇总（保留 `direct_metrics` + `aggregate_metrics` / `metrics_with_children` / `funnel_with_children`）；`prune_type=pruned_query`（仅失败词入 `lexical_avoid_queries` 词法避坑，不封杀赛道）/ `pruned_niche`（赛道避坑，Prompt 规避）；`evaluate_batch` 输出 `lone_star_buds`；新增 `graft_bud`（孤星芽嫁接 sandbox + 原赢家种子）、`wake_node`（休眠枝唤醒回 sandbox + 审计）。
+- **外部情报雷达（`tools/intel_radar.py`）**：4 路信号 `stock_out / policy / expo / winner_review`；Tavily 硬上限 4 次；按 `url` 或 `source_type+title` 去重；`dry_run` 不写库；`propose_from_signal` 支持 `new_tree / new_branch / wake_dormant`（原文链接、五问假设、最多 6 条去重词），仅落 `proposed + pending_approval`；已 proposed 信号 409 守卫在调 LLM 之前；信号状态更新与批次/节点/query 通过 `shadow_save_proposed_batch(..., before_commit=...)` 同一事务；外部内容进 Prompt 前清洗并包 `<untrusted_reference>`；Tavily/主库只读异常返回 `warnings` + `degraded`。
+- **本地实时 Worker（`workbench/shadow_worker.py`）**：`tools/workbench.py --no-shadow-worker` 开关；8787 lifespan 挂载 `shadow-worker` 守护线程；独立 `02-线索/.shadow_worker.lock` 串行消费 `shadow_jobs`（queued→running→done/failed，日志/耗时落 `log_text/result_json`，审计 `_shadow_activity.jsonl`）；`run_batch` 5 步强制 `--db shadow` + `harvest --exclude-db --batch-id` + 影子 DeepSeek 背调 ≤15 + `evaluate_batch`；`verify_surplus` 15:00–23:30 门禁 + 日额 ≤10 熔断 + `verify_api --phase a --daily-only --reserve-daily 10 --budget 12`；`radar_scan`（周一/四 10:30 或手动）；每日 15:30 幂等入队；`GET /api/shadow/status` 返回 Worker 运行态 + 队列数 + Reoon 3 key 日额与底仓线。
+- **工作台 API**：新增 `POST /api/shadow/trees/{node_id:path}/graft|wake`、`GET /api/shadow/radar/signals`、`POST /api/shadow/radar/scan`、`POST /api/shadow/radar/signals/{id}/propose`、`POST /api/shadow/batches/{id}/run`、`GET /api/shadow/jobs` / `{job_id}`、`POST /api/shadow/verify-surplus`、`GET /api/shadow/status`；`approve` 支持 `run_now`；`prune` 支持 `prune_type`；全部自动 `init_shadow_db()`，不调用 `daily_card` / `outreach_push` / 邮件。
+- **验收**：`[M23]` 20 条 + 审查修复回归 12 条（合计 32 条）→ workbench **697 通过 / 0 失败**；`[M23]` 覆盖递归子枝/漏斗汇总、剪枝分型+孤星芽+graft+wake、雷达 4 路去重与提案、Worker 传参、时段/日额门禁、生产指纹零改动；`test_invariants 411 ✅`、`health_check ✅`、`py_compile` OK。OCR 4 组审查 14 条（无 P0）已全部处理；commit `2839a51` + `186365b`；未 push、未重启 8787（留待 Phase 4 统一验收）。
+
+**原目标**：打破“闭关锁国”，结合旧树经验与外部实事/政策/竞品断货自动出种树提案，并脱离 Hermes 定时实现事件驱动秒级执行。
 
 1. **外部情报雷达（`tools/intel_radar.py`）**
    - 汇聚 4 路信号落入 `intel_signals`：
@@ -87,6 +95,8 @@
 ### Phase 4：工作台「影子实验室」视图 + 虚拟模拟卡 + 人工晋升通道（待启动 ⏳ · A 线）
 
 **目标**：可视化双循环全貌，支持人工验收虚拟模拟卡并将优质线索单向反哺主库。
+
+**Phase 4 开工前已具备的 A 线接口**：`GET /api/shadow/forest`（递归树谱/直属+汇总漏斗/健康分/主库基线）、`GET /api/shadow/batches` / `{id}`、`GET /api/shadow/radar/signals`（含 `raw` 解析）、`GET /api/shadow/jobs` / `{job_id}`（分段 `log_text`/`result_json`；`radar_scan` job 的 `result` 含 `warnings`/`degraded` 可直接透出状态栏）、`GET /api/shadow/status`（Worker 运行态 + 队列数 + Reoon 3 key 日额/底仓线）、`POST /api/shadow/...` 全套操作。Phase 4 仅新增前端视图与「晋升入主库」API/虚拟模拟卡，不改写既有契约。
 
 - **独立顶部入口「影子实验室（Shadow）」**：顶部醒目标注「影子试跑态 · 仅验证不出卡 · 主轨零影响」。
 - **4 个核心面板**：
