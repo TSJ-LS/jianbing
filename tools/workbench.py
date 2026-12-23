@@ -105,6 +105,30 @@ def ensure_touch2_migration():
         con.close()
 
 
+def ensure_living_water_migration():
+    """活水 v3.3 阶段 3 缺表/缺列（含 query_queue 3 列）时先 backup 再迁移（已就位返回 None）。"""
+    from workbench.db import LIVING_WATER_QUERY_COLUMNS
+    qq_need = {name for name, _ in LIVING_WATER_QUERY_COLUMNS}
+    try:
+        con = _ro_conn()
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            qq_cols = ({r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
+                       if "query_queue" in tables else set())
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    if {"living_water_batches", "living_water_events"} <= tables and qq_need <= qq_cols:
+        return None
+    from workbench.db import get_conn, migrate_living_water
+    con = get_conn(DB)
+    try:
+        return migrate_living_water(con, db_path=DB)
+    finally:
+        con.close()
+
+
 def startup_health():
     """只读体检，返回 (ok, lines)。不写库、不切 journal_mode。"""
     if not DB.is_file():
@@ -118,6 +142,8 @@ def startup_health():
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             fcols = ({r[1] for r in con.execute("PRAGMA table_info(followup_drafts)")}
                      if "followup_drafts" in tables else set())
+            qqcols = ({r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
+                      if "query_queue" in tables else set())
         finally:
             con.close()
     except Exception as e:
@@ -148,6 +174,24 @@ def startup_health():
     else:
         _miss_fu = sorted(_need_fu - fcols) if _need_fu else ["<列校验不可用>"]
         lines.append("⚠️ followup_drafts 缺列（%s；启动时会先 backup 再迁移）" % ", ".join(_miss_fu))
+    try:
+        from workbench.db import LIVING_WATER_QUERY_COLUMNS as _LW_QQ_COLS
+        _qq_need = {name for name, _ in _LW_QQ_COLS}
+    except Exception:  # noqa: BLE001
+        _qq_need = set()
+    _lw_tables = {"living_water_batches", "living_water_events"} <= tables
+    _lw_qq = bool(_qq_need) and _qq_need <= qqcols
+    if _lw_tables and _lw_qq:
+        lines.append("✅ 活水表就位（living_water_batches / living_water_events / query_queue 3 列）")
+    else:
+        _miss = []
+        for _t in ("living_water_batches", "living_water_events"):
+            if _t not in tables:
+                _miss.append(_t)
+        if not _lw_qq and _qq_need:
+            _miss += ["query_queue.%s" % n for n in sorted(_qq_need - qqcols)]
+        lines.append("⚠️ 活水缺表/缺列（%s；启动时会先 backup 再迁移）" % ", ".join(_miss or ["<未知>"]))
+
     try:
         import llm_client
         try:
@@ -185,6 +229,9 @@ def main(argv=None):
         mig3 = ensure_touch2_migration()
         if mig3:
             print("  ✅ Touch 2 已完成一次性迁移：%s" % {k: v for k, v in mig3.items() if k != "backup"})
+        mig4 = ensure_living_water_migration()
+        if mig4:
+            print("  ✅ 活水已完成一次性迁移：%s" % {k: v for k, v in mig4.items() if k != "backup"})
     except Exception as e:  # noqa: BLE001
         print("  ❌ 数据库迁移失败：%s" % e)
         return 1

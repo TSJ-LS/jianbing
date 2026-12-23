@@ -310,6 +310,27 @@ select.input { padding-right: 6px; }
   .draft-list { max-height: 260px; }
   .mode-grid { grid-template-columns: 1fr; }
 }
+
+/* ── 活水控制台 v3.3 ── */
+.lw-badge-btn { border-color: #D97706; color: #92400E; background: #FFFBEB; }
+.lw-form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+.lw-form .field { margin-bottom: 0; }
+.lw-card { border: 1px solid var(--border-default); }
+.lw-funnel { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
+.lw-funnel .lw-stage { border: 1px solid var(--border-default); border-radius: 8px; padding: 6px 8px; background: var(--bg-subtle); }
+.lw-funnel .lw-stage .lbl { font-size: 10.5px; color: var(--text-muted); }
+.lw-funnel .lw-stage .val { font-size: 14px; font-weight: 650; }
+.lw-queries { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.lw-query-row { border: 1px solid var(--border-default); border-radius: 8px; padding: 7px 9px; }
+.lw-query-row.editing { background: #FFFBEB; border-color: #FDE68A; }
+.lw-q-top { display: flex; gap: 6px; align-items: center; }
+.lw-q-top .lw-q-input { flex: 1; min-width: 180px; }
+.lw-q-text { flex: 1; word-break: break-word; font-size: 12.5px; }
+.lw-q-meta { font-size: 11px; margin-top: 4px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.lw-events { display: flex; flex-direction: column; gap: 4px; }
+.lw-event { font-size: 11.5px; border-left: 2px solid var(--border-default); padding: 2px 8px; }
+.lw-diag { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+
 </style>
 </head>
 <body>
@@ -393,6 +414,7 @@ select.input { padding-right: 6px; }
             <button class="pill" data-afilter="feedback">销售反馈</button>
             <button class="pill" data-afilter="reply">回信退信</button>
             <button class="pill" data-afilter="followup">二次跟进</button>
+            <button class="pill" data-afilter="living_water">活水补词</button>
           </span>
         </div>
         <div class="tl" id="activity-timeline"></div>
@@ -629,7 +651,7 @@ select.input { padding-right: 6px; }
           <button class="pill" data-gstatus="pending_approval">待审批</button>
         </div>
         <span class="spacer"></span>
-        <span class="badge warn" id="living-water-badge" title="阶段 3 活水批次与审批入口（当前预留）">活水待审批（0）</span>
+        <button class="btn sm lw-badge-btn" id="living-water-badge" title="打开活水控制台：审批 / 改词 / 止损 / 转正">活水待审批（0）</button>
         <button class="btn sm" id="btn-graph-fit">自适应居中</button>
         <button class="btn sm" id="btn-open-strategy">策略设置</button>
         <button class="btn sm" id="btn-open-library">词库与台账全表</button>
@@ -796,6 +818,63 @@ select.input { padding-right: 6px; }
   </div>
 </aside>
 
+<!-- 活水控制台抽屉（v3.3 阶段 3：受控补词 + 沙盒 + 审批/止损/转正） -->
+<aside class="drawer wide-drawer" id="living-water-drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <h2>活水控制台</h2>
+      <div class="muted">受控补词 · 6 词沙盒验真 · 全链路血缘（新词一律 pending_approval，人工批准后才可消费）</div>
+    </div>
+    <button class="btn ghost sm side-close" data-close-side="1">关闭</button>
+  </div>
+  <div class="drawer-body">
+    <div class="card mb12" id="lw-propose-card">
+      <div class="card-title"><span>发起新活水提议 <span class="sub">fission 赢家多语种/型号裂变 · sandbox 新垂类 6 词沙盒</span></span></div>
+      <div class="lw-form">
+        <div class="field"><label for="lw-mode">模式</label>
+          <select class="input" id="lw-mode">
+            <option value="fission">fission · 赢家多语种 / 型号裂变</option>
+            <option value="sandbox">sandbox · 新垂类 6 词沙盒</option>
+          </select>
+        </div>
+        <div class="field"><label for="lw-node" id="lw-node-label">目标节点（fission 必选）</label>
+          <select class="input" id="lw-node"></select>
+        </div>
+        <div class="field"><label for="lw-bucket">bucket_hint</label>
+          <select class="input" id="lw-bucket"><option value="terminal">terminal</option><option value="channel">channel</option></select>
+        </div>
+        <div class="field"><label for="lw-count">生成条数（硬上限 6）</label>
+          <select class="input" id="lw-count">
+            <option value="1">1</option><option value="2">2</option><option value="3">3</option>
+            <option value="4" selected>4</option><option value="5">5</option><option value="6">6</option>
+          </select>
+        </div>
+      </div>
+      <div class="field"><label for="lw-hypothesis">假设（五问：谁在买 / 买什么 / 为什么买 / 怎么搜 / 从哪验真）</label>
+        <textarea class="input" id="lw-hypothesis" rows="2" placeholder="例：口腔扫描仪厂商需要小型空心杯舵机；买家是设备制造工程/采购；搜索词含 dental scanner servo actuator 等"></textarea>
+      </div>
+      <div class="row">
+        <input class="input" id="lw-seeds" placeholder="参考赢家 candidate id（可选，逗号分隔）" style="flex:1;min-width:170px">
+        <input class="input" id="lw-instruction" placeholder="额外指令（可选）" style="flex:1;min-width:150px">
+        <button class="btn primary" id="lw-propose-btn">发起提议（DeepSeek 受控生成）</button>
+      </div>
+      <div class="muted mt8">生成后仅落 <strong>proposed + pending_approval</strong>（草稿箱状态），不会进入日更采集；并行 sandbox 批次（approved/running）上限 2 个。</div>
+    </div>
+    <div class="row mb8">
+      <div class="pill-group" id="lw-status-filter">
+        <button class="pill active" data-lwfilter="">全部</button>
+        <button class="pill" data-lwfilter="proposed">待审批</button>
+        <button class="pill" data-lwfilter="approved">已审批</button>
+        <button class="pill" data-lwfilter="stopped">已止损</button>
+        <button class="pill" data-lwfilter="promoted">已转正</button>
+      </div>
+      <span class="spacer"></span>
+      <button class="btn sm" id="lw-reload">刷新</button>
+    </div>
+    <div id="lw-list"></div>
+  </div>
+</aside>
+
 <!-- 节点溯源抽屉（漏斗 / 查询词 / 活水血缘） -->
 <aside class="drawer wide-drawer" id="node-drawer" aria-hidden="true">
   <div class="drawer-head">
@@ -866,7 +945,8 @@ select.input { padding-right: 6px; }
     feedback: { data: null, picks: {}, notes: {} },
     replies: { items: [], counts: {} },
     drawer: { candidateId: null, data: null, seq: 0 },
-    nodeDrawer: { nodeId: null, tab: 'funnel' },
+    nodeDrawer: { nodeId: null, tab: 'funnel', seq: 0 },
+    lw: { items: [], filter: '' },
     sideDrawer: null,
     mode: null,
     _enterDraftSub: null
@@ -1171,9 +1251,12 @@ select.input { padding-right: 6px; }
     reply_replied: '新回信', reply_referral: '转介回信', reply_ooo: 'OOO 自动回复', reply_bounced: '退信',
     reply_sync: '回信同步', reply_confirmed: '回信入账', reply_ignored: '回信忽略',
     reply_auto_sync: '自动同步', reply_auto_sync_failed: '自动同步失败',
-    followup_generated: 'Touch 2 生成', followup_edited: 'Touch 2 修改', followup_pushed: 'Touch 2 推草稿箱', followup_skipped: 'Touch 2 跳过'
+    followup_generated: 'Touch 2 生成', followup_edited: 'Touch 2 修改', followup_pushed: 'Touch 2 推草稿箱', followup_skipped: 'Touch 2 跳过',
+    living_water_proposed: '活水提议', living_water_edited: '活水改词', living_water_deleted: '活水删词',
+    living_water_approved: '活水批准', living_water_stopped: '活水止损',
+    living_water_promoted: '活水转正', living_water_evaluated: '活水评估'
   };
-  const GROUP_BADGE = { candidate: 'info', draft: 'ok', config: 'warn', feedback: 'muted', reply: 'info', followup: 'warn' };
+  const GROUP_BADGE = { candidate: 'info', draft: 'ok', config: 'warn', feedback: 'muted', reply: 'info', followup: 'warn', living_water: 'warn' };
 
   async function loadActivity() {
     try {
@@ -1362,7 +1445,8 @@ select.input { padding-right: 6px; }
       '<span class="chip">delivered_on <b>' + esc(c.delivered_on || '—') + '</b></span>' +
       '</div>' +
       '<div class="row mb8"><span class="chip">来源血缘 <b>' + esc(c.tree_node_id || '未分节点') + ' · ' + esc(c.source || '—') + '</b></span>' +
-      '<span class="chip">活水批次 <b>预留（阶段 3）</b></span></div><div class="two-col mb8">' +
+      '<span class="chip">来源词 query_id <b>' + esc(((data.lineage && data.lineage.query_ids) || []).length ? data.lineage.query_ids.map(x => '#' + x).join(' / ') : '—') + '</b></span>' +
+      '<span class="chip">活水批次 <b>' + esc(((data.lineage && data.lineage.living_water_batches) || []).length ? data.lineage.living_water_batches.map(x => x.code).join(' / ') : '—（非活水）') + '</b></span></div><div class="two-col mb8">' +
       '<div class="field"><label>bucket</label><select class="input" data-cfield="bucket">' + selectOptions(['terminal', 'channel_parked', 'unknown', 'hard_reject'], c.bucket || '') + '</select></div>' +
       '<div class="field"><label>status</label><select class="input" data-cfield="status">' + selectOptions(['new', 'enriched', 'delivered', 'rejected', 'parked_qdd', 'channel_parked'], c.status || '') + '</select></div>' +
       '</div>';
@@ -2056,8 +2140,8 @@ select.input { padding-right: 6px; }
     core: { fill: '#ECFDF5', stroke: '#059669', dash: '', text: '#065F46' },
     active: { fill: '#EFF6FF', stroke: '#2563EB', dash: '', text: '#1E40AF' },
     stopped: { fill: '#F1F5F9', stroke: '#94A3B8', dash: '4 3', text: '#475569' },
-    sandbox: { fill: '#FFFBEB', stroke: '#D97706', dash: '5 3', text: '#92400E' },
-    pending_approval: { fill: '#FFFBEB', stroke: '#D97706', dash: '5 3', text: '#92400E' }
+    sandbox: { fill: '#FFFBEB', stroke: '#D97706', dash: '', text: '#92400E' },
+    pending_approval: { fill: '#FFFBEB', stroke: '#D97706', dash: '4 3', text: '#92400E' }
   };
 
   function renderTreeGraph() {
@@ -2139,7 +2223,11 @@ select.input { padding-right: 6px; }
       '<span><i style="background:' + G_STATUS_COLOR[k].fill + ';border:1.5px ' + (G_STATUS_COLOR[k].dash ? 'dashed' : 'solid') + ' ' + G_STATUS_COLOR[k].stroke + '"></i>' + esc(labels[k] || k) + ' ' + num(bySt[k]) + '</span>').join('') +
       '<span><i class="dash"></i>0 产出细虚线</span>';
     const lw = $('#living-water-badge');
-    if (lw) lw.textContent = '活水待审批（' + num(bySt.pending_approval) + '）';
+    if (lw) {
+      const lwTop = data.living_water || {};
+      const pendingN = (lwTop.pending_count != null) ? num(lwTop.pending_count) : num(bySt.pending_approval);
+      lw.textContent = '活水待审批（' + pendingN + '）';
+    }
   }
 
   function applyGraphTransform() {
@@ -2192,7 +2280,7 @@ select.input { padding-right: 6px; }
   function _tgNode(id) { return ((state.tg && state.tg.nodes) || []).find(n => n.id === id) || null; }
 
   function openSideDrawer(id) {
-    ['strategy-drawer', 'library-drawer', 'node-drawer'].forEach(x => {
+    ['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer'].forEach(x => {
       const el = $('#' + x);
       if (el) { el.classList.toggle('open', x === id); el.setAttribute('aria-hidden', x === id ? 'false' : 'true'); }
     });
@@ -2215,6 +2303,7 @@ select.input { padding-right: 6px; }
 
   function renderNodeDrawer() {
     const n = _tgNode(state.nodeDrawer.nodeId); if (!n) return;
+    const lwSeq = ++state.nodeDrawer.seq;
     const labels = (state.tg && state.tg.status_labels) || {};
     $('#node-drawer-title').textContent = n.label || n.id;
     $('#node-drawer-sub').textContent = n.id + ' · ' + (labels[n.status] || n.status) + ' · 入池 ' + num(n.total) + ' / 存活 ' + num(n.live) + ' / 交付 ' + num(n.delivered);
@@ -2237,11 +2326,7 @@ select.input { padding-right: 6px; }
       '<td><span class="badge ' + (q.status === 'pending' ? 'info' : (q.status === 'paused' ? 'warn' : 'muted')) + '">' + esc(q.status) + '</span></td>' +
       '<td class="num">' + num(q.found_cnt) + '</td><td><button class="btn sm danger node-q-del" data-qid="' + q.id + '">删除</button></td></tr>').join('')
       : '<tr><td colspan="6"><div class="empty">该节点暂无查询词</div></td></tr>';
-    const lw = n.living_water || { status: 'reserved', batches: [], events: [] };
-    $('#node-living').innerHTML = '<div class="card" style="background:var(--bg-subtle)"><div class="card-title"><span>活水血缘与溯源日志 <span class="sub">阶段 2 预留空槽位</span></span><span class="badge warn">' + esc(lw.status) + '</span></div>' +
-      '<div class="muted mb8">阶段 3 活水批次与审批事件将直接写入 living_water.batches / living_water.events；此处 UI 零改动直接渲染。</div>' +
-      '<div class="ctx-item"><b>batches：</b>' + ((lw.batches && lw.batches.length) ? esc(JSON.stringify(lw.batches)) : '（空）') + '</div>' +
-      '<div class="ctx-item"><b>events：</b>' + ((lw.events && lw.events.length) ? esc(JSON.stringify(lw.events)) : '（空）') + '</div></div>';
+    renderNodeLiving(n, lwSeq);
     $$('#node-drawer-tabs .seg-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-ntab') === state.nodeDrawer.tab));
     ['funnel', 'queries', 'living'].forEach(t => { const el = $('#node-tab-' + t); if (el) el.classList.toggle('hidden', t !== state.nodeDrawer.tab); });
   }
@@ -2274,6 +2359,292 @@ select.input { padding-right: 6px; }
     ensureTree(true).then(() => { fillNodeSelect($('#q-node-filter'), true, '全部节点'); fillNodeSelect($('#q-add-node'), false, ''); }).catch(() => {});
     loadQueue().catch(() => {});
     if (state.nodeDrawer.nodeId) renderNodeDrawer();
+  }
+
+  // ─────────── 活水控制台 + 节点活水血缘（v3.3 阶段 3） ───────────
+  const LW_STATUS_META = {
+    proposed: ['待审批', 'warn'], approved: ['已审批', 'ok'], running: ['运行中', 'ok'],
+    evaluated: ['已评估', 'info'], promoted: ['已转正', 'ok'], stopped: ['已止损', 'muted']
+  };
+  const LW_STAGE_LABELS = {
+    propose: '提议', approve: '批准', edit_query: '改词', harvest: '采集',
+    evaluate: '评估', promote: '转正', stop: '止损'
+  };
+
+  function lwDiagHtml(ev) {
+    const ds = (ev && ev.diagnostics) || [];
+    if (!ds.length) return '<span class="muted">诊断：暂无异常标签</span>';
+    return '<span class="lw-diag">' + ds.map(d =>
+      '<span class="badge ' + (d.level === 'err' ? 'err' : (d.level === 'ok' ? 'ok' : 'warn')) + '" title="' + esc(d.advice || '') + '">' + esc(d.label || d.code) + '</span>').join('') + '</span>';
+  }
+
+  function lwFunnelHtml(ev) {
+    const f = (ev && ev.funnel) || [];
+    if (!f.length) return '';
+    return '<div class="lw-funnel">' + f.map(st => {
+      let val = '';
+      if (st.key === 'queries') val = num(st.done) + ' / ' + num(st.total);
+      else if (st.key === 'live_terminal') val = num(st.value) + '（' + fmtRate(st.rate) + '）';
+      else if (st.key === 'outreach') val = num(st.drafted) + ' / ' + num(st.replied);
+      else val = String(num(st.value));
+      return '<div class="lw-stage"><div class="lbl">' + esc(st.label || st.key) + '</div><div class="val">' + esc(val) + '</div></div>';
+    }).join('') + '</div>';
+  }
+
+  function lwEventRow(e) {
+    const stg = LW_STAGE_LABELS[e.stage] || e.stage || '';
+    return '<div class="lw-event"><span class="muted">' + esc(String(e.created_at || '').replace('T', ' ').slice(0, 19)) + '</span> ' +
+      '<span class="badge muted">' + esc(e.actor || 'system') + '</span> <strong>' + esc(stg) + '</strong>' +
+      (e.query_id != null ? ' <span class="muted">#' + esc(e.query_id) + '</span>' : '') +
+      (e.note ? ' ' + esc(e.note) : '') + '</div>';
+  }
+
+  function lwQueryRow(q, b) {
+    const editable = b && b.status === 'proposed' && q.approval_status === 'pending_approval';
+    const qtext = editable
+      ? '<input class="input lw-q-input" data-qid="' + q.query_id + '" value="' + esc(q.query || '') + '">'
+      : '<span class="lw-q-text">' + esc(q.query || '') + '</span>';
+    const acts = editable
+      ? '<button class="btn sm" data-lw-act="saveq" data-qid="' + q.query_id + '">保存改词</button>' +
+        '<button class="btn sm danger" data-lw-act="delq" data-qid="' + q.query_id + '">删除</button>'
+      : '';
+    const m = q.metrics || {};
+    const diag = (q.diagnostics || []).map(d =>
+      '<span class="badge ' + (d.level === 'err' ? 'err' : (d.level === 'ok' ? 'ok' : 'warn')) + '" title="' + esc(d.advice || '') + '">' + esc(d.label || d.code) + '</span>').join('');
+    return '<div class="lw-query-row' + (editable ? ' editing' : '') + '" data-lwq="' + q.query_id + '">' +
+      '<div class="lw-q-top">' + qtext + acts + '</div>' +
+      '<div class="lw-q-meta muted"><span>#' + q.query_id + '</span><span>' + esc(q.approval_status || '') + '</span>' +
+      '<span>origin ' + esc(q.origin || 'manual') + '</span><span>' + (q.status === 'done' ? '已跑 ✓' : '未跑') + '</span>' +
+      '<span>新域 ' + num(m.new_domains) + '</span><span>存活终端 ' + num(m.live_terminal) + '（' + fmtRate(m.live_rate) + '）</span>' +
+      '<span>邮箱 ' + num(m.with_email) + '</span><span>验活 ' + num(m.verified_ok) + '</span>' +
+      '<span>出卡 ' + num(m.drafted) + '</span><span>回信 ' + num(m.replied) + '</span>' + diag + '</div></div>';
+  }
+
+  function lwBatchCard(b) {
+    const meta = LW_STATUS_META[b.status] || [b.status || '—', 'muted'];
+    const ev = b.evaluation || {};
+    const st = b.status || '';
+    let acts = '<button class="btn sm" data-lw-act="detail" data-lwid="' + b.id + '">详情</button>' +
+               '<button class="btn sm" data-lw-act="evaluate" data-lwid="' + b.id + '">刷新评估</button>';
+    if (st === 'proposed') {
+      acts += '<button class="btn primary sm" data-lw-act="approve" data-lwid="' + b.id + '">批准进入队列</button>' +
+              '<button class="btn danger sm" data-lw-act="stop" data-lwid="' + b.id + '">止损</button>';
+    } else if (st === 'approved' || st === 'running' || st === 'evaluated') {
+      acts += '<button class="btn primary sm" data-lw-act="promote" data-lwid="' + b.id + '">转正 promote</button>' +
+              '<button class="btn danger sm" data-lw-act="stop" data-lwid="' + b.id + '">止损</button>';
+    }
+    return '<div class="card lw-card mb12" data-lw-batch="' + b.id + '">' +
+      '<div class="card-title"><span><strong>' + esc(b.code || ('#' + b.id)) + '</strong> ' +
+      '<span class="badge ' + meta[1] + '">' + esc(meta[0]) + '</span> ' +
+      '<span class="badge muted">' + esc(b.mode || '') + '</span> ' +
+      '<span class="sub">target ' + esc(b.target_tree_node_id || '') + ' · parent ' + esc(b.parent_tree_node_id || '') + '</span></span>' +
+      '<span class="row">' + acts + '</span></div>' +
+      (b.hypothesis ? '<div class="ctx-item"><b>假设：</b>' + esc(b.hypothesis) + '</div>' : '') +
+      '<div class="row mb8 mt8">' + lwDiagHtml(ev) + '</div>' + lwFunnelHtml(ev) +
+      '<div class="lw-queries">' + ((b.queries || []).map(q => lwQueryRow(q, b)).join('') || '<div class="empty">该批次暂无查询词</div>') + '</div>' +
+      (b.decision_note ? '<div class="muted mt8">备注：' + esc(b.decision_note) + '</div>' : '') +
+      '</div>';
+  }
+
+  function renderLivingWaterList() {
+    const box = $('#lw-list'); if (!box) return;
+    const items = state.lw.items || [];
+    box.innerHTML = items.length ? items.map(lwBatchCard).join('') :
+      '<div class="empty">暂无活水批次：在上方选模式与目标节点，填假设后点「发起提议」</div>';
+  }
+
+  async function loadLivingWater() {
+    try {
+      const qs = state.lw.filter ? ('?status=' + encodeURIComponent(state.lw.filter)) : '';
+      const data = await api('/api/living-water/batches' + qs);
+      state.lw.items = data.items || [];
+      renderLivingWaterList();
+    } catch (e) { showErrorModal('活水批次加载失败', e); }
+  }
+
+  function fillLwNodeSelect() {
+    const sel = $('#lw-node'); if (!sel) return;
+    const cur = sel.value;
+    let html = '';
+    if (state.tree && state.tree.groups) {
+      state.tree.groups.forEach(g => {
+        html += '<optgroup label="' + esc(g.label) + ' (' + g.node_count + ')">';
+        g.nodes.forEach(n => {
+          html += '<option value="' + esc(n.tree_node_id) + '">' + esc(n.label) + ' · ' + n.total + '</option>';
+        });
+        html += '</optgroup>';
+      });
+    } else if (state.tg) {
+      (state.tg.nodes || []).forEach(n => {
+        html += '<option value="' + esc(n.id) + '">' + esc(n.label) + ' · ' + n.id + '</option>';
+      });
+    }
+    sel.innerHTML = html || '<option value="">（暂无节点）</option>';
+    if (cur && Array.from(sel.options).some(o => o.value === cur)) sel.value = cur;
+  }
+
+  function syncLwModeForm() {
+    const mode = ($('#lw-mode') || {}).value || 'fission';
+    const lb = $('#lw-node-label'); const cnt = $('#lw-count');
+    if (lb) lb.textContent = mode === 'sandbox' ? '挂靠节点 / 父节点（新沙盒节点挂到其树干下）' : '目标节点（fission 必选）';
+    if (cnt) cnt.value = mode === 'sandbox' ? '6' : '4';
+  }
+
+  async function openLivingWaterConsole() {
+    openSideDrawer('living-water-drawer');
+    if (!state.tree) { try { await ensureTree(false); } catch (e) { /* 下方用 tg 兜底 */ } }
+    fillLwNodeSelect();
+    syncLwModeForm();
+    await loadLivingWater();
+  }
+
+  async function lwPropose() {
+    const mode = $('#lw-mode').value;
+    const node = $('#lw-node').value;
+    if (!node) { toast('请选择目标节点 / 挂靠节点', 'warn'); return; }
+    const body = {
+      mode: mode,
+      bucket_hint: $('#lw-bucket').value,
+      hypothesis: $('#lw-hypothesis').value.trim(),
+      seed_candidate_ids: $('#lw-seeds').value.trim(),
+      instruction: $('#lw-instruction').value.trim(),
+      count: Number($('#lw-count').value || 4)
+    };
+    if (mode === 'fission') body.target_tree_node_id = node;
+    else body.parent_tree_node_id = node;
+    const btn = $('#lw-propose-btn'); const idle = btn.textContent;
+    btn.disabled = true; btn.textContent = 'DeepSeek 生成中…（约 10–30s）';
+    try {
+      const res = await api('/api/living-water/propose', { method: 'POST', body: body });
+      toast('已生成待审批批次 ' + ((res.batch && res.batch.code) || '') + '（' + ((res.queries || []).length) + ' 词 · pending_approval）');
+      $('#lw-hypothesis').value = ''; $('#lw-seeds').value = ''; $('#lw-instruction').value = '';
+      await loadLivingWater();
+      await loadTreeGraph();
+      if (state.nodeDrawer.nodeId) renderNodeDrawer();
+    } catch (e) { showErrorModal('活水提议失败', e); }
+    finally { btn.disabled = false; btn.textContent = idle; }
+  }
+
+  async function lwBatchAction(act, el) {
+    const bid = el.getAttribute('data-lwid');
+    try {
+      if (act === 'approve') {
+        const ok = await confirmDialog({ title: '批准该活水批次进入可消费队列？',
+          html: '<p>将该批次下所有 <strong>pending_approval</strong> 词置为 <strong>approved</strong>，B 线 harvest_tavily 下一轮即可消费。</p><p>批次转 approved 并写入 approve 审计事件。</p>',
+          confirmText: '确认批准' });
+        if (!ok) return;
+        await api('/api/living-water/batches/' + bid + '/approve', { method: 'POST', body: { note: '' } });
+        toast('已批准：词已进入可消费队列');
+      } else if (act === 'stop') {
+        const ok = await confirmDialog({ title: '止损该活水批次？',
+          html: '<p>同批未消费词（status=pending）立即置 <strong>skipped</strong> + <strong>rejected</strong>，批次转 stopped 并进入永久避坑黑名单。</p>',
+          confirmText: '确认止损', danger: true });
+        if (!ok) return;
+        await api('/api/living-water/batches/' + bid + '/stop', { method: 'POST', body: { note: '人工止损' } });
+        toast('已止损（未跑词已 skipped + rejected）');
+      } else if (act === 'promote') {
+        const ok = await confirmDialog({ title: '转正该活水批次？',
+          html: '<p>批次转 promoted 并写入 promote 审计事件；不会自动剪枝其他批次。</p>', confirmText: '确认转正' });
+        if (!ok) return;
+        await api('/api/living-water/batches/' + bid + '/promote', { method: 'POST', body: { note: '人工转正' } });
+        toast('已转正 promote');
+      } else if (act === 'evaluate') {
+        await api('/api/living-water/batches/' + bid + '/evaluate', { method: 'POST', body: { note: '人工刷新评估' } });
+        toast('评估已刷新并写入 evaluate 审计快照');
+      } else if (act === 'detail') {
+        await lwShowDetail(bid);
+        return;
+      }
+      await loadLivingWater();
+      await loadTreeGraph();
+      if (state.nodeDrawer.nodeId) renderNodeDrawer();
+    } catch (e) { showErrorModal('活水操作失败', e); }
+  }
+
+  async function lwShowDetail(bid) {
+    try {
+      const d = await api('/api/living-water/batches/' + bid);
+      const b = d.batch || {}; const ev = d.evaluation || {};
+      let html = '<div class="row mb8"><span class="badge muted">' + esc(b.mode || '') + '</span>' +
+        '<span class="badge warn">' + esc(b.status || '') + '</span>' +
+        '<span class="chip">target <b>' + esc(b.target_tree_node_id || '') + '</b></span>' +
+        '<span class="chip">parent <b>' + esc(b.parent_tree_node_id || '') + '</b></span></div>';
+      if (b.hypothesis) html += '<div class="ctx-item"><b>假设：</b>' + esc(b.hypothesis) + '</div>';
+      html += '<div class="heading-sm">批次 6 段漏斗</div>' + lwFunnelHtml(ev) + '<div class="row mb8">' + lwDiagHtml(ev) + '</div>';
+      html += '<div class="heading-sm">参考赢家（seed）</div>' + ((d.reference_candidates || []).length ?
+        d.reference_candidates.map(w => '<div class="ctx-item">#' + esc(w.id) + ' · <b>' + esc(w.name || w.company) + '</b> · ' + esc(w.domain || '') + ' · ' + esc(w.location || '') + ' · ' + esc(w.priority || '') + '</div>').join('') :
+        '<div class="muted">无指定 seed（按 P1/P2 非鬼屋终端自动读取）</div>');
+      html += '<div class="heading-sm">单条查询词归因</div>' + ((d.queries || []).map(q => lwQueryRow(q, null)).join('') || '<div class="empty">无词</div>');
+      html += '<div class="heading-sm">不可变审计时间线</div><div class="lw-events">' + ((d.events || []).map(lwEventRow).join('') || '<div class="muted">暂无事件</div>') + '</div>';
+      openModal({ title: '活水批次 ' + (b.code || ('#' + bid)) + ' 详情', wide: true, body: html, actions: [{ label: '关闭', cls: 'primary', onClick: closeModal }] });
+    } catch (e) { showErrorModal('活水详情加载失败', e); }
+  }
+
+  async function lwSaveQuery(el) {
+    const qid = el.getAttribute('data-qid');
+    const row = el.closest('.lw-query-row'); const inp = row ? row.querySelector('.lw-q-input') : null;
+    if (!inp) return;
+    try {
+      await api('/api/living-water/queries/' + qid, { method: 'PATCH', body: { query: inp.value, note: '' } });
+      toast('已保存改词（记 edit_query 事件）');
+      await loadLivingWater();
+      await loadTreeGraph();
+    } catch (e) { showErrorModal('保存改词失败', e); }
+  }
+
+  async function lwDeleteQuery(el) {
+    const qid = el.getAttribute('data-qid');
+    const ok = await confirmDialog({ title: '删除这条待审批查询词？', html: '<p>仅 pending_approval 词可删；删除后记 edit_query 审计事件，不可恢复。</p>', confirmText: '删除', danger: true });
+    if (!ok) return;
+    try {
+      await api('/api/living-water/queries/' + qid, { method: 'DELETE', body: { note: '' } });
+      toast('已删除（记 edit_query 事件）');
+      await loadLivingWater();
+      await loadTreeGraph();
+    } catch (e) { showErrorModal('删除查询词失败', e); }
+  }
+
+  function renderNodeLiving(n, seq) {
+    const box = $('#node-living'); if (!box) return;
+    const lw = n.living_water || { status: 'reserved', batches: [], events: [] };
+    if (!lw.batches || !lw.batches.length) {
+      box.innerHTML = '<div class="card" style="background:var(--bg-subtle)"><div class="card-title"><span>活水血缘与溯源日志</span>' +
+        '<span class="badge warn">' + esc(lw.status || 'reserved') + '</span></div>' +
+        '<div class="empty">该节点暂无活水批次（阶段 3 已启用：点顶部「活水待审批」打开控制台发起裂变 / 沙盒）</div></div>';
+      return;
+    }
+    box.innerHTML = '<div class="empty">加载活水漏斗、单条词归因与审计时间线…</div>';
+    api('/api/living-water/batches?tree_node_id=' + encodeURIComponent(n.id)).then(data => {
+      if (seq !== state.nodeDrawer.seq) return;
+      const items = (data && data.items) || [];
+      const evs = lw.events || [];
+      if (!items.length) { box.innerHTML = '<div class="card"><div class="empty">该节点暂无活水批次明细</div></div>'; return; }
+      box.innerHTML = items.map(b => {
+        const meta = LW_STATUS_META[b.status] || [b.status || '—', 'muted'];
+        const ev = b.evaluation || {};
+        const bevs = evs.filter(e => e.batch_id === b.id);
+        const rows = (b.queries || []).map(q => {
+          const m = q.metrics || {};
+          return '<tr><td>#' + q.query_id + '</td><td style="width:34%;word-break:break-word">' + esc(q.query) + '</td>' +
+            '<td>' + esc(q.status) + ' / ' + esc(q.approval_status) + '</td>' +
+            '<td class="num">' + num(m.new_domains) + '</td><td class="num">' + num(m.live_terminal) + '</td>' +
+            '<td class="num">' + num(m.with_email) + '</td><td class="num">' + num(m.verified_ok) + '</td>' +
+            '<td class="num">' + num(m.drafted) + '</td><td class="num">' + num(m.replied) + '</td></tr>';
+        }).join('');
+        return '<div class="card lw-card mb12"><div class="card-title"><span><strong>' + esc(b.code || ('#' + b.id)) + '</strong> ' +
+          '<span class="badge ' + meta[1] + '">' + esc(meta[0]) + '</span> <span class="badge muted">' + esc(b.mode || '') + '</span>' +
+          ' <span class="sub">' + esc(b.target_tree_node_id || '') + '</span></span>' +
+          '<span class="sub">' + esc(String(b.created_at || '').replace('T', ' ').slice(0, 16)) + '</span></div>' +
+          (b.hypothesis ? '<div class="ctx-item"><b>假设：</b>' + esc(b.hypothesis) + '</div>' : '') +
+          '<div class="row mb8 mt8">' + lwDiagHtml(ev) + '</div>' + lwFunnelHtml(ev) +
+          '<div class="heading-sm">单条查询词精确产出归因</div>' +
+          '<div class="table-wrap"><table class="table"><thead><tr><th>ID</th><th>查询词</th><th>状态</th>' +
+          '<th class="num">新域</th><th class="num">存活</th><th class="num">邮箱</th><th class="num">验活</th><th class="num">出卡</th><th class="num">回信</th></tr></thead>' +
+          '<tbody>' + (rows || '<tr><td colspan="9"><div class="empty">暂无查询词</div></td></tr>') + '</tbody></table></div>' +
+          '<div class="heading-sm">不可变审计时间线（谁在何时提议/改词/批准/评估/止损）</div>' +
+          '<div class="lw-events">' + (bevs.length ? bevs.map(lwEventRow).join('') : '<div class="muted">暂无事件</div>') + '</div></div>';
+      }).join('');
+    }).catch(e => { if (seq === state.nodeDrawer.seq) box.innerHTML = '<div class="empty">活水血缘加载失败：' + esc(e.message) + '</div>'; });
   }
 
   function renderSources(tree) {
@@ -2703,6 +3074,25 @@ select.input { padding-right: 6px; }
     $('#btn-graph-fit').addEventListener('click', resetGraphView);
     $('#btn-open-strategy').addEventListener('click', () => openSideDrawer('strategy-drawer'));
     $('#btn-open-library').addEventListener('click', () => openSideDrawer('library-drawer'));
+    $('#living-water-badge').addEventListener('click', openLivingWaterConsole);
+    $('#lw-mode').addEventListener('change', syncLwModeForm);
+    $('#lw-propose-btn').addEventListener('click', lwPropose);
+    $('#lw-reload').addEventListener('click', loadLivingWater);
+    $('#lw-status-filter').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-lwfilter]');
+      if (!b) return;
+      state.lw.filter = b.getAttribute('data-lwfilter');
+      $$('#lw-status-filter .pill').forEach(x => x.classList.toggle('active', x === b));
+      loadLivingWater();
+    });
+    $('#lw-list').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-lw-act]');
+      if (!b) return;
+      const act = b.getAttribute('data-lw-act');
+      if (act === 'saveq') lwSaveQuery(b);
+      else if (act === 'delq') lwDeleteQuery(b);
+      else lwBatchAction(act, b);
+    });
     document.addEventListener('click', (ev) => {
       if (ev.target.closest && ev.target.closest('[data-close-side]')) { openSideDrawer(null); return; }
       const ls = ev.target.closest ? ev.target.closest('[data-lsub]') : null;

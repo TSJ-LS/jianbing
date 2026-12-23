@@ -490,3 +490,143 @@ def migrate_touch2(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
     return {"created": created, "added_columns": missing_cols,
             "backup": str(backup_path) if backup_path else None}
 
+
+
+# ─────────────────────────── 活水 v3.3 阶段 3 增量迁移 ───────────────────────────
+LIVING_WATER_BATCH_COLUMNS = (
+    ("code", "TEXT"),
+    ("trigger_type", "TEXT DEFAULT ''"),
+    ("mode", "TEXT DEFAULT ''"),
+    ("target_tree_node_id", "TEXT NOT NULL DEFAULT ''"),
+    ("parent_tree_node_id", "TEXT NOT NULL DEFAULT ''"),
+    ("bucket_hint", "TEXT DEFAULT 'terminal'"),
+    ("seed_candidate_ids", "TEXT DEFAULT '[]'"),
+    ("hypothesis", "TEXT DEFAULT ''"),
+    ("status", "TEXT DEFAULT 'proposed'"),
+    ("decision_note", "TEXT DEFAULT ''"),
+    ("created_at", "TEXT"),
+    ("approved_at", "TEXT"),
+    ("evaluated_at", "TEXT"),
+    ("updated_at", "TEXT"),
+)
+LIVING_WATER_EVENT_COLUMNS = (
+    ("batch_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("tree_node_id", "TEXT NOT NULL DEFAULT ''"),
+    ("query_id", "INTEGER"),
+    ("stage", "TEXT NOT NULL DEFAULT ''"),
+    ("metric_json", "TEXT DEFAULT '{}'"),
+    ("note", "TEXT DEFAULT ''"),
+    ("actor", "TEXT DEFAULT 'system'"),
+    ("created_at", "TEXT"),
+)
+LIVING_WATER_QUERY_COLUMNS = (
+    ("batch_id", "INTEGER"),
+    ("origin", "TEXT DEFAULT 'manual'"),
+    ("approval_status", "TEXT DEFAULT 'approved'"),
+)
+LIVING_WATER_BATCHES_DDL = """
+CREATE TABLE IF NOT EXISTS living_water_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT UNIQUE,
+  trigger_type TEXT DEFAULT '',
+  mode TEXT DEFAULT '',
+  target_tree_node_id TEXT NOT NULL,
+  parent_tree_node_id TEXT NOT NULL,
+  bucket_hint TEXT DEFAULT 'terminal',
+  seed_candidate_ids TEXT DEFAULT '[]',
+  hypothesis TEXT DEFAULT '',
+  status TEXT DEFAULT 'proposed',
+  decision_note TEXT DEFAULT '',
+  created_at TEXT,
+  approved_at TEXT,
+  evaluated_at TEXT,
+  updated_at TEXT
+)
+"""
+LIVING_WATER_EVENTS_DDL = """
+CREATE TABLE IF NOT EXISTS living_water_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INTEGER NOT NULL,
+  tree_node_id TEXT NOT NULL,
+  query_id INTEGER,
+  stage TEXT NOT NULL,
+  metric_json TEXT DEFAULT '{}',
+  note TEXT DEFAULT '',
+  actor TEXT DEFAULT 'system',
+  created_at TEXT
+)
+"""
+QUERY_QUEUE_BASE_DDL = """
+CREATE TABLE IF NOT EXISTS query_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tree_node_id TEXT NOT NULL,
+  bucket_hint TEXT NOT NULL,
+  query TEXT NOT NULL UNIQUE,
+  status TEXT DEFAULT 'pending',
+  used_on TEXT,
+  found_cnt INTEGER DEFAULT 0,
+  created_on TEXT DEFAULT (date('now')),
+  batch_id INTEGER,
+  origin TEXT DEFAULT 'manual',
+  approval_status TEXT DEFAULT 'approved'
+)
+"""
+
+
+def migrate_living_water(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
+    """活水 v3.3 阶段 3 增量迁移（幂等）。
+
+    - 新建 living_water_batches / living_water_events（缺列时 ALTER 补齐）
+    - query_queue 补 batch_id / origin / approval_status 三列（旧行默认 manual / approved）
+    - 有缺表/缺列时先 backup_db("before-living-water")
+    返回 {"created_tables": [...], "added_columns": [...], "query_queue_added_columns": [...], "backup": path|None}
+    """
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    created_tables = []
+    added_columns = []
+    qq_added = []
+
+    if "living_water_batches" not in tables:
+        created_tables.append("living_water_batches")
+    else:
+        have = {r[1] for r in con.execute("PRAGMA table_info(living_water_batches)")}
+        added_columns += ["living_water_batches.%s" % n for n, _ in LIVING_WATER_BATCH_COLUMNS if n not in have]
+
+    if "living_water_events" not in tables:
+        created_tables.append("living_water_events")
+    else:
+        have = {r[1] for r in con.execute("PRAGMA table_info(living_water_events)")}
+        added_columns += ["living_water_events.%s" % n for n, _ in LIVING_WATER_EVENT_COLUMNS if n not in have]
+
+    if "query_queue" not in tables:
+        qq_added = [n for n, _ in LIVING_WATER_QUERY_COLUMNS]
+    else:
+        have = {r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
+        qq_added = [n for n, _ in LIVING_WATER_QUERY_COLUMNS if n not in have]
+
+    if not created_tables and not added_columns and not qq_added:
+        return {"created_tables": [], "added_columns": [], "query_queue_added_columns": [], "backup": None}
+
+    backup_path = None
+    if Path(db_path).exists() and str(db_path) != ":memory:":
+        backup_path = backup_db("before-living-water", db_path=db_path, backup_dir=backup_dir, keep=keep)
+
+    if "living_water_batches" in created_tables:
+        con.execute(LIVING_WATER_BATCHES_DDL)
+    if "living_water_events" in created_tables:
+        con.execute(LIVING_WATER_EVENTS_DDL)
+    for label in added_columns:
+        tbl, name = label.split(".", 1)
+        ddl = dict(LIVING_WATER_BATCH_COLUMNS if tbl == "living_water_batches" else LIVING_WATER_EVENT_COLUMNS)[name]
+        con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, name, ddl))
+
+    if "query_queue" not in tables:
+        con.execute(QUERY_QUEUE_BASE_DDL)
+    else:
+        for name, ddl in LIVING_WATER_QUERY_COLUMNS:
+            if name in qq_added:
+                con.execute("ALTER TABLE query_queue ADD COLUMN %s %s" % (name, ddl))
+    con.commit()
+    return {"created_tables": created_tables, "added_columns": added_columns,
+            "query_queue_added_columns": qq_added,
+            "backup": str(backup_path) if backup_path else None}

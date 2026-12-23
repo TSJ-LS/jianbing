@@ -37,6 +37,7 @@ import llm_client             # noqa: E402
 import outreach_push          # noqa: E402
 import reply_sync as rs        # noqa: E402
 import touch2                  # noqa: E402
+import living_water as lw       # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from workbench import activity as wbact     # noqa: E402
 from workbench import app as wbapp          # noqa: E402
@@ -2838,9 +2839,13 @@ def test_touch2_generate_push_api():
                   and isinstance(d.get("blocked_summary"), dict) and "upcoming" in d and "total_sent" in d,
                   r.text[:160])
             blocked_n = sum((d.get("blocked_summary") or {}).values())
-            check("GET /api/followups/eligible: 只读不写库（mtime/size 不变）+ 当日 eligible=0 · upcoming=total−blocked",
+            # 同一草稿可能同时命中多把锁（如 reply_event:referral + feedback），blocked_summary 按命中次数计，
+            # 因此不断言 upcoming == total − blocked_n，改用稳健关系：upcoming ≤ total 且 upcoming + 命中数 ≥ total
+            check("GET /api/followups/eligible: 只读不写库（mtime/size 不变）+ 当日 eligible=0 · upcoming ≤ total 且 upcoming+blocked ≥ total",
                   before == after and d.get("eligible_count") == 0
-                  and d.get("upcoming") == d.get("total_sent", 0) - blocked_n and d.get("total_sent", 0) >= 32,
+                  and d.get("upcoming", 0) <= d.get("total_sent", 0)
+                  and d.get("upcoming", 0) + blocked_n >= d.get("total_sent", 0)
+                  and d.get("total_sent", 0) >= 32,
                   "%s vs %s | up=%s total=%s blocked=%s" % (before, after, d.get("upcoming"),
                                                            d.get("total_sent"), d.get("blocked_summary")))
             routes = {(tuple(sorted(rr.methods - {"HEAD", "OPTIONS"})), rr.path)
@@ -3342,9 +3347,9 @@ def test_v32_frontend_static():
           'data-afilter="followup"' in html and "二次跟进" in html
           and "followup_generated: 'Touch 2 生成'" in html and "followup_pushed: 'Touch 2 推草稿箱'" in html
           and "followup: 'warn'" in html)
-    check("线索池: 精简 6 列（优先级/公司与国家/邮箱与状态/树节点/阶段/详情）+ 背调抽屉来源血缘（含活水批次预留）",
+    check("线索池: 精简 6 列（优先级/公司与国家/邮箱与状态/树节点/阶段/详情）+ 背调抽屉来源血缘（真实 query_id + 活水批次）",
           all(x in html for x in ("<th>优先级</th><th>公司与国家</th><th>邮箱与状态</th><th>树节点</th><th>阶段</th><th>详情</th>",
-                                  'class="btn sm lead-detail"', "来源血缘", "活水批次 <b>预留（阶段 3）</b>")))
+                                  'class="btn sm lead-detail"', "来源血缘", "来源词 query_id", "活水批次 <b>")))
     check("反馈页: 二级子标签（客户反馈回填默认 | 归因统计），待确认回信卡片与 :35 自动同步状态保留",
           all(x in html for x in ('id="fb-subtabs"', 'data-fsub="fill"', 'data-fsub="summary"',
                                   'id="fb-sub-fill"', 'id="fb-sub-summary"', 'id="reply-sched"',
@@ -3556,6 +3561,583 @@ def test_review_fixes_v32_round3():
         check("index.html: v3.2 审查修复后内联 JS node --check 0 报错", pr.returncode == 0, (pr.stderr or "")[:200])
 
 
+def test_touch2_generic_prefixes_sync():
+    print("\n[M10] Touch 2 通用箱前缀同步：欧洲职能前缀 6 个 + objednavky（#646 Peckamodel）")
+    for pref in ("anfrage", "pedidos", "obchod", "sklep", "biuro", "kontakt", "objednavky"):
+        check("recommended_angle: %s@acme.com → referral_nudge" % pref,
+              touch2.recommended_angle(pref + "@acme.com") == "referral_nudge",
+              touch2.recommended_angle(pref + "@acme.com"))
+    check("recommended_angle: 大小写 + 分隔符变体（Anfrage-1@ / Objednavky.de@ / KONTAKT+pl@）→ referral_nudge",
+          touch2.recommended_angle("Anfrage-1@acme.com") == "referral_nudge"
+          and touch2.recommended_angle("Objednavky.de@acme.com") == "referral_nudge"
+          and touch2.recommended_angle("KONTAKT+pl@acme.com") == "referral_nudge")
+    check("recommended_angle: 人名邮箱不误伤（brian@ / pepa@）→ step_cad",
+          touch2.recommended_angle("brian@acme.com") == "step_cad"
+          and touch2.recommended_angle("pepa@acme.com") == "step_cad")
+    check("recommended_angle: verify_status=role_account 仍走 referral_nudge（#653 回归）",
+          touch2.recommended_angle("info@von-hippel.de", {"verify_status": "role_account"}) == "referral_nudge"
+          and touch2.recommended_angle("brian@acme.com", {"verify_status": "role_account"}) == "referral_nudge")
+    # 说明：#646 Peckamodel 当前 channel_parked 未发，不因本次正则改动进入 eligible；测试不依赖生产库行内容。
+
+
+def _lw_add_candidate(con, cid, domain, *, bucket="terminal", status="delivered",
+                       verify_status="safe", verified_email="", emails="", delivered_on="",
+                       sent_on="", name="", f_what="", tree_node_id=""):
+    con.execute(
+        "INSERT OR REPLACE INTO candidates (id, source, handle, name, domain, root_domain, company, "
+        "bucket, status, verify_status, verified_email, emails, delivered_on, sent_on, f_what, "
+        "tree_node_id, found_on, location) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (cid, "test", "test-%d" % cid, name or ("Cand %d" % cid), domain, domain,
+         "Co %d" % cid, bucket, status, verify_status, verified_email, emails,
+         delivered_on, sent_on, f_what, tree_node_id, "2026-12-22", "USA"))
+
+
+def _lw_add_batch(con, code, target, queries, *, mode="fission", status="approved",
+                  parent=None, statuses=None):
+    now = "2026-12-23T09:00:00"
+    cur = con.execute(
+        "INSERT INTO living_water_batches (code, trigger_type, mode, target_tree_node_id, "
+        "parent_tree_node_id, bucket_hint, seed_candidate_ids, hypothesis, status, decision_note, "
+        "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,'',?,?)",
+        (code, "winner_fission" if mode == "fission" else "manual_sandbox", mode, target,
+         parent or target, "terminal", "[]", "test " + code, status, now, now))
+    bid = int(cur.lastrowid)
+    qids = []
+    for i, q in enumerate(queries):
+        st = (statuses[i] if statuses else "pending")
+        cur2 = con.execute(
+            "INSERT INTO query_queue (tree_node_id, bucket_hint, query, status, used_on, found_cnt, "
+            "batch_id, origin, approval_status) VALUES (?,?,?,?,?,?,?,?,?)",
+            (target, "terminal", q, st, "2026-12-22" if st == "done" else None,
+             0, bid, "lw_fission" if mode == "fission" else "lw_sandbox",
+             "approved" if status in ("approved", "running", "evaluated", "promoted", "stopped") else "pending_approval"))
+        qids.append(int(cur2.lastrowid))
+    con.commit()
+    return bid, qids
+
+
+def test_living_water_migration():
+    print("\n[M11] 活水 v3.3 迁移：幂等 + before-living-water 备份 + 旧 query_queue 默认 approved")
+    with tempfile.TemporaryDirectory(prefix="wb_lw_mig_", ignore_cleanup_errors=True) as tmp:
+        dst = Path(tmp) / "legacy_qq.db"
+        c = sqlite3.connect(str(dst))
+        c.execute("CREATE TABLE query_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, tree_node_id TEXT NOT NULL, "
+                  "bucket_hint TEXT NOT NULL, query TEXT NOT NULL UNIQUE, status TEXT DEFAULT 'pending', "
+                  "used_on TEXT, found_cnt INTEGER DEFAULT 0, created_on TEXT DEFAULT (date('now')))")
+        c.execute("INSERT INTO query_queue (tree_node_id, bucket_hint, query) VALUES ('industry/x','terminal','old query one')")
+        c.commit(); c.close()
+        bdir = Path(tmp) / "bk"; bdir.mkdir()
+        con = wdb.get_conn(dst)
+        try:
+            r1 = wdb.migrate_living_water(con, db_path=dst, backup_dir=bdir)
+            check("migrate_living_water: 建 2 表 + query_queue 补 3 列 + backup before-living-water",
+                  set(r1["created_tables"]) == {"living_water_batches", "living_water_events"}
+                  and set(r1["query_queue_added_columns"]) == {"batch_id", "origin", "approval_status"}
+                  and r1["backup"] and "before-living-water" in Path(r1["backup"]).name, str(r1)[:160])
+            r2 = wdb.migrate_living_water(con, db_path=dst, backup_dir=bdir)
+            check("migrate_living_water: 二次调用幂等（无变更 / 无新备份）",
+                  r2 == {"created_tables": [], "added_columns": [], "query_queue_added_columns": [], "backup": None}, str(r2))
+            row = _row1(con, "SELECT batch_id, origin, approval_status FROM query_queue WHERE query='old query one'")
+            check("query_queue 旧行安全默认：batch_id NULL / origin=manual / approval_status=approved",
+                  row and row["batch_id"] is None and row["origin"] == "manual" and row["approval_status"] == "approved", str(row))
+            cols = {r[1] for r in con.execute("PRAGMA table_info(living_water_batches)")}
+            need = {"id", "code", "trigger_type", "mode", "target_tree_node_id", "parent_tree_node_id",
+                    "bucket_hint", "seed_candidate_ids", "hypothesis", "status", "decision_note",
+                    "created_at", "approved_at", "evaluated_at", "updated_at"}
+            ecols = {r[1] for r in con.execute("PRAGMA table_info(living_water_events)")}
+            need_e = {"id", "batch_id", "tree_node_id", "query_id", "stage", "metric_json", "note", "actor", "created_at"}
+            check("living_water_batches 列齐全 + code UNIQUE", need <= cols and "UNIQUE" in (con.execute(
+                "SELECT sql FROM sqlite_master WHERE name='living_water_batches'").fetchone()[0] or ""), str(need - cols))
+            check("living_water_events 列齐全（不可变节点级审计）", need_e <= ecols, str(need_e - ecols))
+            # 缺列补修
+            con.execute("ALTER TABLE living_water_batches DROP COLUMN decision_note")
+            con.commit()
+            r3 = wdb.migrate_living_water(con, db_path=dst, backup_dir=bdir)
+            check("living_water_batches 缺列 decision_note → 自动 ALTER 补齐",
+                  "living_water_batches.decision_note" in r3["added_columns"]
+                  and "decision_note" in {r[1] for r in con.execute("PRAGMA table_info(living_water_batches)")}, str(r3)[:120])
+        finally:
+            con.close()
+
+
+def test_living_water_propose_guards():
+    print("\n[M12] 活水 propose：6 词上限 · 精确/高相似去重 · 沙盒硬锚点+排除词 · 避坑注入 · 并行沙盒≤2")
+    with tempfile.TemporaryDirectory(prefix="wb_lw_prop_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_living_water(con, db_path=dst, backup_dir=Path(tmp) / "bk")
+            act = Path(tmp) / "activity.jsonl"
+            # 先造一个 stopped 批次作为避坑来源
+            sb, sq = _lw_add_batch(con, "LW-20261222-99", "industry/old-dead", ["dead stopped keyword alpha"],
+                                   mode="fission", status="stopped")
+            con.commit()
+            captured = {}
+
+            def fake_llm(sp, up):
+                captured["prompt"] = up
+                captured["system"] = sp
+                return {"queries": [
+                    "servo linear actuator warehouse robot gripper",
+                    "robotic door hinge actuator manufacturer",
+                    "marine autopilot servo drive supplier",
+                    "medical infusion pump motor factory",
+                    "cnc rotary stage actuator vendor",
+                    "agricultural drone spray actuator company",
+                    "seventh extra query must be capped",
+                    "servo linear actuator warehouse robot gripper",   # exact dup
+                    "dead stopped keyword alpha",                     # existing exact
+                ]}
+
+            res = lw.propose_batch(con, mode="sandbox", parent_tree_node_id="industry/animatronics",
+                                   hypothesis="dental scanner actuator", llm_fn=fake_llm,
+                                   activity_path=act, today=date(2026, 12, 23))
+            b = res["batch"]; qs = res["queries"]
+            check("propose_batch(sandbox): 落 proposed 批次 + code LW-YYYYMMDD-NN",
+                  b["status"] == "proposed" and b["mode"] == "sandbox"
+                  and re.match(r"^LW-\d{8}-\d{2}$", b["code"] or "") is not None, str(b)[:140])
+            check("sandbox 硬上限 6 条（LLM 返回 9 条 → 实际 6 条）", len(qs) == 6, "got=%d" % len(qs))
+            check("sandbox 护栏：每条带舵机/执行器锚点 + -blog -news -amazon -aliexpress",
+                  all(("servo" in q["query"].lower() or "actuator" in q["query"].lower())
+                      and all(x in q["query"].lower() for x in lw.SANDBOX_EXCLUSIONS)
+                      for q in qs if "extra" not in q["query"]),
+                  str([q["query"] for q in qs])[:220])
+            check("新词全部 status=pending + approval_status=pending_approval + origin=lw_sandbox + batch_id",
+                  all(q["status"] == "pending" and q["approval_status"] == "pending_approval"
+                      and q["origin"] == "lw_sandbox" and q["batch_id"] == b["id"] for q in qs))
+            check("去重：精确重复 & 既有词已被排除（6 条中无重复词）",
+                  len({q["query"].lower() for q in qs}) == 6
+                  and not any("dead stopped keyword alpha" in q["query"].lower() for q in qs))
+            check("避坑 prompt 注入：stopped 方向词 + 0 产出节点 agri-automation / lab-automation / fixture",
+                  "dead stopped keyword alpha" in captured["prompt"]
+                  and all(x in captured["prompt"] for x in ("agri-automation", "lab-automation", "fixture")))
+            check("沙盒 prompt 含 6 词沙盒 / 舵机执行器硬锚点 / 排除词指令",
+                  "新垂类 6 词沙盒" in captured["prompt"] and "servo / actuator" in captured["prompt"]
+                  and "-blog -news -amazon -aliexpress" in captured["prompt"])
+            evs = lw._event_dicts(con, "WHERE batch_id=?", (b["id"],))
+            check("propose 写 living_water_events(stage=propose, actor=system) 含 query_ids",
+                  len(evs) == 1 and evs[0]["stage"] == "propose" and evs[0]["actor"] == "system"
+                  and len((evs[0]["metric"] or {}).get("query_ids") or []) == 6, str(evs)[:160])
+            check("propose 写 _activity.jsonl（group=living_water, type=living_water_proposed）",
+                  act.is_file() and any(json.loads(x).get("type") == "living_water_proposed"
+                                        and json.loads(x).get("group") == "living_water"
+                                        for x in act.read_text(encoding="utf-8").splitlines() if x.strip()))
+            # 高相似去重：再来一个 fission，LLM 返回一对近重复新词（本批内去重）
+            def fake_llm_sim(sp, up):
+                return {"queries": ["quantum flux capacitor servo vendor alpha",
+                                    "quantum flux capacitor servo vendor alpha extra"]}
+            res_f = lw.propose_batch(con, mode="fission", target_tree_node_id="ecosystem/kit-shop",
+                                     hypothesis="fission test", llm_fn=fake_llm_sim,
+                                     activity_path=act, today=date(2026, 12, 23))
+            check("高相似去重：近重复词被丢弃，只保留 1 条新词",
+                  len(res_f["queries"]) == 1, str([q["query"] for q in res_f["queries"]]))
+            # 并行沙盒 ≤2：第二个 sandbox 用另一组新词 → ok；approve 两个后第三个 → 409
+            def fake_llm2(sp, up):
+                return {"queries": [
+                    "stepper motor valve control supplier",
+                    "hydraulic actuator excavator parts factory",
+                    "electric linear actuator hospital bed vendor",
+                    "brushless motor drone propeller maker",
+                    "gear motor conveyor belt company",
+                    "voice coil actuator precision stage supplier",
+                ]}
+            res2 = lw.propose_batch(con, mode="sandbox", parent_tree_node_id="industry/animatronics",
+                                    hypothesis="sandbox two", llm_fn=fake_llm2, activity_path=act,
+                                    today=date(2026, 12, 23))
+            lw.approve_batch(con, b["id"], activity_path=act)
+            lw.approve_batch(con, res2["batch"]["id"], activity_path=act)
+            try:
+                lw.propose_batch(con, mode="sandbox", parent_tree_node_id="industry/animatronics",
+                                 hypothesis="sandbox three", llm_fn=fake_llm, activity_path=act,
+                                 today=date(2026, 12, 23))
+                err = None
+            except lw.LivingWaterError as e:
+                err = e
+            check("并行沙盒 ≤2：第 3 个 sandbox propose → 409 sandbox_limit（LLM 未被调用）",
+                  err is not None and err.status_code == 409 and err.reason == "sandbox_limit", str(err))
+        finally:
+            con.close()
+
+
+def test_living_water_approval_edit_stop_promote():
+    print("\n[M13] 活水 审批 / 改词 / 删词 / 止损 / 转正 + 审计事件 + 避坑永久生效")
+    with tempfile.TemporaryDirectory(prefix="wb_lw_flow_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_living_water(con, db_path=dst, backup_dir=Path(tmp) / "bk")
+            act = Path(tmp) / "activity.jsonl"
+            words = ["servo gearbox injection molding supplier", "actuator for packaging machine maker",
+                     "servo motor textile loom vendor", "linear actuator solar tracker factory",
+                     "servo drive forklift pump company", "electric gripper cobot supplier"]
+            words2 = ["brushless motor centrifuge vendor", "actuator for dental chair supplier",
+                      "servo valve hydraulic press maker", "motorized stage microscope company",
+                      "servo feed paper cutter factory", "actuator linear bed lift vendor"]
+            seq = iter([{"queries": words[:3]}, {"queries": words2[:3]}])
+            res = lw.propose_batch(con, mode="fission", target_tree_node_id="ecosystem/kit-shop",
+                                   hypothesis="h1", llm_fn=lambda a, b: next(seq), activity_path=act,
+                                   count=3)
+            b = res["batch"]; qs = res["queries"]
+            # 改词 + 删词（仅 pending_approval）
+            q1, q2, q3 = qs[0]["id"], qs[1]["id"], qs[2]["id"]
+            ed = lw.edit_query(con, q1, "servo gearbox injection molding machine supplier", note="narrow",
+                               activity_path=act)
+            dl = lw.delete_query(con, q3, note="drop", activity_path=act)
+            row1 = _row1(con, "SELECT query, approval_status FROM query_queue WHERE id=?", (q1,))
+            check("edit_query / delete_query：仅 pending_approval 可改删并生效",
+                  ed["query"]["query"] == "servo gearbox injection molding machine supplier"
+                  and dl["deleted"] is True
+                  and _row1(con, "SELECT id FROM query_queue WHERE id=?", (q3,)) is None, str(row1))
+            try:
+                lw.edit_query(con, q1, "actuator for packaging machine maker")
+                dup_err = None
+            except lw.LivingWaterError as e:
+                dup_err = e
+            try:
+                lw.edit_query(con, q1, "   ")
+                empty_err = None
+            except lw.LivingWaterError as e:
+                empty_err = e
+            check("edit_query：重复词 → 409；空查询词 → 400",
+                  dup_err is not None and dup_err.status_code == 409
+                  and empty_err is not None and empty_err.status_code == 400,
+                  "%s / %s" % (dup_err, empty_err))
+            # 再建第二个批次用于 stop
+            res2 = lw.propose_batch(con, mode="fission", target_tree_node_id="ecosystem/ptz",
+                                    hypothesis="h2", llm_fn=lambda a, b: next(seq), activity_path=act,
+                                    count=3)
+            b2 = res2["batch"]; q2s = res2["queries"]
+            # 模拟第一个词已跑（done）不受 stop 影响
+            con.execute("UPDATE query_queue SET status='done', used_on='2026-12-22' WHERE id=?", (q2s[0]["id"],))
+            con.commit()
+            stp = lw.stop_batch(con, b2["id"], note="too broad", activity_path=act)
+            rows2 = {r["id"]: r for r in lw._batch_queries(con, b2["id"])}
+            check("stop_batch：pending 词 → skipped + rejected；已 done 词保持不变",
+                  stp["status"] == "stopped"
+                  and rows2[q2s[0]["id"]]["status"] == "done"
+                  and all(rows2[q2s[i]["id"]]["status"] == "skipped"
+                          and rows2[q2s[i]["id"]]["approval_status"] == "rejected" for i in (1, 2)),
+                  str([(x["status"], x["approval_status"]) for x in rows2.values()]))
+            ev_after_stop = lw._event_dicts(con, "WHERE batch_id=?", (b2["id"],))
+            check("stop_batch 写 living_water_events(stage=stop) + 批次备注 decision_note",
+                  any(e["stage"] == "stop" and (e["metric"] or {}).get("skipped_queries") == 2
+                      for e in ev_after_stop)
+                  and lw._get_batch(con, b2["id"])["decision_note"] == "too broad", str(ev_after_stop)[:140])
+            # approve 第一批
+            ap = lw.approve_batch(con, b["id"], note="looks good", activity_path=act)
+            rows1 = {r["id"]: r for r in lw._batch_queries(con, b["id"])}
+            check("approve_batch：pending_approval → approved，批次 approved + approved_at",
+                  ap["status"] == "approved" and ap.get("approved_queries") == 2
+                  and all(rows1[i]["approval_status"] == "approved" for i in (q1, q2))
+                  and bool(ap["approved_at"]), str(ap)[:160])
+            try:
+                lw.edit_query(con, q1, "servo xyz after approved")
+                e_after = None
+            except lw.LivingWaterError as e:
+                e_after = e
+            check("已批准词不可再改 / 删（仅 pending_approval）", e_after is not None and e_after.status_code == 409)
+            # promote
+            pr = lw.promote_batch(con, b["id"], note="healthy", activity_path=act)
+            check("promote_batch：批次转 promoted + promote 事件 + evaluation",
+                  pr["status"] == "promoted" and pr.get("evaluation", {}).get("metrics", {}).get("queries_total") == 2
+                  and any(e["stage"] == "promote" for e in lw._event_dicts(con, "WHERE batch_id=?", (b["id"],))), str(pr)[:140])
+            events = lw._event_dicts(con, "WHERE batch_id=?", (b["id"],))
+            stages = [e["stage"] for e in events]
+            check("审计链路：propose → edit_query×2 → approve → promote（不可变只增）",
+                  stages.count("edit_query") == 2 and stages.count("approve") == 1
+                  and stages.count("promote") == 1 and stages[0] == "propose", str(stages))
+            evs_act = [json.loads(x) for x in act.read_text(encoding="utf-8").splitlines() if x.strip()]
+            check("_activity.jsonl 记录 living_water 批准/止损/转正/改词/删词（group=living_water）",
+                  {"living_water_proposed", "living_water_edited", "living_water_deleted",
+                   "living_water_approved", "living_water_stopped", "living_water_promoted"}
+                  <= {e.get("type") for e in evs_act}
+                  and all(e.get("group") == "living_water" for e in evs_act if str(e.get("type", "")).startswith("living_water_")),
+                  str(sorted({e.get("type") for e in evs_act}))[:200])
+            # 止损后的词会进入下一次 propose 的避坑 prompt
+            cap = {}
+            def cap_llm(sp, up):
+                cap["prompt"] = up
+                return {"queries": ["servo motor unique new word alpha"]}
+            lw.propose_batch(con, mode="fission", target_tree_node_id="ecosystem/kit-shop",
+                             hypothesis="h3", llm_fn=cap_llm, activity_path=act)
+            check("止损方向永久进入避坑黑名单（下一批 prompt 含被止损词）",
+                  "brushless motor centrifuge vendor" in cap.get("prompt", ""), "")
+            # 已止损批次不可转正
+            try:
+                lw.promote_batch(con, b2["id"])
+                p_err = None
+            except lw.LivingWaterError as e:
+                p_err = e
+            check("已止损批次不可转正 → 409", p_err is not None and p_err.status_code == 409)
+        finally:
+            con.close()
+
+
+def test_living_water_evaluate():
+    print("\n[M14] 活水 evaluate_batch：query_id 穿透血缘 + 6 段漏斗 + 5 类诊断标签 + 审计快照")
+    with tempfile.TemporaryDirectory(prefix="wb_lw_eval_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_living_water(con, db_path=dst, backup_dir=Path(tmp) / "bk")
+            act = Path(tmp) / "activity.jsonl"
+            # b1：healthy（1 词 3 个非鬼屋存活终端 + 邮箱 + 验活 + 出卡 + 回信）
+            b1, q1s = _lw_add_batch(con, "LW-EVAL-01", "industry/robotics", ["q healthy servo"], status="approved",
+                                    statuses=["done"])
+            for i, dom in enumerate(("alpha-one.com", "beta-two.com", "gamma-three.com")):
+                cid = 980101 + i
+                _lw_add_candidate(con, cid, dom, bucket="terminal", status="delivered", verify_status="safe",
+                                  verified_email="a@%s" % dom, emails="a@%s" % dom,
+                                  delivered_on="2026-12-22", sent_on="2026-12-22", name="Maker %d" % i,
+                                  f_what="servo actuator maker")
+                con.execute("INSERT INTO candidate_nodes (candidate_id, tree_node_id, query_id) VALUES (?,?,?)",
+                            (cid, "industry/robotics", q1s[0]))
+            con.execute("INSERT INTO feedback (candidate_id, result, note, logged_at) VALUES (?,?,?,?)",
+                        (980101, "有回复", "", "2026-12-22"))
+            con.commit()
+            ev1 = lw.evaluate_batch(con, b1)
+            m1 = ev1["metrics"]; pq = ev1["per_query"][0]; qm = pq["metrics"]
+            check("evaluate_batch：batch 级 6 段漏斗统计正确（词/域/存活/邮箱/验活/出卡·回信）",
+                  ev1["metrics"]["queries_total"] == 1 and m1["queries_done"] == 1
+                  and m1["new_domains"] == 3 and m1["live_terminal"] == 3 and m1["live_rate"] == 1.0
+                  and m1["with_email"] == 3 and m1["verified_ok"] == 3
+                  and m1["drafted"] == 3 and m1["replied"] == 1, str(m1)[:200])
+            check("evaluate_batch：query_id 级漏斗精确穿透 candidate_nodes.query_id",
+                  qm["new_domains"] == 3 and qm["live_terminal"] == 3 and qm["with_email"] == 3
+                  and qm["verified_ok"] == 3 and qm["drafted"] == 3 and qm["replied"] == 1, str(qm)[:180])
+            check("诊断 healthy_ready_promote（存活非鬼屋终端 ≥3）",
+                  "healthy_ready_promote" in ev1["diagnostic_codes"] and len(ev1["funnel"]) == 6, str(ev1["diagnostic_codes"]))
+            # b2：too_broad_zero_live + stop_recommended（4 个 done 词，10 个新域全 channel_parked，无存活终端）
+            b2, q2s = _lw_add_batch(con, "LW-EVAL-02", "industry/broad", ["q broad 1", "q broad 2", "q broad 3", "q broad 4"],
+                                    status="approved", statuses=["done", "done", "done", "done"])
+            for i in range(10):
+                cid = 980201 + i
+                dom = "broad-%02d.com" % i
+                _lw_add_candidate(con, cid, dom, bucket="channel_parked", status="delivered",
+                                  verify_status="safe", verified_email="x@%s" % dom, emails="x@%s" % dom)
+                con.execute("INSERT INTO candidate_nodes (candidate_id, tree_node_id, query_id) VALUES (?,?,?)",
+                            (cid, "industry/broad", q2s[0]))
+            con.commit()
+            ev2 = lw.evaluate_batch(con, b2)
+            check("诊断 too_broad_zero_live（≥10 域但存活终端 0）+ stop_recommended（跑满 ≥4 词且存活 0）",
+                  ev2["metrics"]["new_domains"] == 10 and ev2["metrics"]["live_terminal"] == 0
+                  and "too_broad_zero_live" in ev2["diagnostic_codes"]
+                  and "stop_recommended" in ev2["diagnostic_codes"], str(ev2["diagnostic_codes"]))
+            check("单条词漏斗：q broad 1 拿到 10 域，其余 done 词 0 域（逐 query 独立）",
+                  ev2["per_query"][0]["metrics"]["new_domains"] == 10
+                  and ev2["per_query"][1]["metrics"]["new_domains"] == 0, str([x["metrics"]["new_domains"] for x in ev2["per_query"]]))
+            # b3：duplicate_overlap（已跑但新域为 0）
+            b3, q3s = _lw_add_batch(con, "LW-EVAL-03", "industry/dup", ["q duplicate overlap"], status="approved", statuses=["done"])
+            ev3 = lw.evaluate_batch(con, b3)
+            check("诊断 duplicate_overlap（已跑但新域为 0）",
+                  ev3["metrics"]["new_domains"] == 0 and "duplicate_overlap" in ev3["diagnostic_codes"],
+                  str(ev3["diagnostic_codes"]))
+            # b4：form_heavy_no_email（存活率达标但有效邮偏低：4 域 / 2 存活终端 / 0 邮箱）
+            b4, q4s = _lw_add_batch(con, "LW-EVAL-04", "industry/forms", ["q form heavy"], status="approved", statuses=["done"])
+            for i, (dom, bkt) in enumerate((("f1.com", "terminal"), ("f2.com", "terminal"),
+                                            ("f3.com", "channel_parked"), ("f4.com", "channel_parked"))):
+                cid = 980401 + i
+                _lw_add_candidate(con, cid, dom, bucket=bkt, status="delivered", verify_status="safe",
+                                  verified_email="", emails="", name="Formco %d" % i)
+                con.execute("INSERT INTO candidate_nodes (candidate_id, tree_node_id, query_id) VALUES (?,?,?)",
+                            (cid, "industry/forms", q4s[0]))
+            con.commit()
+            ev4 = lw.evaluate_batch(con, b4)
+            check("诊断 form_heavy_no_email（存活率 0.5 达标，但有效邮 0/2 偏低）",
+                  ev4["metrics"]["new_domains"] == 4 and ev4["metrics"]["live_terminal"] == 2
+                  and ev4["metrics"]["live_rate"] == 0.5 and ev4["metrics"]["with_email"] == 0
+                  and "form_heavy_no_email" in ev4["diagnostic_codes"], str(ev4["diagnostic_codes"]))
+            # 写事件快照 evaluate
+            ev_w = lw.evaluate_batch(con, b1, write_event=True, actor="user", note="manual", activity_path=act)
+            evs = lw._event_dicts(con, "WHERE batch_id=? AND stage='evaluate'", (b1,))
+            b1_now = lw._get_batch(con, b1)
+            check("evaluate write_event：写 living_water_events(stage=evaluate) 快照 + evaluated_at",
+                  ev_w.get("written") is True and len(evs) == 1 and evs[0]["actor"] == "user"
+                  and (evs[0]["metric"] or {}).get("diagnostic_codes") == ev1["diagnostic_codes"]
+                  and bool(b1_now["evaluated_at"]), str(evs)[:180])
+            # 候选详情 lineage（API 另测，这里验证数据关系）
+            cn = con.execute("SELECT query_id FROM candidate_nodes WHERE candidate_id=980101").fetchall()
+            check("血缘链：candidate 980101 → candidate_nodes.query_id → query_queue.batch_id",
+                  len(cn) == 1 and cn[0][0] == q1s[0]
+                  and _row1(con, "SELECT batch_id FROM query_queue WHERE id=?", (q1s[0],))["batch_id"] == b1, str(cn))
+        finally:
+            con.close()
+
+
+def test_living_water_api_tree_and_touch2_ignored():
+    print("\n[M15] 活水 REST API + /api/tree-graph 新沙盒节点 + 线索 lineage + Touch2 ignored=1 不拦")
+    with tempfile.TemporaryDirectory(prefix="wb_lw_api_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = wdb.get_conn(dst)
+            try:
+                wdb.migrate_living_water(con, db_path=dst, backup_dir=Path(tmp) / "bk")
+            finally:
+                con.close()
+
+            def fake_llm(sp, up):
+                return {"queries": [
+                    "servo actuator for warehouse robot arm -blog -news -amazon -aliexpress",
+                    "linear actuator medical hospital bed supplier -blog -news -amazon -aliexpress",
+                    "servo motor packaging machine manufacturer -blog -news -amazon -aliexpress",
+                    "actuator cnc fixture positioning vendor -blog -news -amazon -aliexpress",
+                    "servo drive agricultural drone sprayer maker -blog -news -amazon -aliexpress",
+                    "electric actuator solar tracker factory -blog -news -amazon -aliexpress",
+                ]}
+            with patch.object(lw.llm_client, "chat_json", side_effect=fake_llm), TestClient(wbapp.app) as client:
+                # 1) propose via API（sandbox 挂到 existing parent leaf 的 trunk）
+                r = client.post("/api/living-water/propose", json={
+                    "mode": "sandbox", "parent_tree_node_id": "industry/animatronics",
+                    "hypothesis": "dental scanner servo", "count": 6})
+                d = r.json()
+                bid = (d.get("batch") or {}).get("id")
+                target = (d.get("batch") or {}).get("target_tree_node_id") or ""
+                check("POST /api/living-water/propose：200 + proposed + 6 词 pending_approval + target 挂在父树干下",
+                      r.status_code == 200 and d.get("ok") is True and d["batch"]["status"] == "proposed"
+                      and len(d.get("queries") or []) == 6 and target == "industry/%s" % d["batch"]["code"].lower()
+                      and all(x["approval_status"] == "pending_approval" for x in d["queries"]), r.text[:220])
+                # 2) list/detail
+                rl = client.get("/api/living-water/batches", params={"tree_node_id": target})
+                dl = rl.json()
+                check("GET /api/living-water/batches：按 tree_node_id 过滤 + 附 evaluation 漏斗/诊断",
+                      rl.status_code == 200 and dl.get("total") == 1 and dl["items"][0]["id"] == bid
+                      and "funnel" in dl["items"][0]["evaluation"] and len(dl["items"][0]["evaluation"]["funnel"]) == 6)
+                rd = client.get("/api/living-water/batches/%d" % bid)
+                dd = rd.json()
+                check("GET /api/living-water/batches/{id}：详情含 batch/queries/evaluation/events/reference_candidates",
+                      rd.status_code == 200 and all(k in dd for k in ("batch", "queries", "evaluation", "events", "reference_candidates"))
+                      and len(dd["queries"]) == 6 and len(dd["events"]) == 1 and dd["events"][0]["stage"] == "propose")
+                # 3) tree-graph pending_approval amber dashed sandbox node
+                rg = client.get("/api/tree-graph")
+                tg = rg.json()
+                node = next((n for n in tg["nodes"] if n["id"] == target), None)
+                idx_node = next((n for n in tg["nodes"] if n["id"] == "industry/animatronics"), None)
+                check("/api/tree-graph：新沙盒节点挂到 parent 树干（industry）+ status=pending_approval",
+                      rg.status_code == 200 and node is not None and node["status"] == "pending_approval"
+                      and node["trunk"] == "industry" and node.get("synthetic") is True
+                      and any(b["id"] == bid for b in (node.get("living_water") or {}).get("batches", []))
+                      and tg["living_water"].get("pending_count") == 1
+                      and idx_node is not None and idx_node["trunk"] == "industry", str(node)[:220])
+                check("/api/tree-graph：by_status 含 pending_approval 1；节点 living_water.events 含 propose",
+                      tg["stats"]["by_status"].get("pending_approval") == 1
+                      and any(e["stage"] == "propose" for e in (node.get("living_water") or {}).get("events", [])))
+                # 4) edit / delete pending_approval via API
+                qid0 = d["queries"][0]["id"]
+                qid1 = d["queries"][1]["id"]
+                rp = client.patch("/api/living-water/queries/%d" % qid0, json={"query": "servo actuator warehouse robot arm supplier -blog -news -amazon -aliexpress"})
+                rd2 = client.request("DELETE", "/api/living-water/queries/%d" % qid1, json={"note": "drop one"})
+                check("PATCH/DELETE /api/living-water/queries/{qid}：改词/删词成功（仅 pending_approval）",
+                      rp.status_code == 200 and rp.json()["query"]["query"].startswith("servo actuator warehouse robot arm supplier")
+                      and rd2.status_code == 200 and rd2.json().get("deleted") is True, rp.text[:150])
+                # 5) approve via API → tree status sandbox
+                ra = client.post("/api/living-water/batches/%d/approve" % bid, json={"note": "ok"})
+                rg2 = client.get("/api/tree-graph").json()
+                node2 = next((n for n in rg2["nodes"] if n["id"] == target), None)
+                check("POST approve：批次 approved + 词 approved；图谱节点转 sandbox",
+                      ra.status_code == 200 and ra.json()["batch"]["status"] == "approved"
+                      and node2 is not None and node2["status"] == "sandbox"
+                      and (node2.get("living_water") or {}).get("status") == "running", ra.text[:160])
+                # 6) evaluate write event via API
+                re_ = client.post("/api/living-water/batches/%d/evaluate" % bid, json={"note": "api eval"})
+                check("POST evaluate：返回 evaluation + written=True",
+                      re_.status_code == 200 and re_.json()["evaluation"].get("written") is True
+                      and len(re_.json()["evaluation"]["funnel"]) == 6, re_.text[:160])
+                # 7) lineage: link a candidate to a batch query and fetch candidate detail
+                con = wdb.get_conn(dst)
+                try:
+                    q_used = _row1(con, "SELECT id, tree_node_id FROM query_queue WHERE batch_id=? LIMIT 1", (bid,))
+                    _lw_add_candidate(con, 980999, "lineage-test.com", bucket="terminal", status="delivered",
+                                      verify_status="safe", verified_email="hi@lineage-test.com",
+                                      emails="hi@lineage-test.com", name="Lineage Co", tree_node_id=q_used["tree_node_id"])
+                    con.execute("INSERT INTO candidate_nodes (candidate_id, tree_node_id, query_id) VALUES (?,?,?)",
+                                (980999, q_used["tree_node_id"], q_used["id"]))
+                    con.commit()
+                finally:
+                    con.close()
+                rc = client.get("/api/candidates/980999")
+                cd = rc.json()
+                lin = cd.get("lineage") or {}
+                check("GET /api/candidates/{id}：lineage 带真实 query_id 与活水批次号 LW-...",
+                      rc.status_code == 200 and q_used["id"] in (lin.get("query_ids") or [])
+                      and any(b.get("code", "").startswith("LW-") for b in (lin.get("living_water_batches") or []))
+                      and "来源词 query_id" in wbapp.STATIC_INDEX.read_text(encoding="utf-8"), str(lin)[:180])
+                # 8) stop via API → tree status stopped
+                rs = client.post("/api/living-water/batches/%d/stop" % bid, json={"note": "stop api"})
+                rg3 = client.get("/api/tree-graph").json()
+                node3 = next((n for n in rg3["nodes"] if n["id"] == target), None)
+                check("POST stop：批次 stopped + 待跑词 skipped/rejected；图谱节点转 stopped",
+                      rs.status_code == 200 and rs.json()["batch"]["status"] == "stopped"
+                      and node3 is not None and node3["status"] == "stopped", str(rs.text)[:160])
+                # 9) 并行 sandbox 上限 API 409（先造 2 个 approved 批次）
+                con = wdb.get_conn(dst)
+                try:
+                    _lw_add_batch(con, "LW-API-LIM1", "industry/l1", ["limit word one"], mode="sandbox", status="approved")
+                    _lw_add_batch(con, "LW-API-LIM2", "industry/l2", ["limit word two"], mode="sandbox", status="running")
+                    con.commit()
+                finally:
+                    con.close()
+            with patch.object(lw.llm_client, "chat_json", side_effect=fake_llm), TestClient(wbapp.app) as client:
+                rlim = client.post("/api/living-water/propose", json={"mode": "sandbox", "parent_tree_node_id": "industry/animatronics", "hypothesis": "lim"})
+                check("POST propose：并行 sandbox 达 2 个（approved/running）→ 409 明确提示",
+                      rlim.status_code == 409 and "并行沙盒批次已达上限" in rlim.text, rlim.text[:160])
+            # 10) Touch2 ignored=1 reply_events 不拦，ignored=0 继续拦
+            con = wdb.get_conn(dst)
+            try:
+                con.execute("DELETE FROM reply_events WHERE candidate_id=989900 OR draft_id=989900")
+                con.execute("INSERT INTO reply_events (folder, uidvalidity, uid, event_type, candidate_id, draft_id, "
+                            "received_at, confirmed, ignored, created_at) VALUES ('INBOX','1','u1','referral',989900,989900,'2026-12-22 10:00:00',0,1,'2026-12-22')")
+                con.commit()
+                locks = touch2._check_locks(con, {"id": 989900, "candidate_id": 989900, "recipient_email": "ign990@example.com"},
+                                            {"verify_status": "safe", "status": "delivered", "bucket": "terminal"})
+                con.execute("INSERT INTO reply_events (folder, uidvalidity, uid, event_type, candidate_id, draft_id, "
+                            "received_at, confirmed, ignored, created_at) VALUES ('INBOX','1','u2','referral',989900,989900,'2026-12-22 11:00:00',0,0,'2026-12-22')")
+                con.commit()
+                locks2 = touch2._check_locks(con, {"id": 989900, "candidate_id": 989900, "recipient_email": "ign990@example.com"},
+                                             {"verify_status": "safe", "status": "delivered", "bucket": "terminal"})
+                check("Touch2 锁：reply_events ignored=1 的 referral 不拦；ignored=0 的继续硬拦",
+                      "reply_event:referral" not in locks["blocked"]
+                      and "reply_event:referral" in locks2["blocked"], "%s / %s" % (locks["blocked"], locks2["blocked"]))
+            finally:
+                con.close()
+
+
+def test_living_water_frontend_static():
+    print("\n[M16] 活水前端静态：控制台抽屉 / 节点活水血缘 / 血缘行 / 图谱琥珀虚线·实线 / 事件分组")
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("活水控制台抽屉：模式/目标节点/假设/seed/条数 + 发起按钮 + 状态筛选 + 列表容器",
+          all(x in html for x in ('id="living-water-drawer"', 'id="lw-mode"', 'value="fission"', 'value="sandbox"',
+                                  'id="lw-node"', 'id="lw-node-label"', 'id="lw-bucket"', 'id="lw-count"',
+                                  'id="lw-hypothesis"', 'id="lw-seeds"', 'id="lw-instruction"',
+                                  'id="lw-propose-btn"', 'id="lw-list"', 'id="lw-status-filter"',
+                                  'data-lwfilter="proposed"', 'data-lwfilter="approved"',
+                                  'data-lwfilter="stopped"', 'data-lwfilter="promoted"')))
+    check("活水前端 JS：控制台/批操作/改删词/节点血缘渲染/事件行 + 全部 API 路径",
+          all(x in html for x in ("function openLivingWaterConsole", "function lwPropose", "function lwBatchAction",
+                                  "function lwSaveQuery", "function lwDeleteQuery", "function renderNodeLiving",
+                                  "function lwEventRow", "function lwFunnelHtml", "function lwDiagHtml",
+                                  "/api/living-water/batches", "/api/living-water/propose",
+                                  "/api/living-water/queries/", "/approve", "/stop", "/promote", "/evaluate")))
+    check("顶部活水徽章为可点击按钮并绑定 openLivingWaterConsole",
+          '<button class="btn sm lw-badge-btn" id="living-water-badge"' in html
+          and "$('#living-water-badge').addEventListener('click', openLivingWaterConsole)" in html)
+    check("节点溯源抽屉：结构化活水批次卡片 + 6 段漏斗 + 诊断徽章 + 单条词归因 + 不可变审计时间线（无 JSON 占位）",
+          "单条查询词精确产出归因" in html and "不可变审计时间线" in html
+          and "阶段 2 预留空槽位" not in html and "JSON.stringify(lw.batches)" not in html
+          and "report-query" not in html)
+    check("线索抽屉来源血缘：真实来源词 query_id + 活水批次 LW-...（去掉「预留阶段3」占位）",
+          "来源词 query_id" in html and "活水批次 <b>" in html
+          and "活水批次 <b>预留（阶段 3）</b>" not in html
+          and "living_water_batches" in html)
+    check("图谱配色：pending_approval 琥珀色虚线 / sandbox 琥珀色实线 / stopped 灰色虚线",
+          "pending_approval: { fill: '#FFFBEB', stroke: '#D97706', dash: '4 3'" in html
+          and "sandbox: { fill: '#FFFBEB', stroke: '#D97706', dash: ''" in html
+          and "stopped: { fill: '#F1F5F9', stroke: '#94A3B8', dash: '4 3'" in html)
+    check("动态筛选：living_water 活水补词胶囊 + TYPE_LABELS/GROUP_BADGE",
+          'data-afilter="living_water"' in html and "living_water_proposed: '活水提议'" in html
+          and "living_water: 'warn'" in html)
+    check("活水控制台抽屉纳入 openSideDrawer 互斥列表 & 清单",
+          "['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer']" in html)
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -3711,7 +4293,11 @@ def main():
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,
                test_touch2_qa, test_touch2_generate_push_api, test_touch2_sync_links,
                test_v32_tree_graph_and_overview, test_v32_frontend_static,
-               test_review_fixes_v32_round3, test_static_page_and_api_alignment, test_launcher_m4):
+               test_review_fixes_v32_round3, test_touch2_generic_prefixes_sync,
+               test_living_water_migration, test_living_water_propose_guards,
+               test_living_water_approval_edit_stop_promote, test_living_water_evaluate,
+               test_living_water_api_tree_and_touch2_ignored, test_living_water_frontend_static,
+               test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

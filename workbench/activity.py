@@ -16,7 +16,7 @@ from workbench.db import feedback_attribution, file_lock
 ROOT = Path(__file__).resolve().parent.parent
 ACTIVITY_FILE = ROOT / "02-线索" / "_activity.jsonl"
 MAX_FIELD_LEN = 80
-GROUPS = ("candidate", "draft", "config", "feedback", "reply", "followup")
+GROUPS = ("candidate", "draft", "config", "feedback", "reply", "followup", "living_water")
 
 _SECRET_RE = re.compile(
     r"(sk-[A-Za-z0-9_\-]{6,}|(?i:(?:api[_-]?key|token|secret|password|passwd|mail_pass)\s*[=:]\s*\S+))")
@@ -53,6 +53,8 @@ def group_of(event_type):
         return "reply"
     if t.startswith("followup"):
         return "followup"
+    if t.startswith("living_water") or t.startswith("lw_"):
+        return "living_water"
     return "other"
 
 

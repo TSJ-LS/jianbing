@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT))
 import ai_draft              # noqa: E402
 import daily_card            # noqa: E402
 import llm_client            # noqa: E402
+import living_water          # noqa: E402
 import outreach_push         # noqa: E402
 import outreach_route        # noqa: E402
 import plan as plan_tool     # noqa: E402
@@ -754,7 +755,7 @@ def _graph_status(node, override=""):
     """节点状态自动推演：sandbox/pending_approval 预留（sources.json status 或 sandbox 树）；
     stopped=已跑词但 0 交付/0 已发/无待跑词且存活<=1；core=有稳定存活终端且有产出；其余 active。"""
     ov = (override or "").strip().lower()
-    if ov in ("sandbox", "pending_approval"):
+    if ov in ("sandbox", "pending_approval", "stopped"):
         return ov
     if node.get("trunk") == "sandbox" or str(node.get("id") or "").startswith("sandbox/"):
         return "sandbox"
@@ -791,6 +792,7 @@ def api_tree_graph():
             "SELECT id, COALESCE(tree_node_id,'') AS tid, COALESCE(bucket_hint,'') AS bucket_hint, "
             "query, status, COALESCE(found_cnt,0) AS found_cnt, used_on FROM query_queue ORDER BY id").fetchall()
         attr = feedback_attribution(con)
+        lw_batches, lw_events = living_water.graph_data(con)
     finally:
         con.close()
     try:
@@ -844,11 +846,76 @@ def api_tree_graph():
     for a in attr:
         if a.get("resolved") and _classify_feedback(a.get("result"))["reply"]:
             _node(a.get("tree_node_id") or "")["replied"] += 1
+    # ── 活水 v3.3：节点真实 living_water + 新沙盒节点挂到 parent_tree_node_id 树干下 ──
+    lw_by_tid, lw_ev_by_tid = {}, {}
+    for _b in lw_batches:
+        lw_by_tid.setdefault(_b.get("target_tree_node_id") or "", []).append(_b)
+    for _e in lw_events:
+        lw_ev_by_tid.setdefault(_e.get("tree_node_id") or "", []).append(_e)
+    _lw_batch_keys = ("id", "code", "mode", "status", "trigger_type", "target_tree_node_id",
+                      "parent_tree_node_id", "bucket_hint", "hypothesis", "decision_note",
+                      "created_at", "approved_at", "evaluated_at", "updated_at", "seed_candidate_ids")
+
+    def _lw_batch_view(b):
+        return {k: b.get(k) for k in _lw_batch_keys}
+
+    def _lw_node_payload(tid):
+        bs = sorted(lw_by_tid.get(tid) or [], key=lambda x: -int(x.get("id") or 0))
+        evs = lw_ev_by_tid.get(tid) or []
+        if not bs and not evs:
+            return _empty_living_water()
+        sts = [(b.get("status") or "").lower() for b in bs]
+        if any(x == "proposed" for x in sts):
+            agg = "pending_approval"
+        elif any(x in ("approved", "running") for x in sts):
+            agg = "running"
+        elif any(x == "promoted" for x in sts):
+            agg = "promoted"
+        elif any(x == "evaluated" for x in sts):
+            agg = "evaluated"
+        elif sts and all(x == "stopped" for x in sts):
+            agg = "stopped"
+        else:
+            agg = "idle"
+        return {"status": agg, "batches": [_lw_batch_view(b) for b in bs],
+                "events": [{"id": e.get("id"), "batch_id": e.get("batch_id"), "query_id": e.get("query_id"),
+                            "stage": e.get("stage"), "note": e.get("note"), "actor": e.get("actor"),
+                            "created_at": e.get("created_at"), "metric": e.get("metric") or {}}
+                           for e in evs]}
+
+    for _b in lw_batches:
+        if (_b.get("mode") or "") != "sandbox":
+            continue
+        _bst = (_b.get("status") or "").lower()
+        _tid = (_b.get("target_tree_node_id") or "").strip()
+        if not _tid or _bst not in ("proposed", "approved", "running", "stopped", "evaluated", "promoted"):
+            continue
+        _parent = (_b.get("parent_tree_node_id") or "").strip()
+        if "/" in _parent:
+            _trunk = _parent.split("/")[0]
+        elif _parent:
+            _trunk = _parent
+        else:
+            _trunk = _tid.split("/")[0] if "/" in _tid else "sandbox"
+        _sn = _node(_tid)
+        _sn["trunk"] = _trunk
+        _sn["synthetic"] = True
+        _leaf_default = _tid.split("/", 1)[1] if "/" in _tid else _tid
+        if not _sn.get("label") or _sn.get("label") == _leaf_default:
+            _hyp = (_b.get("hypothesis") or "").strip()
+            _sn["label"] = "活水·" + (_hyp[:20] if _hyp else (_b.get("code") or _tid))
+        if _bst == "proposed":
+            status_override[_tid] = "pending_approval"
+        elif _bst == "stopped":
+            status_override[_tid] = "stopped"
+        else:
+            status_override[_tid] = "sandbox"
+
     for n in nodes.values():
         n["yield_rate"] = round(n["replied"] / n["sent"], 4) if n["sent"] else 0.0
         n["status"] = _graph_status(n, status_override.get(n["id"], ""))
         n["queries"] = queries_by_tid.get(n["id"], [])
-        n["living_water"] = _empty_living_water()
+        n["living_water"] = _lw_node_payload(n["id"])
 
     all_nodes = list(nodes.values())
     trunks_seen = {n["trunk"] for n in all_nodes}
@@ -869,11 +936,20 @@ def api_tree_graph():
     by_status = {k: 0 for k in GRAPH_STATUS_LABELS}
     for n in all_nodes:
         by_status[n["status"]] = by_status.get(n["status"], 0) + 1
+    if lw_batches:
+        lw_top = {"status": "active", "pending_count": sum(1 for b in lw_batches if (b.get("status") or "").lower() == "proposed"),
+                  "batches": [_lw_batch_view(b) for b in lw_batches],
+                  "events": [{"id": e.get("id"), "batch_id": e.get("batch_id"), "tree_node_id": e.get("tree_node_id"),
+                              "query_id": e.get("query_id"), "stage": e.get("stage"), "note": e.get("note"),
+                              "actor": e.get("actor"), "created_at": e.get("created_at"),
+                              "metric": e.get("metric") or {}} for e in lw_events]}
+    else:
+        lw_top = {"status": "reserved", "batches": [], "events": []}
     return {"generated_at": datetime.now().isoformat(timespec="seconds"),
             "root": {"id": "root", "label": "尖兵获客", **root_stats},
             "trunks": trunks, "nodes": all_nodes,
             "status_labels": GRAPH_STATUS_LABELS, "stats": {"leaf_count": len(all_nodes), "by_status": by_status},
-            "living_water": {"status": "reserved", "batches": [], "events": []}}
+            "living_water": lw_top}
 
 
 # ─────────────────────────── 线索与背调 ───────────────────────────
@@ -957,6 +1033,46 @@ def api_candidates(stage: str = "all", bucket: Optional[str] = None, status: Opt
             "items": items}
 
 
+def _candidate_lineage(con, candidate_id):
+    """candidate_nodes.query_id → query_queue.batch_id → living_water_batches.code（若来自活水）。"""
+    out = {"query_ids": [], "queries": [], "living_water_batches": []}
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "candidate_nodes" not in tables:
+            return out
+        qq_cols = {r[1] for r in con.execute("PRAGMA table_info(query_queue)")} if "query_queue" in tables else set()
+        has_batch = "batch_id" in qq_cols and "living_water_batches" in tables
+        has_origin = "origin" in qq_cols
+        sql = ("SELECT cn.query_id, cn.tree_node_id, q.query AS query_text, q.status AS query_status, "
+               + ("q.batch_id AS batch_id, " if "batch_id" in qq_cols else "NULL AS batch_id, ")
+               + ("COALESCE(q.origin,'manual') AS origin, " if has_origin else "'manual' AS origin, ")
+               + ("b.code AS batch_code, b.mode AS batch_mode, b.status AS batch_status " if has_batch else
+                  "NULL AS batch_code, NULL AS batch_mode, NULL AS batch_status ")
+               + "FROM candidate_nodes cn LEFT JOIN query_queue q ON q.id = cn.query_id "
+               + ("LEFT JOIN living_water_batches b ON b.id = q.batch_id " if has_batch else "")
+               + "WHERE cn.candidate_id=? ORDER BY cn.query_id, cn.tree_node_id")
+        rows = [dict(r) for r in con.execute(sql, (candidate_id,)).fetchall()]
+    except sqlite3.Error:
+        return out
+    seen_q = []
+    batches = []
+    for r in rows:
+        qid = r.get("query_id")
+        if qid is not None and qid not in seen_q:
+            seen_q.append(qid)
+        if r.get("batch_code") and r["batch_code"] not in [x["code"] for x in batches]:
+            batches.append({"code": r["batch_code"], "mode": r.get("batch_mode") or "",
+                            "status": r.get("batch_status") or "", "batch_id": r.get("batch_id")})
+        if qid is not None:
+            out["queries"].append({"query_id": qid, "tree_node_id": r.get("tree_node_id") or "",
+                                   "query": r.get("query_text") or "", "status": r.get("query_status") or "",
+                                   "origin": r.get("origin") or "manual",
+                                   "batch_id": r.get("batch_id"), "batch_code": r.get("batch_code") or ""})
+    out["query_ids"] = seen_q
+    out["living_water_batches"] = batches
+    return out
+
+
 @app.get("/api/candidates/{candidate_id}")
 def api_candidate_detail(candidate_id: int):
     con = get_conn(DB)
@@ -972,9 +1088,10 @@ def api_candidate_detail(candidate_id: int):
             "sku_price_tag, gate_tag, subject, body, qa_passed, qa_errors, card_date, imap_pushed_on, "
             "status, created_at FROM outreach_drafts WHERE candidate_id=? ORDER BY id DESC",
             (candidate_id,)).fetchall()]
+        lineage = _candidate_lineage(con, candidate_id)
     finally:
         con.close()
-    return {"candidate": cand, "drafts": drafts}
+    return {"candidate": cand, "drafts": drafts, "lineage": lineage}
 
 
 @app.patch("/api/candidates/{candidate_id}")
@@ -1872,9 +1989,14 @@ def api_queue(tree_node_id: Optional[str] = None, status: Optional[str] = None):
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     con = get_conn(DB)
     try:
+        qq_cols = {r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
+        extra = ""
+        if "approval_status" in qq_cols:
+            extra = ", COALESCE(batch_id, NULL) AS batch_id, COALESCE(origin,'manual') AS origin, " \
+                    "COALESCE(approval_status,'approved') AS approval_status"
         rows = [dict(r) for r in con.execute(
-            "SELECT id, tree_node_id, bucket_hint, query, status, used_on, found_cnt, created_on "
-            "FROM query_queue" + clause + " ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id",
+            "SELECT id, tree_node_id, bucket_hint, query, status, used_on, found_cnt, created_on" + extra +
+            " FROM query_queue" + clause + " ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id",
             args).fetchall()]
     finally:
         con.close()
@@ -2357,6 +2479,169 @@ def api_followup_skip(followup_id: int, payload: dict = Body(default={})):
     res["activity"] = rec
     res["schedule_note"] = SCHEDULE_NOTE
     return res
+
+
+# ─────────────────────────── 活水 v3.3 阶段 3（受控补词 + 沙盒 + 血缘溯源） ───────────────────────────
+def _lw_err(e):
+    return HTTPException(e.status_code, detail=str(e))
+
+
+@app.get("/api/living-water/batches")
+def api_lw_batches(status: Optional[str] = None, tree_node_id: Optional[str] = None):
+    con = get_conn(DB)
+    try:
+        rows = living_water.list_batches(con, status=status, tree_node_id=tree_node_id)
+    except living_water.LivingWaterError as e:
+        raise _lw_err(e)
+    finally:
+        con.close()
+    return {"total": len(rows), "items": rows}
+
+
+@app.get("/api/living-water/batches/{batch_id}")
+def api_lw_batch_detail(batch_id: int):
+    con = get_conn(DB)
+    try:
+        data = living_water.get_batch_detail(con, batch_id)
+    except living_water.LivingWaterError as e:
+        raise _lw_err(e)
+    finally:
+        con.close()
+    return data
+
+
+@app.post("/api/living-water/propose")
+def api_lw_propose(payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    # 两阶段：先在连接内校验并取上下文 → 主动关连接 → 调 DeepSeek → 重开连接落库
+    con = get_conn(DB)
+    try:
+        try:
+            ctx = living_water.prepare_propose(
+                con, mode=payload.get("mode"), target_tree_node_id=payload.get("target_tree_node_id"),
+                parent_tree_node_id=payload.get("parent_tree_node_id"),
+                bucket_hint=payload.get("bucket_hint") or "terminal",
+                trigger_type=payload.get("trigger_type"),
+                hypothesis=payload.get("hypothesis") or "",
+                seed_candidate_ids=payload.get("seed_candidate_ids"),
+                count=payload.get("count"),
+                instruction=payload.get("instruction") or "",
+            )
+        except living_water.LivingWaterError as e:
+            raise _lw_err(e)
+    finally:
+        con.close()
+    try:
+        generated = living_water.generate_propose_queries(ctx)
+    except living_water.LivingWaterError as e:
+        raise _lw_err(e)
+    except llm_client.LLMError as e:
+        raise HTTPException(502, detail="活水生成失败：%s" % e)
+    con = get_conn(DB)
+    try:
+        res = living_water.save_proposed_batch(con, ctx, generated, actor="user", activity_path=ACTIVITY_FILE)
+    except living_water.LivingWaterError as e:
+        raise _lw_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "batch": res["batch"], "queries": res["queries"],
+            "skipped_duplicates": res.get("skipped_duplicates", 0),
+            "dropped_duplicates": res.get("dropped_duplicates", 0),
+            "schedule_note": SCHEDULE_NOTE}
+
+
+@app.patch("/api/living-water/queries/{qid}")
+def api_lw_edit_query(qid: int, payload: dict = Body(...)):
+    if not isinstance(payload, dict) or "query" not in payload:
+        raise HTTPException(400, detail="必须提供 query")
+    con = get_conn(DB)
+    try:
+        try:
+            res = living_water.edit_query(con, qid, payload.get("query"),
+                                          note=str(payload.get("note") or ""), actor="user",
+                                          activity_path=ACTIVITY_FILE)
+        except living_water.LivingWaterError as e:
+            raise _lw_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "query": res["query"], "unchanged": res.get("unchanged", False)}
+
+
+@app.delete("/api/living-water/queries/{qid}")
+def api_lw_delete_query(qid: int, payload: dict = Body(default={})):
+    payload = payload if isinstance(payload, dict) else {}
+    con = get_conn(DB)
+    try:
+        try:
+            res = living_water.delete_query(con, qid, note=str(payload.get("note") or ""),
+                                            actor="user", activity_path=ACTIVITY_FILE)
+        except living_water.LivingWaterError as e:
+            raise _lw_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "deleted": True, "query_id": res["query_id"], "query": res["query"]}
+
+
+@app.post("/api/living-water/batches/{batch_id}/approve")
+def api_lw_approve(batch_id: int, payload: dict = Body(default={})):
+    payload = payload if isinstance(payload, dict) else {}
+    con = get_conn(DB)
+    try:
+        try:
+            out = living_water.approve_batch(con, batch_id, note=str(payload.get("note") or ""),
+                                             actor="user", activity_path=ACTIVITY_FILE)
+        except living_water.LivingWaterError as e:
+            raise _lw_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "batch": out}
+
+
+@app.post("/api/living-water/batches/{batch_id}/stop")
+def api_lw_stop(batch_id: int, payload: dict = Body(default={})):
+    payload = payload if isinstance(payload, dict) else {}
+    con = get_conn(DB)
+    try:
+        try:
+            out = living_water.stop_batch(con, batch_id, note=str(payload.get("note") or ""),
+                                          actor="user", activity_path=ACTIVITY_FILE)
+        except living_water.LivingWaterError as e:
+            raise _lw_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "batch": out}
+
+
+@app.post("/api/living-water/batches/{batch_id}/promote")
+def api_lw_promote(batch_id: int, payload: dict = Body(default={})):
+    payload = payload if isinstance(payload, dict) else {}
+    con = get_conn(DB)
+    try:
+        try:
+            out = living_water.promote_batch(con, batch_id, note=str(payload.get("note") or ""),
+                                             actor="user", activity_path=ACTIVITY_FILE)
+        except living_water.LivingWaterError as e:
+            raise _lw_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "batch": out}
+
+
+@app.post("/api/living-water/batches/{batch_id}/evaluate")
+def api_lw_evaluate(batch_id: int, payload: dict = Body(default={})):
+    payload = payload if isinstance(payload, dict) else {}
+    con = get_conn(DB)
+    try:
+        try:
+            ev = living_water.evaluate_batch(con, batch_id, write_event=True, actor="user",
+                                             note=str(payload.get("note") or ""),
+                                             activity_path=ACTIVITY_FILE)
+        except living_water.LivingWaterError as e:
+            raise _lw_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "evaluation": ev, "schedule_note": SCHEDULE_NOTE}
 
 
 # ─────────────────────────── 静态单页（M3） ───────────────────────────

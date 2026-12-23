@@ -67,7 +67,11 @@ _SUBJ_PREFIX_RE = re.compile(
     r"^\s*(?:(?:re|aw|sv|vs|fwd?|tr|wg)\s*(?:\[\d+\])?\s*[:：]|回复|答复|转发|回复全部|自動回覆)\s*", re.I)
 _GENERIC_LOCAL_RE = re.compile(
     r"^(info|infodesk|sales|support|contact|hello|hi|office|admin|service|enquiry|inquiry|"
-    r"order|orders|shop|mail|team|marketing|hr|careers)([+._-].*)?$", re.I)
+    r"order|orders|shop|mail|team|marketing|hr|careers|"
+    # 2026-12-23 同步 B 线欧洲职能前缀（status_map.ROLE_LOCALS / outreach_route.ROLE_LOCAL）：
+    # anfrage(德·询价) / pedidos(西·订单) / obchod(捷·商店) / sklep(波·商店) / biuro(波·办公室)
+    # / kontakt(德波·联系) + objednavky(捷·订单，#646 Peckamodel 同为 safe 职能箱)
+    r"anfrage|pedidos|obchod|sklep|biuro|kontakt|objednavky)([+._-].*)?$", re.I)
 
 
 def _sku_tokens(text):
@@ -155,6 +159,7 @@ def _check_locks(con, parent, cand, exclude_followup_id=None, include_status_loc
         rows = _dict_rows(
             con,
             "SELECT event_type, received_at FROM reply_events WHERE (candidate_id=? OR draft_id=?) "
+            "AND COALESCE(ignored, 0) = 0 "
             "AND event_type IN ('replied','referral','bounced','ooo')", (cid, did))
         for r in rows:
             et = (r.get("event_type") or "").strip().lower()
