@@ -402,7 +402,7 @@ def suggest_skus(row, persona, products):
         return _ttl_12v()
 
     # 3) 微舵（SG90/MG90/9g/micro:bit/18-joint/biped）→ weight_g <= 15
-    is_micro = bool(re.search(r"sg-?90|mg-?90|(?<![0-9])9\s*g\b|micro:?bit|18[- ]?joint|biped|双足", text, re.I))
+    is_micro = bool(re.search(r"sg-?90|mg-?90|(?<![0-9])(?:[5-9]|1\d|2[0-5])\s*g\b|micro\s*servo|微舵|微型舵机|micro:?bit|18[- ]?joint|biped|双足", text, re.I))
     is_std = bool(re.search(r"mg-?996|\bstandard\b|标准", text, re.I))
     if is_micro:
         micro = [p for p in ordered(["DS-S006L", "DS-S006M", "DS-R047A"])

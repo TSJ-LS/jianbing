@@ -1652,6 +1652,53 @@ def main():
         check(f"email_hunt: {_p28} 在 GENERIC_LOCAL", _p28 in _eh28.GENERIC_LOCAL)
         check(f"verify_api: {_p28} 在 GENERIC_LOCAL", _p28 in _va28.GENERIC_LOCAL)
 
+    # ── [29] 2026-12-23 阶段 3 配合：approval_status 拦截 / 5–25g 微舵 / 欧洲职能前缀 ──
+    print()
+    print("[29] 阶段 3 配合：approval_status 拦截 / 微舵 5–25g / 欧洲职能前缀")
+    import sqlite3 as _sq29, tempfile as _tf29
+    import harvest_tavily as _ht29
+    import outreach_route as _or29
+    import status_map as _sm29
+    with _tf29.TemporaryDirectory(prefix="t29_", ignore_cleanup_errors=True) as _td29:
+        _qdb29 = Path(_td29) / "q29.db"
+        _q29 = _sq29.connect(str(_qdb29))
+        _q29.executescript("""
+            CREATE TABLE query_queue (
+              id INTEGER PRIMARY KEY, tree_node_id TEXT, bucket_hint TEXT,
+              query TEXT, status TEXT, approval_status TEXT);
+            INSERT INTO query_queue VALUES (1,'x','terminal','q1','pending','approved');
+            INSERT INTO query_queue VALUES (2,'x','terminal','q2','pending','pending');
+            INSERT INTO query_queue VALUES (3,'x','terminal','q3','pending',NULL);
+            INSERT INTO query_queue VALUES (4,'x','channel','q4','pending','rejected');
+            INSERT INTO query_queue VALUES (5,'x','channel','q5','pending','approved');
+        """)
+        _q29.commit()
+        _q29.row_factory = _sq29.Row
+        _taken29 = [r["id"] for r in _ht29.take(_q29, 10, 10)]
+        _q29.close()
+        check("harvest_tavily: approval_status 存在时仅消费 approved/NULL 的词",
+              _taken29 == [1, 3, 5], str(_taken29))
+        _qold29 = _sq29.connect(str(Path(_td29) / "qold29.db"))
+        _qold29.execute("CREATE TABLE query_queue (id INTEGER PRIMARY KEY, bucket_hint TEXT, status TEXT, query TEXT)")
+        check("harvest_tavily: 无 approval_status 列时不追加过滤（旧库兼容）",
+              _ht29._approved_sql(_qold29) == "")
+        _qold29.close()
+
+    _prods29 = _or29.load_products()
+    _iloro29 = {
+        "name": "Ilorobot",
+        "f_what": "教育机器人自研厂，ilo Robot 含 4 个 SmartServo 7V 智能舵机",
+        "f_pain": "每台 ilo Robot 用 4 个 SmartServo 7V",
+        "f_hook": "ilo Robot 每台 4 个 SmartServo 7V 智能舵机（官网 €30/个单卖，POM horn、20g）；可做同规格 7V 智能舵机备选/降本",
+    }
+    _sku29 = [x["id"] for x in _or29.suggest_skus(_iloro29, "mfr_pragmatic", _prods29)]
+    check("suggest_skus: Ilorobot 文本（20g 智能舵机）→ 微舵白名单 DS-S006L/DS-S006M/DS-R047A",
+          _sku29 == ["DS-S006L", "DS-S006M", "DS-R047A"], str(_sku29))
+    _prefs29 = ("anfrage", "pedidos", "obchod", "sklep", "biuro", "kontakt")
+    check("欧洲职能前缀：六个前缀 safe → role 且 outreach_route 判 generic",
+          all(_sm29.map_status("safe", f"{_p}@acme.com") == ("valid", "role")
+              and _or29.is_generic_email(f"{_p}@acme.com") for _p in _prefs29))
+
     return 1 if FAILED else 0
 
 

@@ -110,23 +110,33 @@ def make_blocker(global_ex, extra):
     return blocked
 
 
+def _approved_sql(con):
+    """query_queue 有 approval_status 列时，只消费已审批（或 NULL=默认 approved）的查询。"""
+    cols = {r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
+    if "approval_status" in cols:
+        return " AND COALESCE(approval_status,'approved')='approved'"
+    return ""
+
+
 def queue_status(con):
-    for r in con.execute("SELECT bucket_hint,status,COUNT(*) FROM query_queue "
-                         "GROUP BY bucket_hint,status ORDER BY 1,2"):
+    _ap = _approved_sql(con)
+    for r in con.execute("SELECT bucket_hint,status,COUNT(*) FROM query_queue WHERE 1=1"
+                         + _ap + " GROUP BY bucket_hint,status ORDER BY 1,2"):
         print(f"  {r[0]:<10}{r[1]:<10}{r[2]}")
-    n = con.execute("SELECT COUNT(*) FROM query_queue WHERE status='pending'").fetchone()[0]
+    n = con.execute("SELECT COUNT(*) FROM query_queue WHERE status='pending'" + _ap).fetchone()[0]
     days = n / 12
     tail = ("  ⚠ 低于水位 " + str(LOW_WATERMARK) + "，请补词" if n < LOW_WATERMARK else "")
     print(f"  pending 合计：{n} 条 → 约 {days:.1f} 天（每天 12 条）{tail}")
 
 
 def take(con, n_term, n_chan):
+    _ap = _approved_sql(con)
     term = list(con.execute(
-        "SELECT * FROM query_queue WHERE status='pending' AND bucket_hint='terminal' "
-        "ORDER BY id LIMIT ?", (n_term,)))
+        "SELECT * FROM query_queue WHERE status='pending' AND bucket_hint='terminal'"
+        + _ap + " ORDER BY id LIMIT ?", (n_term,)))
     chan = list(con.execute(
-        "SELECT * FROM query_queue WHERE status='pending' AND bucket_hint='channel' "
-        "ORDER BY id LIMIT ?", (n_chan,)))
+        "SELECT * FROM query_queue WHERE status='pending' AND bucket_hint='channel'"
+        + _ap + " ORDER BY id LIMIT ?", (n_chan,)))
     return term + chan
 
 
@@ -300,7 +310,8 @@ def main():
     print(f"\n合计新域名 {total_new}" + ("（dry-run，未写库）" if a.dry_run else "，已入库"))
 
     if not a.dry_run:
-        left = con.execute("SELECT COUNT(*) FROM query_queue WHERE status='pending'").fetchone()[0]
+        left = con.execute("SELECT COUNT(*) FROM query_queue WHERE status='pending'"
+                           + _approved_sql(con)).fetchone()[0]
         print(f"队列剩余 pending：{left}")
         days = left / 12
         if left < LOW_WATERMARK:
