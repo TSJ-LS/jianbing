@@ -330,6 +330,7 @@ select.input { padding-right: 6px; }
 .lw-events { display: flex; flex-direction: column; gap: 4px; }
 .lw-event { font-size: 11.5px; border-left: 2px solid var(--border-default); padding: 2px 8px; }
 .lw-diag { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.qa-warnings { border: 1px solid #FDE68A; background: #FFFBEB; color: #92400E; border-radius: 9px; padding: 8px 10px; font-size: 12px; margin-top: 8px; line-height: 1.5; }
 
 </style>
 </head>
@@ -553,6 +554,7 @@ select.input { padding-right: 6px; }
           </div>
           <div class="lights" id="qa-lights"></div>
           <ul class="err-list hidden" id="qa-errors"></ul>
+          <div class="qa-warnings hidden" id="qa-warnings"></div>
           <div class="divider"></div>
           <div class="heading-sm">DeepSeek 重写（预览对比，人工采纳）</div>
           <div class="row" id="rewrite-chips">
@@ -1601,6 +1603,7 @@ select.input { padding-right: 6px; }
     $('#qa-lights').innerHTML = '';
     $('#qa-errors').classList.add('hidden');
     $('#qa-errors').innerHTML = '';
+    if ($('#qa-warnings')) { $('#qa-warnings').classList.add('hidden'); $('#qa-warnings').innerHTML = ''; }
     $('#qa-status').textContent = '';
     $('#rewrite-box').classList.add('hidden');
     $('#rewrite-box').innerHTML = '';
@@ -1652,6 +1655,8 @@ select.input { padding-right: 6px; }
     const lights = $('#qa-lights');
     const errBox = $('#qa-errors');
     const status = $('#qa-status');
+    const warnBox = $('#qa-warnings');
+    if (warnBox) { warnBox.classList.add('hidden'); warnBox.innerHTML = ''; }
     if (errorMsg) {
       lights.innerHTML = '';
       errBox.classList.remove('hidden');
@@ -1669,7 +1674,15 @@ select.input { padding-right: 6px; }
       { label: 'qa_check 硬质检', bad: errs.some(e => !QA_PREFIXES.some(p => String(e).indexOf(p) === 0)) }
     ];
     lights.innerHTML = checks.map(c => '<span class="light ' + (c.bad ? 'bad' : 'ok') + '"><span class="light-dot ' + (c.bad ? 'err' : 'ok') + '"></span>' + esc(c.label) + '</span>').join('');
-    status.innerHTML = res && res.passed ? '<span class="badge ok">5 项全部通过</span>' : '<span class="badge err">未通过（' + errs.length + ' 条）</span>';
+    const warns = (res && Array.isArray(res.warnings)) ? res.warnings.filter(x => String(x || '').trim()) : [];
+    status.innerHTML = (res && res.passed ? '<span class="badge ok">5 项全部通过</span>' : '<span class="badge err">未通过（' + errs.length + ' 条）</span>') +
+      (warns.length ? ' <span class="badge warn" title="' + esc(warns.join('；')) + '">人工复核提示（' + warns.length + '）</span>' : '');
+    if (warnBox) {
+      if (warns.length) {
+        warnBox.classList.remove('hidden');
+        warnBox.innerHTML = '<strong>人工复核提示（不阻断保存）</strong>：' + warns.map(x => esc(x)).join('；');
+      } else { warnBox.classList.add('hidden'); warnBox.innerHTML = ''; }
+    }
     if (res && res.words >= 0) {
       $('#ed-words').textContent = res.words + ' 词';
       if (res.word_limit) $('#ed-word-limit').textContent = '上限 ' + res.word_limit + ' 词';
@@ -1729,6 +1742,8 @@ select.input { padding-right: 6px; }
       '<span class="row"><span class="badge ' + (r.qa_passed ? 'ok' : 'err') + '">' + (r.qa_passed ? '5 项校验通过' : '校验未通过') + '</span>' +
       '<span class="badge muted">attempts=' + esc(r.attempts) + '</span><span class="badge muted">' + esc(r.model || '') + '</span></span></div>';
     html += '<div class="ctx-item mb8"><b>改写理由：</b>' + esc(r.rationale || '—') + '</div>';
+    const rwarns = Array.isArray(r.warnings) ? r.warnings.filter(x => String(x || '').trim()) : [];
+    if (rwarns.length) html += '<div class="qa-warnings mb8"><strong>人工复核提示（不阻断采纳）：</strong>' + rwarns.map(x => esc(x)).join('；') + '</div>';
     html += '<div class="ctx-item mb8"><b>SUBJECT：</b>' + esc(r.subject) + '</div>';
     html += '<div class="rewrite-body">' + esc(r.body) + '</div>';
     html += '<div class="row mt8"><span class="chip">hook_type <b>' + esc(r.hook_type) + '</b></span><span class="chip">sku_price_tag <b>' + esc(r.sku_price_tag || '空') + '</b></span><span class="chip">gate_tag <b>' + esc(r.gate_tag || '空') + '</b></span></div>';

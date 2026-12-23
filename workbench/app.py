@@ -1215,6 +1215,24 @@ def api_drafts(date_str: Optional[str] = Query(None, alias="date")):
     return {"dates": dates, "card_date": sel, "count": len(drafts_out), "drafts": drafts_out}
 
 
+def _draft_qa_warnings(subject, body):
+    """v3.4 软兼容透传 B 线 outreach_push.qa_warnings(subject, body)：未合入/异常时返回 []。"""
+    fn = getattr(outreach_push, "qa_warnings", None)
+    if not callable(fn):
+        return []
+    try:
+        out = fn(subject or "", body or "")
+    except Exception:  # noqa: BLE001
+        return []
+    if out is None:
+        return []
+    if isinstance(out, str):
+        return [out.strip()] if out.strip() else []
+    if isinstance(out, (list, tuple, set)):
+        return [str(x).strip() for x in out if str(x).strip()]
+    return [str(out).strip()] if str(out).strip() else []
+
+
 @app.post("/api/drafts/{draft_id}/qa")
 def api_draft_qa(draft_id: int, payload: dict = Body(...)):
     if not isinstance(payload, dict):
@@ -1241,7 +1259,8 @@ def api_draft_qa(draft_id: int, payload: dict = Body(...)):
                                         todo_item=ctx["todo_item"], draft=ctx["draft_rule"],
                                         products_by_id=_products_by_id(), batch=ctx["batch"])
     words = len(outreach_push.content_of(result["body"]).split())
-    return {"passed": not errors, "qa_errors": errors, "words": words,
+    warnings = _draft_qa_warnings(result.get("subject") or "", result.get("body") or "")
+    return {"passed": not errors, "qa_errors": errors, "warnings": warnings, "words": words,
             "word_limit": ai_draft._word_limit(ctx["todo_item"], ctx["todo_item"].get("route_persona") or ""),
             "card_date": ctx["card_date"]}
 
@@ -1357,6 +1376,7 @@ def api_draft_ai_rewrite(draft_id: int, payload: dict = Body(default={})):
         raise HTTPException(400, detail=str(e))
     except llm_client.LLMError as e:
         raise HTTPException(502, detail=str(e))
+    res["warnings"] = _draft_qa_warnings(res.get("subject") or "", res.get("body") or "")
     res["draft_id"] = draft_id
     res["schedule_note"] = SCHEDULE_NOTE
     return res

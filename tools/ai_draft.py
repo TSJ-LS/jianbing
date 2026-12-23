@@ -72,6 +72,13 @@ The string "robotreal.cn" must appear exactly once in the whole body.
 15. Batch quota (applies when batch_size <= 10): at most 3 drafts per hook_type and at most 4 drafts per SKU in the same batch. The payload lists other_hook_counts / other_sku_counts for the OTHER drafts. Choose hook_type and sku_price_tag so that other_count + 1 <= limit. hook_type must be one of: __HOOK_TYPES__.
 16. Do not invent facts, numbers, certifications, customers or suppliers. Stay faithful to candidate context. No reorders, no catalog dump, no meeting/phone links. One core benefit + one CTA.
 17. Obey the operator instruction (field "instruction"); if it conflicts with hard rules, hard rules win. After drafting, recount the content words with the definition in rule 5 before returning; do not claim a word count you did not achieve.
+18. MANDATORY 4-PARAGRAPH STRUCTURE (强制 4 段式): the content MUST be exactly FOUR paragraphs separated by blank lines; NEVER merge the four sentences into one block:
+   - Paragraph 1 (exactly ONE sentence): company/product ice-breaker only. NEVER open with "I'm Suzhi Ou".
+   - Paragraph 2 (exactly ONE sentence): identity ("I'm Suzhi Ou at Shenzhen BianJie Robotics") PLUS "dispatch within 7 days" in the SAME sentence. This naturally satisfies the hard QA that "BianJie" appears in the first two sentences.
+   - Paragraph 3: model/spec matching (use only the chosen SKU / allowed specs).
+   - Paragraph 4 (exactly ONE sentence): the single question-mark CTA ending with "?". No other question marks anywhere.
+19. NO CROSS-PRODUCT SPEC LIFTING / NO RESELLER MISREPRESENTATION (禁止跨产品嫁接参数 / 禁止把第三方经销品当自研): never transplant torque, voltage, weight or dimension specs from another product or SKU onto the chosen SKU. If candidate.f_caution contains "非自研" or "仅经销" (third-party / reseller products), NEVER describe that product as the prospect's own self-developed line, own factory or own brand; describe it only as a distributed / dealer product.
+20. SALUTATION MODE (称呼口径，覆盖 rule 2): when candidate.salutation_mode == "team" OR candidate.contact_name / recipient_name is empty, the greeting MUST be exactly "Hi <Company> team," (use the company name; NEVER address the founder or a named person in that case). Only use "Hi <FirstName>," when a named contact exists AND salutation_mode != "team". Follow payload salutation.required_greeting / force_team when present.
 """.replace("__BANNED_BODY__", ", ".join(outreach_push.BANNED_BODY)) \
    .replace("__BANNED_SUBJECT__", ", ".join(outreach_push.BANNED_SUBJECT)) \
    .replace("__HOOK_TYPES__", " / ".join(HOOK_TYPES))
@@ -145,6 +152,8 @@ def _candidate_payload(con, candidate_id, todo_item):
         raise ValueError("candidate_id=%s 不存在" % candidate_id)
     cand = dict(row)
     ctx = todo_item.get("context") or {}
+    f_caution = ctx.get("f_caution") or cand.get("f_caution") or ""
+    salutation_mode = str(todo_item.get("salutation_mode") or "").strip().lower()
     return {
         "candidate_id": candidate_id,
         "company": todo_item.get("company") or cand.get("company") or cand.get("name") or "",
@@ -154,12 +163,14 @@ def _candidate_payload(con, candidate_id, todo_item):
         "contact_name": todo_item.get("recipient_name") or "",
         "contact_title": todo_item.get("recipient_title") or "",
         "recipient_email": todo_item.get("recipient_email") or "",
+        "salutation_mode": salutation_mode,
         "email_status": cand.get("email_status") or "",
         "verify_status": cand.get("verify_status") or "",
         "f_what": ctx.get("f_what") or cand.get("f_what") or "",
         "f_pain": ctx.get("f_pain") or cand.get("f_pain") or "",
         "f_hook": ctx.get("f_hook") or cand.get("f_hook") or "",
-        "f_caution": ctx.get("f_caution") or cand.get("f_caution") or "",
+        "f_caution": f_caution,
+        "non_self_developed": bool(re.search(r"非自研|仅经销", f_caution)),
         "f_timing": ctx.get("f_timing") or cand.get("f_timing") or "",
         "f_supplier": ctx.get("f_supplier") or cand.get("f_supplier") or "",
     }
@@ -201,9 +212,20 @@ def _build_user_prompt(card_date, instruction, draft, todo_item, candidate, batc
         sku = (d.get("sku_price_tag") or "").split("|")[0].strip()
         if sku:
             sku_counts[sku] = sku_counts.get(sku, 0) + 1
+    sal_mode = str(candidate.get("salutation_mode") or "").strip().lower()
+    contact_name = str(candidate.get("contact_name") or "").strip()
+    company = str(candidate.get("company") or "").strip()
+    force_team = (sal_mode == "team") or (not contact_name)
+    required_greeting = ("Hi %s team," % (company or "team")) if force_team else ""
     payload = {
         "card_date": card_date,
         "instruction": instruction or "Polish the email without changing its core message.",
+        "salutation": {
+            "mode": sal_mode or ("team" if force_team else ""),
+            "contact_name": contact_name,
+            "force_team": force_team,
+            "required_greeting": required_greeting,
+        },
         "current_draft": {
             "subject": draft.get("subject") or "",
             "body": draft.get("body") or "",

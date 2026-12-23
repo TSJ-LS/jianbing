@@ -4138,6 +4138,113 @@ def test_living_water_frontend_static():
           "['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer']" in html)
 
 
+def test_v34_prompt_and_qa_warnings():
+    print("\n[M17] v3.4：4 段式/反串味/称呼口径 Prompt 硬规 + qa_warnings 软兼容透传")
+    sp = ai_draft.SYSTEM_PROMPT
+    check("SYSTEM_PROMPT：强制 4 段式规则齐全（P1 破冰禁 I'm Suzhi Ou / P2 身份+dispatch within 7 days / P3 型号 / P4 单句 ? CTA）",
+          "MANDATORY 4-PARAGRAPH STRUCTURE" in sp and "强制 4 段式" in sp
+          and "Paragraph 1" in sp and "Paragraph 2" in sp and "Paragraph 3" in sp and "Paragraph 4" in sp
+          and "NEVER open with \"I'm Suzhi Ou\"" in sp and "dispatch within 7 days" in sp
+          and "question-mark CTA" in sp)
+    check("SYSTEM_PROMPT：反串味/反经销当自研规则（f_caution 含 非自研/仅经销 → 禁写成对方自研）",
+          "NO CROSS-PRODUCT SPEC LIFTING" in sp and "f_caution" in sp
+          and "非自研" in sp and "仅经销" in sp
+          and "never transplant torque, voltage, weight or dimension specs" in sp)
+    check("SYSTEM_PROMPT：称呼口径（salutation_mode=team 或 recipient_name 空 → Hi <Company> team, 绝不直呼姓名）",
+          "SALUTATION MODE" in sp and 'salutation_mode == "team"' in sp
+          and "contact_name" in sp and "recipient_name" in sp
+          and "Hi <Company> team," in sp and "NEVER address the founder" in sp)
+    # candidate payload：salutation_mode + non_self_developed 标记
+    with tempfile.TemporaryDirectory(prefix="wb_v34_cand_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            todo_item = {"company": "Acme Servos", "recipient_name": "John Founder",
+                         "salutation_mode": "team", "recipient_title": "CEO",
+                         "recipient_email": "john@acme.example", "context": {"f_caution": "仅经销第三方品牌，非自研产线"}}
+            cp = ai_draft._candidate_payload(con, 840, todo_item)
+            check("_candidate_payload：透传 salutation_mode=team + f_caution 非自研/仅经销 → non_self_developed=True",
+                  cp.get("salutation_mode") == "team" and cp.get("non_self_developed") is True
+                  and "仅经销" in cp.get("f_caution", ""), str(cp)[:180])
+        finally:
+            con.close()
+    # prompt payload：team 口径覆盖具名联系人；空联系人同样 team
+    fake_cand = {"candidate_id": 583, "company": "Acme Servos", "contact_name": "John Founder",
+                 "salutation_mode": "team", "f_caution": "仅经销第三方品牌，非自研", "non_self_developed": True}
+    todo_item = {"route_persona": "channel", "route_label": "x", "angle": "x", "country": "Germany",
+                 "allowed_skus": [], "needs_referral_cta": False, "max_words": 100,
+                 "company": "Acme Servos", "salutation_mode": "team", "recipient_name": "John Founder"}
+    draft = {"subject": "s", "body": "b", "require_private_label": True}
+    p1 = json.loads(ai_draft._build_user_prompt("2026-12-21", "", draft, todo_item, fake_cand, [], 583))
+    check("Prompt payload：salutation_mode=team 即使有 recipient_name 也强制 required_greeting=Hi Acme Servos team,",
+          p1["salutation"]["mode"] == "team" and p1["salutation"]["force_team"] is True
+          and p1["salutation"]["required_greeting"] == "Hi Acme Servos team,"
+          and p1["candidate"]["salutation_mode"] == "team"
+          and p1["candidate"]["non_self_developed"] is True, str(p1.get("salutation")))
+    fake_cand2 = {"candidate_id": 583, "company": "Vstone", "contact_name": "", "salutation_mode": ""}
+    todo_item2 = dict(todo_item, salutation_mode="", recipient_name="", company="Vstone")
+    p2 = json.loads(ai_draft._build_user_prompt("2026-12-21", "", draft, todo_item2, fake_cand2, [], 583))
+    check("Prompt payload：recipient_name 为空（salutation_mode 非 team）同样 force_team + Hi Vstone team,",
+          p2["salutation"]["force_team"] is True
+          and p2["salutation"]["required_greeting"] == "Hi Vstone team,", str(p2.get("salutation")))
+    # qa_warnings：真实 B 线函数不存在时返回 []；patch 存在时透传（QA + ai-rewrite）
+    check("当前 outreach_push 尚未合入 qa_warnings（软兼容 getattr 缺失 → []）",
+          getattr(outreach_push, "qa_warnings", None) is None)
+    with tempfile.TemporaryDirectory(prefix="wb_v34_api_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            valid = valid_response(840)
+            with TestClient(wbapp.app) as client:
+                r0 = client.post("/api/drafts/583/qa", json=valid)
+                d0 = r0.json()
+                check("qa（qa_warnings 缺失）：返回 warnings=[]，passed 逻辑不受影响",
+                      r0.status_code == 200 and d0.get("warnings") == [] and d0.get("passed") is True, str(d0)[:180])
+                with patch.object(llm_client, "chat_json", return_value=valid_response(840)), \
+                        TestClient(wbapp.app) as client:
+                    ra0 = client.post("/api/drafts/583/ai-rewrite", json={"instruction": ""})
+                    da0 = ra0.json()
+                check("ai-rewrite（qa_warnings 缺失）：返回 warnings=[]",
+                      ra0.status_code == 200 and da0.get("warnings") == [], str(da0)[:160])
+
+            seen = {}
+
+            def fake_warn(subject, body):
+                seen["subject"] = subject
+                seen["body"] = body
+                return ["主语口径偏宽，已人工复核", "第二段时效需确认"]
+
+            with patch.object(outreach_push, "qa_warnings", side_effect=fake_warn, create=True), \
+                    TestClient(wbapp.app) as client:
+                r1 = client.post("/api/drafts/583/qa", json=valid)
+                d1 = r1.json()
+            check("qa（qa_warnings 存在）：软透传 warnings 数组给前端（含最终 subject/body）",
+                  r1.status_code == 200 and d1.get("warnings") == ["主语口径偏宽，已人工复核", "第二段时效需确认"]
+                  and d1.get("passed") is True
+                  and seen.get("subject") == valid["subject"] and seen.get("body") == valid["body"],
+                  str(d1)[:200])
+            with patch.object(outreach_push, "qa_warnings", return_value=["rewrite 需人工复核"], create=True), \
+                    patch.object(llm_client, "chat_json", return_value=valid_response(840)), \
+                    TestClient(wbapp.app) as client:
+                r2 = client.post("/api/drafts/583/ai-rewrite", json={"instruction": ""})
+                d2 = r2.json()
+            check("ai-rewrite（qa_warnings 存在）：预览响应带 warnings，不改 qa_passed / 不阻断采纳",
+                  r2.status_code == 200 and d2.get("warnings") == ["rewrite 需人工复核"]
+                  and d2.get("qa_passed") is True, str(d2)[:180])
+            # 软兼容：qa_warnings 抛异常也不打断 QA
+            with patch.object(outreach_push, "qa_warnings", side_effect=RuntimeError("boom"), create=True), \
+                    TestClient(wbapp.app) as client:
+                r3 = client.post("/api/drafts/583/qa", json=valid)
+                d3 = r3.json()
+            check("qa（qa_warnings 抛异常）：软兜底返回 warnings=[]，不影响 QA 结果",
+                  r3.status_code == 200 and d3.get("warnings") == [] and d3.get("passed") is True, str(d3)[:140])
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("审稿台前端：QA 状态区含 #qa-warnings，收到非空 warnings 显示琥珀色「人工复核提示」胶囊（不阻断保存）",
+          'id="qa-warnings"' in html and "人工复核提示（" in html
+          and "const warns = (res && Array.isArray(res.warnings))" in html
+          and ".qa-warnings" in html and "不阻断保存" in html)
+    check("ai-rewrite 预览前端：renderRewrite 展示 warnings 人工复核提示",
+          "const rwarns = Array.isArray(r.warnings)" in html and "人工复核提示（不阻断采纳）" in html)
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -4297,6 +4404,7 @@ def main():
                test_living_water_migration, test_living_water_propose_guards,
                test_living_water_approval_edit_stop_promote, test_living_water_evaluate,
                test_living_water_api_tree_and_touch2_ignored, test_living_water_frontend_static,
+               test_v34_prompt_and_qa_warnings,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
