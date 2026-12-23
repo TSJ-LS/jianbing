@@ -64,6 +64,16 @@ SHADOW_JOBS_DDL = """CREATE TABLE IF NOT EXISTS shadow_jobs (
   started_at TEXT,
   finished_at TEXT
 )"""
+SHADOW_PROMOTIONS_DDL = """CREATE TABLE IF NOT EXISTS shadow_promotions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  shadow_candidate_id INTEGER UNIQUE NOT NULL,
+  main_candidate_id INTEGER NOT NULL,
+  root_domain TEXT NOT NULL,
+  tree_node_id TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  promoted_by TEXT DEFAULT 'user',
+  promoted_at TEXT NOT NULL
+)"""
 
 BASELINE_TRUNKS = {"industry": "行业树", "ecosystem": "生态树", "geo": "地域树"}
 
@@ -209,10 +219,12 @@ def init_shadow_db(db_path=SHADOW_DB, main_db_path=MAIN_DB, sources_path=SOURCES
         before = _table_names(con)
         created_base = _copy_base_schema(con, con_main)
         added_qq = _ensure_query_queue_living_columns(con)
-        for ddl in (TREE_NODES_DDL, INTEL_SIGNALS_DDL, SHADOW_JOBS_DDL):
+        for ddl in (TREE_NODES_DDL, INTEL_SIGNALS_DDL, SHADOW_JOBS_DDL, SHADOW_PROMOTIONS_DDL):
             con.execute(ddl)
         con.execute("CREATE INDEX IF NOT EXISTS idx_tree_nodes_trunk ON tree_nodes(trunk)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_shadow_jobs_status ON shadow_jobs(status)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_shadow_promotions_domain "
+                    "ON shadow_promotions(root_domain)")
         tree_added = _sync_baseline_tree_nodes(con, con_main, sources_path)
         con.commit()
         after = _table_names(con)

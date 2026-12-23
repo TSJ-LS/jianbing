@@ -44,6 +44,7 @@ import reply_sync_cron        # noqa: E402
 import touch2                 # noqa: E402
 from workbench import activity as wb_activity   # noqa: E402
 from workbench import mailbox                   # noqa: E402
+from workbench import shadow_cards            # noqa: E402
 from workbench import shadow_db                 # noqa: E402
 from workbench import shadow_trees              # noqa: E402
 from workbench import shadow_worker             # noqa: E402
@@ -3462,6 +3463,56 @@ def api_shadow_status():
         return shadow_worker.status_payload(db_path=SHADOW_DB, main_db_path=DB)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, detail="影子状态获取失败：%s" % e)
+
+
+# ─────────────────────────── v4.0-Shadow Phase 4（模拟卡池 / 人工晋升 / 审计） ───────────────────────────
+@app.get("/api/shadow/cards")
+def api_shadow_cards(tree_node_id: Optional[str] = None, verified_only: Optional[str] = None,
+                     promoted: str = "all", bucket: Optional[str] = None,
+                     limit: int = Query(100)):
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            items = shadow_cards.list_shadow_cards(
+                con, main_db_path=DB, tree_node_id=tree_node_id,
+                verified_only=_shadow_bool(verified_only), promoted=promoted,
+                bucket=bucket, limit=limit)
+        except shadow_cards.CardError as e:
+            raise HTTPException(e.status_code, detail=str(e))
+    finally:
+        con.close()
+    return {"total": len(items), "items": items}
+
+
+@app.post("/api/shadow/cards/{shadow_cid}/promote")
+def api_shadow_promote_card(shadow_cid: str, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    try:
+        cid = int(str(shadow_cid).strip())
+    except (TypeError, ValueError):
+        raise HTTPException(400, detail="shadow_cid 必须是正整数")
+    if cid <= 0:
+        raise HTTPException(400, detail="shadow_cid 必须是正整数")
+    # 唯一写主库动作：必须显式 confirm===True（字符串 "true" 不算）
+    if payload.get("confirm") is not True:
+        raise HTTPException(400, detail="晋升主库必须显式传 confirm=true（人工二次确认）")
+    _ensure_shadow_db()
+    try:
+        res = shadow_cards.promote_shadow_card_to_main(
+            cid, main_db_path=DB, shadow_db_path=SHADOW_DB,
+            activity_path=SHADOW_ACTIVITY_FILE,
+            note=str(payload.get("note") or ""), actor="user")
+    except shadow_cards.CardError as e:
+        raise HTTPException(e.status_code, detail=str(e))
+    except sqlite3.Error as e:
+        raise HTTPException(500, detail="晋升主库失败：%s" % e)
+    return res
+
+
+@app.get("/api/shadow/activity")
+def api_shadow_activity(limit: int = Query(50)):
+    return shadow_cards.read_shadow_activity(activity_path=SHADOW_ACTIVITY_FILE, limit=limit)
 
 
 # ─────────────────────────── 静态单页（M3） ───────────────────────────

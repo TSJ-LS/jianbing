@@ -5879,6 +5879,304 @@ def test_shadow_phase3_tree_radar_worker():
                   [k for k in before if before.get(k) != after.get(k)], prod_shadow_act.exists()))
 
 
+def test_shadow_phase4_cards_and_promote():
+    print("\n[M24] v4.0-Shadow Phase 4：模拟卡池 / 人工晋升主库 / 影子审计 / 前端静态")
+    import hashlib
+
+    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl"]
+
+    def _fp(path):
+        pth = Path(path)
+        stt = pth.stat()
+        return (stt.st_size, stt.st_mtime_ns, hashlib.sha256(pth.read_bytes()).hexdigest())
+
+    before = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
+    with tempfile.TemporaryDirectory(prefix="wb_shadow4_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(tmp) / "shadow_leads.db"
+            shadow_activity = out / "_shadow_activity.jsonl"
+            wbapp.shadow_db.init_shadow_db(db_path=shadow_path, main_db_path=dst,
+                                           sources_path=tools / "sources.json")
+
+            def sdb_conn():
+                con = sqlite3.connect(str(shadow_path))
+                con.row_factory = sqlite3.Row
+                return con
+
+            def sdb_rows(sql, args=()):
+                con = sdb_conn()
+                try:
+                    return [dict(r) for r in con.execute(sql, args).fetchall()]
+                finally:
+                    con.close()
+
+            def sdb_exec(sql, args=()):
+                con = sdb_conn()
+                try:
+                    cur = con.execute(sql, args)
+                    con.commit()
+                    return int(cur.lastrowid)
+                finally:
+                    con.close()
+
+            def ins_shadow(root, **kw):
+                vals = {
+                    "source": "tavily", "handle": "h-" + root, "name": "Shadow " + root,
+                    "company": "Shadow Co " + root, "domain": root, "root_domain": root,
+                    "location": "美国", "status": "enriched", "fetched": 1, "score": 5,
+                    "website": "https://" + root, "bucket": "terminal",
+                    "tree_node_id": "industry/animatronics",
+                    "f_what": root + " 做机器人整机", "f_hook": "需要小型舵机",
+                    "f_pain": "交期与降本", "f_caution": "非 FEETECH 代理",
+                    "f_contact": "Alice", "f_contact_title": "Buyer",
+                    "emails": "sales@" + root, "verified_email": "alice@" + root,
+                    "verify_status": "safe", "verified_on": "2026-12-23",
+                    "found_on": "2026-12-23", "enriched_on": "2026-12-23",
+                }
+                vals.update(kw)
+                cols = list(vals.keys())
+                sql = "INSERT INTO candidates (%s) VALUES (%s)" % (
+                    ", ".join(cols), ", ".join("?" for _ in cols))
+                return sdb_exec(sql, tuple(vals[c] for c in cols))
+
+            mcon = sqlite3.connect(str(dst))
+            mcon.row_factory = sqlite3.Row
+            existing_row = mcon.execute(
+                "SELECT id, root_domain FROM candidates WHERE COALESCE(root_domain,'')<>'' LIMIT 1").fetchone()
+            existing_cid, existing_root = int(existing_row["id"]), str(existing_row["root_domain"])
+            cand_domains = {str(r[0] or "").strip().lower() for r in mcon.execute(
+                "SELECT COALESCE(root_domain, domain) FROM candidates").fetchall()}
+            lead_row = None
+            for lr in mcon.execute("SELECT id, domain FROM leads WHERE COALESCE(domain,'')<>'' ORDER BY id"):
+                if str(lr["domain"] or "").strip().lower() not in cand_domains:
+                    lead_row = lr
+                    break
+            if lead_row is None:
+                lead_row = mcon.execute(
+                    "SELECT id, domain FROM leads WHERE COALESCE(domain,'')<>'' LIMIT 1").fetchone()
+            existing_lead_id, existing_lead_domain = int(lead_row["id"]), str(lead_row["domain"])
+            main_count0 = int(mcon.execute("SELECT COUNT(*) FROM candidates").fetchone()[0])
+            mcon.close()
+
+            c1 = ins_shadow("shadow-promo-a.example", score=10, verify_status="safe")
+            c2 = ins_shadow("shadow-promo-b.example", score=999, verify_status="catch_all")
+            c3 = ins_shadow(existing_root, score=5, verify_status="valid",
+                            domain=existing_root, handle="h-existing-main")
+            c4 = ins_shadow("shadow-rejected.example", status="rejected")
+            c5 = ins_shadow("shadow-incomplete.example", f_hook="")
+            c6 = ins_shadow("shadow-china.example", location="中国")
+            c7 = ins_shadow("shadow-feetech.example", location="德国",
+                            f_what="FEETECH 欧洲经销商，主营舵机与机器人套件")
+            c8 = ins_shadow("shadow-node-child.example", tree_node_id="industry/animatronics/de-sfx")
+            c9 = ins_shadow(existing_lead_domain, handle="h-existing-lead")
+            c10 = ins_shadow("shadow-no-root.example", root_domain="")
+
+            with TestClient(wbapp.app) as client:
+                r_act0 = client.get("/api/shadow/activity")
+                check("M24 GET /api/shadow/activity：文件不存在时安全返回空数组",
+                      r_act0.status_code == 200 and r_act0.json() == [],
+                      "rc=%s body=%s" % (r_act0.status_code, str(r_act0.text)[:120]))
+
+                r_list = client.get("/api/shadow/cards")
+                cards = r_list.json().get("items", []) if r_list.status_code == 200 else []
+                by_id = {c["id"]: c for c in cards}
+                ids = [c["id"] for c in cards]
+                check("M24 GET /api/shadow/cards：只返回已完成基础背调且非 rejected/parked_qdd（过滤 rejected）",
+                      r_list.status_code == 200 and c1 in by_id and c2 in by_id and c3 in by_id
+                      and c5 in by_id and c6 in by_id and c7 in by_id and c8 in by_id
+                      and c9 in by_id and c10 in by_id and c4 not in by_id,
+                      "rc=%s ids=%s" % (r_list.status_code, ids))
+                check("M24 cards 字段齐全（公司/域名/国家/树谱血缘/桶位/f_*/联系人/公开邮箱/Reoon 验活）",
+                      all(k in by_id.get(c1, {}) for k in (
+                          "company", "root_domain", "country", "tree_node_id", "tree_label", "trunk_label",
+                          "bucket", "f_what", "f_hook", "f_pain", "f_caution", "f_contact", "f_contact_title",
+                          "public_email", "public_emails", "verify_status", "verified_email"))
+                      and by_id[c1]["tree_label"] == "animatronics"
+                      and by_id[c1]["trunk_label"] == "行业树"
+                      and by_id[c1]["public_email"] == "alice@shadow-promo-a.example",
+                      "c1=%s" % str(by_id.get(c1, {}))[:240])
+                check("M24 cards 排序：verify_status 有效优先 → score 降序（safe c1 排在 catch_all 高分 c2 前）",
+                      c1 in ids and c2 in ids and ids.index(c1) < ids.index(c2),
+                      "order=%s" % ids)
+                check("M24 cards already_in_main 只读比对主库 candidates：已在主域标 true 并附 main_candidate_id",
+                      by_id[c3]["already_in_main"] is True and by_id[c3]["main_candidate_id"] == existing_cid
+                      and by_id[c1]["already_in_main"] is False and by_id[c1]["promoted"] is False,
+                      "c3 already=%s main=%s c1 already=%s" % (
+                          by_id[c3]["already_in_main"], by_id[c3]["main_candidate_id"],
+                          by_id[c1]["already_in_main"]))
+
+                check("M24 cards already_in_main 只读比对主库 leads.domain：主库 leads 已存在也标 true",
+                      by_id[c9]["already_in_main"] is True and by_id[c9]["main_lead_id"] == existing_lead_id
+                      and by_id[c1]["already_in_main"] is False,
+                      "c9 already=%s lead=%s" % (by_id[c9]["already_in_main"], by_id[c9]["main_lead_id"]))
+
+                r_ver = client.get("/api/shadow/cards?verified_only=true")
+                ver_items = r_ver.json().get("items", []) if r_ver.status_code == 200 else []
+                ver_ids = {c["id"] for c in ver_items}
+                check("M24 GET /api/shadow/cards?verified_only=true：仅 safe/valid/role_account，catch_all 被排除",
+                      r_ver.status_code == 200 and c1 in ver_ids and c3 in ver_ids and c2 not in ver_ids
+                      and all(c.get("verify_status") in ("safe", "valid", "role_account") for c in ver_items),
+                      "ids=%s" % sorted(ver_ids))
+
+                r_tree = client.get("/api/shadow/cards?tree_node_id=industry/animatronics/de-sfx")
+                tree_ids = [c["id"] for c in r_tree.json().get("items", [])] if r_tree.status_code == 200 else []
+                check("M24 GET /api/shadow/cards?tree_node_id：按树节点过滤（含子节点）",
+                      r_tree.status_code == 200 and c8 in tree_ids and c1 not in tree_ids,
+                      "ids=%s" % tree_ids)
+
+                r_bucket = client.get("/api/shadow/cards?bucket=terminal&limit=2")
+                b_items = r_bucket.json().get("items", []) if r_bucket.status_code == 200 else []
+                check("M24 GET /api/shadow/cards?bucket=terminal&limit=2：bucket + limit 生效",
+                      r_bucket.status_code == 200 and len(b_items) == 2
+                      and all(x.get("bucket") == "terminal" for x in b_items),
+                      "len=%d" % len(b_items))
+
+                r_badp = client.get("/api/shadow/cards?promoted=bogus")
+                check("M24 GET /api/shadow/cards?promoted=非法值 → 400",
+                      r_badp.status_code == 400, "rc=%s" % r_badp.status_code)
+
+                # 晋升：confirm 严格校验（缺失 / 字符串 "true" 都拦 400）
+                r_nc = client.post("/api/shadow/cards/%s/promote" % c1, json={})
+                r_sctrue = client.post("/api/shadow/cards/%s/promote" % c1, json={"confirm": "true"})
+                check("M24 POST promote 未传 confirm=true（缺失/字符串）拦 400，不写主库",
+                      r_nc.status_code == 400 and r_sctrue.status_code == 400,
+                      "missing=%s str=%s" % (r_nc.status_code, r_sctrue.status_code))
+
+                # 残缺 / 禁区 / 飞特禁区 / 不存在 / 已拒绝 → 400/404
+                r_inc = client.post("/api/shadow/cards/%s/promote" % c5, json={"confirm": True})
+                r_china = client.post("/api/shadow/cards/%s/promote" % c6, json={"confirm": True})
+                r_feet = client.post("/api/shadow/cards/%s/promote" % c7, json={"confirm": True})
+                r_rej = client.post("/api/shadow/cards/%s/promote" % c4, json={"confirm": True})
+                r_404 = client.post("/api/shadow/cards/999999/promote", json={"confirm": True})
+                r_noroot = client.post("/api/shadow/cards/%s/promote" % c10, json={"confirm": True})
+                check("M24 promote 硬门禁：残缺/root_domain 空/禁区地区/飞特禁区/已拒绝拦 400，不存在拦 404",
+                      r_inc.status_code == 400 and r_noroot.status_code == 400 and r_china.status_code == 400
+                      and r_feet.status_code == 400 and r_rej.status_code == 400 and r_404.status_code == 404,
+                      "incomplete=%s noroot=%s china=%s feetech=%s rejected=%s missing=%s" % (
+                          r_inc.status_code, r_noroot.status_code, r_china.status_code,
+                          r_feet.status_code, r_rej.status_code, r_404.status_code))
+
+                # 主库已有主域 → 409 且附已有 main_candidate_id
+                r_dup_main = client.post("/api/shadow/cards/%s/promote" % c3, json={"confirm": True})
+                r_dup_lead = client.post("/api/shadow/cards/%s/promote" % c9, json={"confirm": True})
+                check("M24 promote 主库已存在主域（candidates 或 leads）→ 409 Conflict（附已有 ID，不覆盖）",
+                      r_dup_main.status_code == 409 and r_dup_lead.status_code == 409
+                      and str(existing_cid) in str(r_dup_main.json().get("detail", ""))
+                      and str(r_dup_main.json().get("detail", "")).find("main_candidate_id") >= 0
+                      and str(existing_lead_id) in str(r_dup_lead.json().get("detail", "")),
+                      "cand_rc=%s lead_rc=%s detail=%s" % (
+                          r_dup_main.status_code, r_dup_lead.status_code, str(r_dup_main.json())[:160]))
+
+                # 正常晋升 c1
+                r_ok = client.post("/api/shadow/cards/%s/promote" % c1,
+                                   json={"confirm": True, "note": "M24 人工确认晋升"})
+                res_ok = r_ok.json() if r_ok.status_code == 200 else {}
+                main_id = res_ok.get("main_candidate_id")
+                mcon = sqlite3.connect(str(dst)); mcon.row_factory = sqlite3.Row
+                mrow = dict(mcon.execute("SELECT * FROM candidates WHERE id=?", (main_id,)).fetchone() or {})
+                mnodes = [dict(x) for x in mcon.execute(
+                    "SELECT candidate_id, tree_node_id, query_id, hit_on FROM candidate_nodes "
+                    "WHERE candidate_id=? AND tree_node_id='industry/animatronics'", (main_id,)).fetchall()]
+                main_count1 = int(mcon.execute("SELECT COUNT(*) FROM candidates").fetchone()[0])
+                mcon.close()
+                check("M24 promote 正常晋升：主库写入 source=shadow_promoted / handle=shadow:domain / status=enriched / delivered_on+sent_on 为空",
+                      r_ok.status_code == 200 and bool(main_id)
+                      and mrow.get("source") == "shadow_promoted"
+                      and mrow.get("handle") == "shadow:shadow-promo-a.example"
+                      and mrow.get("status") == "enriched"
+                      and mrow.get("fetched") == 1
+                      and mrow.get("delivered_on") in (None, "")
+                      and mrow.get("sent_on") in (None, "")
+                      and mrow.get("f_what") == "shadow-promo-a.example 做机器人整机"
+                      and mrow.get("f_hook") == "需要小型舵机"
+                      and mrow.get("f_pain") == "交期与降本"
+                      and mrow.get("root_domain") == "shadow-promo-a.example"
+                      and "[shadow_promoted sid=%s node=industry/animatronics]" % c1 in str(mrow.get("note") or "")
+                      and "M24 人工确认晋升" in str(mrow.get("note") or ""),
+                      "rc=%s row=%s" % (r_ok.status_code, str(mrow)[:300]))
+                check("M24 promote 同步写主库 candidate_nodes（query_id 不跨库搬运，置 NULL）",
+                      len(mnodes) == 1 and mnodes[0].get("query_id") is None
+                      and bool(mnodes[0].get("hit_on")),
+                      "nodes=%s" % mnodes)
+                promos = sdb_rows("SELECT * FROM shadow_promotions WHERE shadow_candidate_id=?", (c1,))
+                check("M24 promote 主库 commit 成功后写 shadow_promotions（唯一追踪行）",
+                      len(promos) == 1 and int(promos[0]["main_candidate_id"]) == int(main_id)
+                      and promos[0]["root_domain"] == "shadow-promo-a.example"
+                      and promos[0]["tree_node_id"] == "industry/animatronics"
+                      and promos[0]["promoted_by"] == "user"
+                      and "M24 人工确认晋升" in str(promos[0]["note"] or ""),
+                      "promos=%s" % promos)
+                act_rows = sdb_rows("SELECT COUNT(*) AS n FROM shadow_promotions")[0]["n"]
+                act_txt = shadow_activity.read_text(encoding="utf-8") if shadow_activity.is_file() else ""
+                check("M24 promote 审计只写 _shadow_activity.jsonl（card_promoted + main_candidate_id），不写 _activity.jsonl",
+                      "shadow_card_promoted" in act_txt and "main_candidate_id=%s" % main_id in act_txt
+                      and not (out / "_activity.jsonl").exists()
+                      and int(act_rows) == 1,
+                      "act_len=%d temp_activity_exists=%s rows=%d" % (
+                          len(act_txt), (out / "_activity.jsonl").exists(), int(act_rows)))
+
+                # 重复晋升 → 409
+                r_dup = client.post("/api/shadow/cards/%s/promote" % c1, json={"confirm": True})
+                mcon = sqlite3.connect(str(dst))
+                main_count2 = int(mcon.execute("SELECT COUNT(*) FROM candidates").fetchone()[0])
+                mcon.close()
+                check("M24 promote 重复晋升 → 409（不产生第二条主库记录）",
+                      r_dup.status_code == 409 and main_count2 == main_count1 == main_count0 + 1
+                      and str(main_id) in str(r_dup.json().get("detail", "")),
+                      "rc=%s count=%s/%s/%s" % (r_dup.status_code, main_count0, main_count1, main_count2))
+
+                r_prom = client.get("/api/shadow/cards?promoted=promoted")
+                r_unprom = client.get("/api/shadow/cards?promoted=unpromoted")
+                prom_ids = {x["id"] for x in r_prom.json().get("items", [])} if r_prom.status_code == 200 else set()
+                unprom_ids = {x["id"] for x in r_unprom.json().get("items", [])} if r_unprom.status_code == 200 else set()
+                r_list2 = client.get("/api/shadow/cards")
+                by_id2 = {x["id"]: x for x in r_list2.json().get("items", [])} if r_list2.status_code == 200 else {}
+                check("M24 cards 晋升后状态刷新：promoted=true / promoted=false 过滤 + already_in_main/promoted 标记",
+                      r_prom.status_code == 200 and r_unprom.status_code == 200
+                      and c1 in prom_ids and c1 not in unprom_ids
+                      and by_id2.get(c1, {}).get("promoted") is True
+                      and by_id2.get(c1, {}).get("already_in_main") is True
+                      and by_id2.get(c1, {}).get("main_candidate_id") == main_id,
+                      "prom=%s unprom_has_c1=%s c1=%s" % (
+                          sorted(prom_ids)[:5], c1 in unprom_ids, str(by_id2.get(c1, {}))[:160]))
+
+                r_act = client.get("/api/shadow/activity?limit=50")
+                act_list = r_act.json() if r_act.status_code == 200 else None
+                check("M24 GET /api/shadow/activity：返回最近 50 条审计（最新在前，含 card_promoted）",
+                      r_act.status_code == 200 and isinstance(act_list, list) and len(act_list) >= 1
+                      and act_list[0].get("action") == "card_promoted"
+                      and str(act_list[0].get("new_val") or "").find("main_candidate_id=%s" % main_id) >= 0,
+                      "rc=%s n=%s first=%s" % (
+                          r_act.status_code, len(act_list) if isinstance(act_list, list) else None,
+                          str(act_list[0])[:200] if act_list else None))
+
+            html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+            need = ("影子实验室（Shadow）", "影子试跑态 · 独立库 shadow_leads.db · 仅验证不出卡 · 主轨零影响",
+                    "实时状态栏", "动态森林与活水控制台", "外部情报雷达", "虚拟模拟卡池",
+                    "手动余量抽验", "立即巡检雷达", "基于此情报生成种树提案", "晋升入主库",
+                    "noopener noreferrer", "/api/shadow/cards", "/api/shadow/activity",
+                    "/api/shadow/radar/signals", "/api/shadow/jobs", "/api/shadow/status",
+                    "shadowSafeHttpUrl", "esc(")
+            missing = [x for x in need if x not in html]
+            check("M24 index.html 影子实验室关键元素 / API / esc / 安全外链齐全",
+                  not missing and 'rel="noopener noreferrer"' in html
+                  and "protocol === 'http:'" in html and "protocol === 'https:'" in html
+                  and not re.search(r'(?:src|href)\s*=\s*["\']https?://', html)
+                  and "<img" not in html,
+                  "missing=%s" % missing)
+            check("M24 index.html 所有动态卡/树/信号/批次渲染走 esc（无新增字面 href=https 外链）",
+                  html.count("esc(") > 300 and "data-shadow-action=\"promote-card\"" in html
+                  and "confirmDialog(" in html and "唯一写入主库 leads.db 的人工动作" in html,
+                  "esc=%d" % html.count("esc("))
+
+        after = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
+        prod_shadow_act = SRC_DIR / "_shadow_activity.jsonl"
+        check("M24 全程生产 leads.db / _activity.jsonl / 生产影子活动日志零改动（size/mtime/sha256 指纹一致）",
+              before == after and not prod_shadow_act.exists(),
+              "changed=%s shadow_act_exists=%s" % (
+                  [k for k in before if before.get(k) != after.get(k)], prod_shadow_act.exists()))
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -6044,6 +6342,7 @@ def main():
                test_v341_final_patch, test_living_water_quote_cleaning,
                test_shadow_phase2_forest_and_living_water,
                test_shadow_phase3_tree_radar_worker,
+               test_shadow_phase4_cards_and_promote,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
