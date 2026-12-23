@@ -1667,7 +1667,7 @@ def main():
               id INTEGER PRIMARY KEY, tree_node_id TEXT, bucket_hint TEXT,
               query TEXT, status TEXT, approval_status TEXT);
             INSERT INTO query_queue VALUES (1,'x','terminal','q1','pending','approved');
-            INSERT INTO query_queue VALUES (2,'x','terminal','q2','pending','pending');
+            INSERT INTO query_queue VALUES (2,'x','terminal','q2','pending','pending_approval');
             INSERT INTO query_queue VALUES (3,'x','terminal','q3','pending',NULL);
             INSERT INTO query_queue VALUES (4,'x','channel','q4','pending','rejected');
             INSERT INTO query_queue VALUES (5,'x','channel','q5','pending','approved');
@@ -1676,7 +1676,7 @@ def main():
         _q29.row_factory = _sq29.Row
         _taken29 = [r["id"] for r in _ht29.take(_q29, 10, 10)]
         _q29.close()
-        check("harvest_tavily: approval_status 存在时仅消费 approved/NULL 的词",
+        check("harvest_tavily: pending_approval 词绝不被选中，approved 词正常选中",
               _taken29 == [1, 3, 5], str(_taken29))
         _qold29 = _sq29.connect(str(Path(_td29) / "qold29.db"))
         _qold29.execute("CREATE TABLE query_queue (id INTEGER PRIMARY KEY, bucket_hint TEXT, status TEXT, query TEXT)")
