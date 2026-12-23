@@ -4302,7 +4302,7 @@ def test_living_water_review_fixes():
                 con.execute("INSERT INTO candidate_nodes (candidate_id, tree_node_id, query_id) VALUES (?,?,?)",
                             (cid, "industry/fix", qfix[0]))
             con.commit()
-            ev_fix = lw.evaluate_batch(con, bfix)
+            ev_fix = lw.evaluate_batch(con, bfix, activity_path=act)
             mf = ev_fix["metrics"]
             check("P1-1/P2-9 evaluate_batch：with_email 仅统计 live_rows（排除 channel）；live_rate 按去重 root_domain（同域多候选不超 100%）",
                   mf["new_domains"] == 3 and mf["live_terminal"] == 3 and mf["with_email"] == 0
@@ -4313,7 +4313,7 @@ def test_living_water_review_fixes():
             bprop, _ = _lw_add_batch(con, "LW-FIX-PROP", "industry/fix", ["promote proposed guard"],
                                      status="proposed")
             try:
-                lw.promote_batch(con, bprop)
+                lw.promote_batch(con, bprop, activity_path=act)
                 pe = None
             except lw.LivingWaterError as e:
                 pe = e
@@ -4356,7 +4356,7 @@ def test_living_water_review_fixes():
                 try:
                     barrier.wait(timeout=10)
                     try:
-                        out = lw.approve_batch(c2, batch_id)
+                        out = lw.approve_batch(c2, batch_id, activity_path=act)
                         outcomes.append(("ok", batch_id, out["status"]))
                     except lw.LivingWaterError as e:
                         outcomes.append(("err", batch_id, e.status_code, e.reason))
@@ -4380,8 +4380,10 @@ def test_living_water_review_fixes():
                         "target_tree_node_id": "industry/fixcode", "parent_tree_node_id": "industry/fixcode",
                         "bucket_hint": "terminal", "seed_candidate_ids": [], "hypothesis": "code guard",
                         "code": "LW-20261223-99", "count": 2}
-            r_c1 = lw.save_proposed_batch(con, dict(ctx_code), {"queries": ["servo fix code alpha query"]})
-            r_c2 = lw.save_proposed_batch(con, dict(ctx_code), {"queries": ["servo fix code beta query"]})
+            r_c1 = lw.save_proposed_batch(con, dict(ctx_code), {"queries": ["servo fix code alpha query"]},
+                                          activity_path=act)
+            r_c2 = lw.save_proposed_batch(con, dict(ctx_code), {"queries": ["servo fix code beta query"]},
+                                          activity_path=act)
             check("P1-5 编号冲突：BEGIN IMMEDIATE 内 exists 复查后重编号，第二批不撞 UNIQUE",
                   r_c1["batch"]["code"] == "LW-20261223-99"
                   and r_c2["batch"]["code"] != r_c1["batch"]["code"]
@@ -4661,6 +4663,104 @@ def test_v341_reply_migration():
           and "if (isMoved)" in html and "else if (isAutoAck)" in html)
 
 
+def test_v341_final_patch():
+    print("\n[M20] 收口补丁：Wheelspin 回执正则 / mark_auto_ack / FB_RESULTS 旧箱迁移 / 生产 activity 不写穿")
+    wheelspin = ("Thanks for getting in touch. We have your message and your ticket number is 196376.\n"
+                 "We answer messages in the order they arrive.\n"
+                 "Reply to this email rather than starting a new one.")
+    extras = [
+        "Your ticket number is 196376",
+        "Your ticket #98765 has been created",
+        "Case ID 4242 assigned",
+        "Case number is 12345",
+        "We have received your inquiry",
+        "We got your email",
+        "We answer messages in the order they arrive.",
+        "Reply to this email rather than starting a new one",
+    ]
+    hits = [bool(rs._AUTO_ACK_RE.search(x)) for x in [wheelspin] + extras]
+    check("M20 Wheelspin 真实客服回执 + 新增高置信工单特征全部命中 _AUTO_ACK_RE", all(hits), str(hits))
+    neg1 = ("Hi, this is Sarah at Animal Makers. Thanks for reaching out! We are interested in your servo "
+            "actuators and would like a quote for 2 units.")
+    neg2 = ("Hello from Tronbots — we saw your email about the pan-tilt servos. Could you share pricing "
+            "and lead time for 50 pcs?")
+    check("M20 真人询盘（Animal Makers / Tronbots）不误伤 auto_ack",
+          not rs._AUTO_ACK_RE.search(neg1) and not rs._AUTO_ACK_RE.search(neg2),
+          "%s / %s" % (bool(rs._AUTO_ACK_RE.search(neg1)), bool(rs._AUTO_ACK_RE.search(neg2))))
+
+    with tempfile.TemporaryDirectory(prefix="wb_final_patch_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = wdb.get_conn(dst)
+            try:
+                con.execute("DELETE FROM reply_events WHERE candidate_id=989901")
+                cur = con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                    "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, "
+                    "confirmed, ignored, created_at) VALUES ('INBOX','1','ma-1','replied','','',"
+                    "'buyer@example.com','Re: servo','looks human','2026-12-22 10:00:00',989901,989901,"
+                    "'in_reply_to',0,0,'2026-12-22')")
+                ev_id = cur.lastrowid
+                con.commit()
+                fb_before = con.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
+            finally:
+                con.close()
+            with TestClient(wbapp.app) as client:
+                r = client.post("/api/replies/%d/confirm" % ev_id, json={"action": "mark_auto_ack"})
+                r2 = client.post("/api/replies/%d/confirm" % ev_id, json={"action": "mark_auto_ack"})
+                pending = client.get("/api/replies", params={"status": "pending"}).json()
+                ign = client.get("/api/replies", params={"status": "ignored"}).json()
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            row = dict(con.execute("SELECT * FROM reply_events WHERE id=?", (ev_id,)).fetchone())
+            fb_after = con.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
+            locks = touch2._check_locks(
+                con, {"id": 989901, "candidate_id": 989901, "recipient_email": "buyer@example.com"},
+                {"verify_status": "safe", "status": "delivered", "bucket": "terminal"})
+            con.close()
+            alines = [json.loads(x) for x in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+            check("M20 mark_auto_ack：改写 event_type=auto_ack + ignored=1、confirmed=0、不写 feedback",
+                  r.status_code == 200 and r.json().get("action") == "mark_auto_ack"
+                  and r.json().get("event_type") == "auto_ack"
+                  and row["event_type"] == "auto_ack" and row["ignored"] == 1 and row["confirmed"] == 0
+                  and fb_after == fb_before, "%s / row=%s" % (r.text[:120], row))
+            check("M20 mark_auto_ack：不锁 Touch 2（auto_ack/feedback 均无锁）；重复操作 409",
+                  "reply_event:auto_ack" not in locks["blocked"] and "feedback" not in locks["blocked"]
+                  and r2.status_code == 409, "%s / %s" % (locks["blocked"], r2.status_code))
+            check("M20 mark_auto_ack：从 pending 消失、ignored 可查、审计记 reply_marked_auto_ack",
+                  all(x["id"] != ev_id for x in pending.get("items", []))
+                  and any(x["id"] == ev_id and x["event_type"] == "auto_ack" for x in ign.get("items", []))
+                  and any(x.get("type") == "reply_marked_auto_ack" for x in alines),
+                  "pending=%s ignored=%s" % (len(pending.get("items", [])), len(ign.get("items", []))))
+            con = wdb.get_conn(dst)
+            try:
+                con.execute("DELETE FROM feedback WHERE candidate_id=989902")
+                con.execute(
+                    "INSERT INTO feedback (candidate_id, draft_id, company, person, email, result, note, logged_at) "
+                    "VALUES (989902, 989902, 'Co', '', '', '旧箱迁移', 'OttoDIY 旧箱迁移备忘', '2026-12-23')")
+                con.commit()
+                locks2 = touch2._check_locks(
+                    con, {"id": 989902, "candidate_id": 989902, "recipient_email": "x@example.com"},
+                    {"verify_status": "safe", "status": "delivered", "bucket": "terminal"})
+            finally:
+                con.close()
+            check("M20 旧箱迁移 feedback 触发 touch2 feedback 硬锁", "feedback" in locks2["blocked"],
+                  str(locks2["blocked"]))
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("M20 前端：FB_RESULTS 含 旧箱迁移（不含回复字样）；replied/referral/ooo 卡片有「标为工单回执」按钮",
+          "const FB_RESULTS = ['已发', '退信', 'OOO休假', '有回复', '索要样品', '成单', '无需求', '旧箱迁移'];" in html
+          and "旧箱迁移" in html and "回复" not in "旧箱迁移"
+          and "const isMarkable = ['replied', 'referral', 'ooo'].includes(r.event_type);" in html
+          and "reply-auto-ack" in html and "标为工单回执" in html
+          and "action === 'mark_auto_ack'" in html and "reply_marked_auto_ack" in html)
+    src_rs = (ROOT / "tools" / "reply_sync.py").read_text(encoding="utf-8")
+    check("M20 reply_sync 正则包含 5 个高置信工单特征（源码核对）",
+          "ticket\\s*(?:number|id|no\\.?|#)\\s*(?:is\\s*)?#?\\d+" in src_rs
+          and "case\\s*(?:number|id|no\\.?|#)\\s*(?:is\\s*)?#?\\d+" in src_rs
+          and "we\\s+(?:have\\s+received|have|got)\\s+your\\s+(?:message|email|inquiry|enquiry)" in src_rs
+          and "answer\\s+messages\\s+in\\s+the\\s+order\\s+they\\s+arrive" in src_rs
+          and "reply\\s+to\\s+this\\s+email\\s+rather\\s+than\\s+starting\\s+a\\s+new\\s+one" in src_rs)
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -4823,6 +4923,7 @@ def main():
                test_living_water_api_tree_and_touch2_ignored, test_living_water_frontend_static,
                test_v34_prompt_and_qa_warnings,
                test_living_water_review_fixes, test_v341_reply_migration,
+               test_v341_final_patch,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()

@@ -1983,14 +1983,14 @@ def api_reply_migrate(reply_id: int, payload: dict = Body(default={})):
 
 @app.post("/api/replies/{reply_id}/confirm")
 def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
-    """人工确认：confirm → 写入 feedback；bounced + mark_invalid=true 才把候选标退信失效；ignore → 忽略。"""
+    """人工确认：confirm → 写入 feedback；bounced + mark_invalid=true 才把候选标退信失效；ignore → 忽略；mark_auto_ack → 改写 auto_ack+ignored（不写 feedback）。"""
     if payload is None:
         payload = {}
     if not isinstance(payload, dict):
         raise HTTPException(400, detail="请求体必须是 JSON 对象")
     action = str(payload.get("action") or "").strip().lower()
-    if action not in ("confirm", "ignore"):
-        raise HTTPException(400, detail="action 只允许 confirm / ignore")
+    if action not in ("confirm", "ignore", "mark_auto_ack"):
+        raise HTTPException(400, detail="action 只允许 confirm / ignore / mark_auto_ack")
     want_invalid = payload.get("mark_invalid") is True
     note_extra = str(payload.get("note") or "").strip()[:300]
     con = get_conn(DB)
@@ -2012,7 +2012,17 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
             raise HTTPException(400, detail="%s 事件不写有效回信 feedback；mailbox_moved 请使用「确认迁移并排期重抓」，auto_ack 请忽略"
                                 % ev.get("event_type"))
         company = ""
-        if action == "ignore":
+        old_type = ev.get("event_type") or ""
+        if action == "mark_auto_ack":
+            cid = ev.get("candidate_id")
+            if cid is not None:
+                cand = con.execute("SELECT company, name FROM candidates WHERE id=?", (cid,)).fetchone()
+                if cand:
+                    company = cand["company"] or cand["name"] or ""
+            con.execute("UPDATE reply_events SET event_type='auto_ack', ignored=1 WHERE id=?", (reply_id,))
+            con.commit()
+            info = {"ok": True, "id": reply_id, "action": "mark_auto_ack", "event_type": "auto_ack"}
+        elif action == "ignore":
             con.execute("UPDATE reply_events SET ignored=1 WHERE id=?", (reply_id,))
             con.commit()
             info = {"ok": True, "id": reply_id, "action": "ignore"}
@@ -2056,10 +2066,16 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
         raise
     finally:
         con.close()
+    if action == "confirm":
+        audit_action, audit_field, audit_new = "confirmed", old_type, (info.get("result") or "有回复")
+    elif action == "mark_auto_ack":
+        audit_action, audit_field, audit_new = "marked_auto_ack", old_type, "auto_ack"
+    else:
+        audit_action, audit_field, audit_new = "ignored", old_type, "忽略"
     rec = wb_activity.log_activity(
-        "reply", reply_id, "confirmed" if action == "confirm" else "ignored",
-        company=company, field=ev.get("event_type") or "", old_val="pending",
-        new_val=(info.get("result") or "忽略"), path=ACTIVITY_FILE)
+        "reply", reply_id, audit_action,
+        company=company, field=audit_field, old_val="pending",
+        new_val=audit_new, path=ACTIVITY_FILE)
     info["activity"] = rec
     info["schedule_note"] = SCHEDULE_NOTE
     return info

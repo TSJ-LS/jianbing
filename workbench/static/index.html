@@ -1251,7 +1251,7 @@ select.input { padding-right: 6px; }
     draft_generated: '生成草稿', draft_pushed: '推草稿箱', draft_saved: '保存草稿', draft_repushed: '安全覆推', draft_sync_sent: '同步已发',
     mode_updated: '策略配置', queue_added: '词库新增', queue_paused: '词库暂停', queue_deleted: '词库删除', feedback_added: '销售反馈',
     reply_replied: '新回信', reply_referral: '转介回信', reply_ooo: 'OOO 自动回复', reply_bounced: '退信',
-    reply_mailbox_moved: '邮箱迁移', reply_auto_ack: '工单自动回执',
+    reply_mailbox_moved: '邮箱迁移', reply_auto_ack: '工单自动回执', reply_marked_auto_ack: '标为工单回执',
     reply_sync: '回信同步', reply_confirmed: '回信入账', reply_ignored: '回信忽略',
     reply_auto_sync: '自动同步', reply_auto_sync_failed: '自动同步失败',
     followup_generated: 'Touch 2 生成', followup_edited: 'Touch 2 修改', followup_pushed: 'Touch 2 推草稿箱', followup_skipped: 'Touch 2 跳过',
@@ -2792,7 +2792,7 @@ select.input { padding-right: 6px; }
   }
 
   // ═════════════════════════ 5. 销售反馈 ═════════════════════════
-  const FB_RESULTS = ['已发', '退信', 'OOO休假', '有回复', '索要样品', '成单', '无需求'];
+  const FB_RESULTS = ['已发', '退信', 'OOO休假', '有回复', '索要样品', '成单', '无需求', '旧箱迁移'];
 
   function showFeedbackSub(sub) {
     const s = sub === 'summary' ? 'summary' : 'fill';
@@ -2865,6 +2865,7 @@ select.input { padding-right: 6px; }
       const isBounce = r.event_type === 'bounced';
       const isMoved = r.event_type === 'mailbox_moved';
       const isAutoAck = r.event_type === 'auto_ack';
+      const isMarkable = ['replied', 'referral', 'ooo'].includes(r.event_type);
       let actHtml = '';
       if (isMoved) {
         actHtml = '<div class="row" style="align-items:center;gap:6px">' +
@@ -2877,6 +2878,7 @@ select.input { padding-right: 6px; }
         actHtml = '<div class="row">' +
           '<button class="btn primary sm reply-confirm" data-rid="' + esc(r.id) + '">确认入账反馈</button>' +
           (isBounce ? '<label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px"><input type="checkbox" class="reply-invalid" data-rid="' + esc(r.id) + '"> 同时标记邮箱退信失效</label>' : '') +
+          (isMarkable ? '<button class="btn sm reply-auto-ack" data-rid="' + esc(r.id) + '">标为工单回执</button>' : '') +
           '<button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button></div>';
       }
       return '<tr data-rid="' + esc(r.id) + '">' +
@@ -2916,11 +2918,14 @@ select.input { padding-right: 6px; }
       if (action === 'confirm') {
         toast('已入账反馈：' + (res.result || '') + (res.validity_marked ? ' · 已标记退信失效' : ''));
         await loadFeedbackTab(true);   // 保留未保存的反馈勾选 / 备注
+      } else if (action === 'mark_auto_ack') {
+        toast('已标为工单回执并忽略（不写 feedback / 不锁 Touch 2）');
+        await loadReplies();
       } else {
         toast('已忽略该条回信/退信');
         await loadReplies();
       }
-    } catch (e) { showErrorModal(action === 'confirm' ? '确认入账失败' : '忽略失败', e); }
+    } catch (e) { showErrorModal(action === 'confirm' ? '确认入账失败' : (action === 'mark_auto_ack' ? '标为工单回执失败' : '忽略失败'), e); }
     finally { btns.forEach(b => { b.disabled = false; }); }
   }
 
@@ -3203,6 +3208,11 @@ select.input { padding-right: 6px; }
         const tr = mg.closest('tr');
         const inp = tr ? tr.querySelector('.r-mig-target') : null;
         replyMigrate(mg.getAttribute('data-rid'), inp ? inp.value.trim() : '', tr);
+        return;
+      }
+      const ma = ev.target.closest('.reply-auto-ack');
+      if (ma) {
+        replyAction(ma.getAttribute('data-rid'), 'mark_auto_ack', false, ma.closest('tr'));
         return;
       }
       const cb = ev.target.closest('.reply-confirm');

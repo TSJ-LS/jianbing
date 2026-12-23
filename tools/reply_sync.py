@@ -59,7 +59,13 @@ _MOVED_RE = re.compile(
     r"\bno\s+longer\s+monitored\b|\bmailbox\s+is\s+closed\b|"
     r"\bhas\s+moved\s+to\b|\bplease\s+contact\b[\s\S]{0,160}?\binstead\b)", re.I)
 _AUTO_ACK_RE = re.compile(
-    r"(?:\bticket\b[\s\S]{0,100}?\breceived\b|\brequest\s+has\s+been\s+received\b|"
+    r"(?:\bticket\b[\s\S]{0,100}?\breceived\b|"
+    r"\bticket\s*(?:number|id|no\.?|#)\s*(?:is\s*)?#?\d+|"
+    r"\bcase\s*(?:number|id|no\.?|#)\s*(?:is\s*)?#?\d+|"
+    r"\bwe\s+(?:have\s+received|have|got)\s+your\s+(?:message|email|inquiry|enquiry)\b|"
+    r"\banswer\s+messages\s+in\s+the\s+order\s+they\s+arrive\b|"
+    r"\breply\s+to\s+this\s+email\s+rather\s+than\s+starting\s+a\s+new\s+one\b|"
+    r"\brequest\s+has\s+been\s+received\b|"
     r"\bhubspot[-_ ]?inbox\b|\bzendesk\b|\bfreshdesk\b|\bintercom\b)", re.I)
 _NOISE_TARGET_DOMAINS = {
     "robotreal.cn", "linkedin.com", "facebook.com", "twitter.com", "x.com",
