@@ -1251,6 +1251,7 @@ select.input { padding-right: 6px; }
     draft_generated: '生成草稿', draft_pushed: '推草稿箱', draft_saved: '保存草稿', draft_repushed: '安全覆推', draft_sync_sent: '同步已发',
     mode_updated: '策略配置', queue_added: '词库新增', queue_paused: '词库暂停', queue_deleted: '词库删除', feedback_added: '销售反馈',
     reply_replied: '新回信', reply_referral: '转介回信', reply_ooo: 'OOO 自动回复', reply_bounced: '退信',
+    reply_mailbox_moved: '邮箱迁移', reply_auto_ack: '工单自动回执',
     reply_sync: '回信同步', reply_confirmed: '回信入账', reply_ignored: '回信忽略',
     reply_auto_sync: '自动同步', reply_auto_sync_failed: '自动同步失败',
     followup_generated: 'Touch 2 生成', followup_edited: 'Touch 2 修改', followup_pushed: 'Touch 2 推草稿箱', followup_skipped: 'Touch 2 跳过',
@@ -2622,18 +2623,17 @@ select.input { padding-right: 6px; }
   function renderNodeLiving(n, seq) {
     const box = $('#node-living'); if (!box) return;
     const lw = n.living_water || { status: 'reserved', batches: [], events: [] };
-    if (!lw.batches || !lw.batches.length) {
-      box.innerHTML = '<div class="card" style="background:var(--bg-subtle)"><div class="card-title"><span>活水血缘与溯源日志</span>' +
-        '<span class="badge warn">' + esc(lw.status || 'reserved') + '</span></div>' +
-        '<div class="empty">该节点暂无活水批次（阶段 3 已启用：点顶部「活水待审批」打开控制台发起裂变 / 沙盒）</div></div>';
-      return;
-    }
     box.innerHTML = '<div class="empty">加载活水漏斗、单条词归因与审计时间线…</div>';
     api('/api/living-water/batches?tree_node_id=' + encodeURIComponent(n.id)).then(data => {
       if (seq !== state.nodeDrawer.seq) return;
       const items = (data && data.items) || [];
       const evs = lw.events || [];
-      if (!items.length) { box.innerHTML = '<div class="card"><div class="empty">该节点暂无活水批次明细</div></div>'; return; }
+      if (!items.length) {
+        box.innerHTML = '<div class="card" style="background:var(--bg-subtle)"><div class="card-title"><span>活水血缘与溯源日志</span>' +
+          '<span class="badge warn">' + esc(lw.status || 'reserved') + '</span></div>' +
+          '<div class="empty">该节点暂无活水批次（阶段 3 已启用：点顶部「活水待审批」打开控制台发起裂变 / 沙盒）</div></div>';
+        return;
+      }
       box.innerHTML = items.map(b => {
         const meta = LW_STATUS_META[b.status] || [b.status || '—', 'muted'];
         const ev = b.evaluation || {};
@@ -2823,7 +2823,8 @@ select.input { padding-right: 6px; }
 
   const REPLY_TYPE_META = {
     replied: { label: '回信', cls: 'ok' }, referral: { label: '转介', cls: 'info' },
-    ooo: { label: 'OOO', cls: 'warn' }, bounced: { label: '退信', cls: 'err' }
+    ooo: { label: 'OOO', cls: 'warn' }, bounced: { label: '退信', cls: 'err' },
+    mailbox_moved: { label: '邮箱迁移', cls: 'warn' }, auto_ack: { label: '工单自动回执', cls: 'muted' }
   };
 
   async function loadReplies() {
@@ -2862,6 +2863,22 @@ select.input { padding-right: 6px; }
     tbody.innerHTML = list.map(r => {
       const meta = REPLY_TYPE_META[r.event_type] || { label: r.event_type || '—', cls: 'muted' };
       const isBounce = r.event_type === 'bounced';
+      const isMoved = r.event_type === 'mailbox_moved';
+      const isAutoAck = r.event_type === 'auto_ack';
+      let actHtml = '';
+      if (isMoved) {
+        actHtml = '<div class="row" style="align-items:center;gap:6px">' +
+          '<input class="r-mig-target" data-rid="' + esc(r.id) + '" value="' + esc(r.migration_target || '') + '" placeholder="目标新域 / 新邮箱" style="min-width:190px;padding:4px 6px;border:1px solid var(--border,#CBD5E1);border-radius:6px;font-size:12px">' +
+          '<button class="btn primary sm reply-migrate" data-rid="' + esc(r.id) + '">确认迁移并排期重抓</button>' +
+          '<button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button></div>';
+      } else if (isAutoAck) {
+        actHtml = '<div class="row"><button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button></div>';
+      } else {
+        actHtml = '<div class="row">' +
+          '<button class="btn primary sm reply-confirm" data-rid="' + esc(r.id) + '">确认入账反馈</button>' +
+          (isBounce ? '<label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px"><input type="checkbox" class="reply-invalid" data-rid="' + esc(r.id) + '"> 同时标记邮箱退信失效</label>' : '') +
+          '<button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button></div>';
+      }
       return '<tr data-rid="' + esc(r.id) + '">' +
         '<td><span class="badge ' + meta.cls + '">' + esc(meta.label) + '</span></td>' +
         '<td><strong>' + esc(r.company || (r.candidate_id ? ('#' + r.candidate_id) : '未匹配')) + '</strong>' +
@@ -2870,12 +2887,24 @@ select.input { padding-right: 6px; }
         '<td style="max-width:340px"><div>' + esc(r.subject || '(无主题)') + '</div><div class="muted">' + esc(r.snippet || '') + '</div></td>' +
         '<td><span class="mono">' + esc(r.match_method || '—') + '</span><div class="muted">' + esc(r.folder || '') + '</div></td>' +
         '<td>' + esc(r.received_at || '—') + '</td>' +
-        '<td><div class="row">' +
-          '<button class="btn primary sm reply-confirm" data-rid="' + esc(r.id) + '">确认入账反馈</button>' +
-          (isBounce ? '<label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px"><input type="checkbox" class="reply-invalid" data-rid="' + esc(r.id) + '"> 同时标记邮箱退信失效</label>' : '') +
-          '<button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button>' +
-        '</div></td></tr>';
+        '<td>' + actHtml + '</td></tr>';
     }).join('');
+  }
+
+  async function replyMigrate(rid, target, rowEl) {
+    if (!target) { toast('请填写目标新域或新邮箱', 'err'); return; }
+    const btns = rowEl ? rowEl.querySelectorAll('button') : [];
+    btns.forEach(b => { b.disabled = true; });
+    try {
+      const res = await api('/api/replies/' + encodeURIComponent(rid) + '/migrate',
+        { method: 'POST', body: { target: target } });
+      const msg = res.created_candidate_id
+        ? ('已确认迁移：新建候选 #' + res.created_candidate_id + '（' + res.target + '）')
+        : ('已确认迁移：原候选 #' + res.candidate_id + ' 邮箱已置顶并清空验活');
+      toast(msg + ' · 已排期重抓');
+      await loadReplies();
+    } catch (e) { showErrorModal('确认迁移失败', e); }
+    finally { btns.forEach(b => { b.disabled = false; }); }
   }
 
   async function replyAction(rid, action, markInvalid, rowEl) {
@@ -3169,6 +3198,13 @@ select.input { padding-right: 6px; }
 
     // 待确认回信 / 退信
     $('#reply-tbody').addEventListener('click', (ev) => {
+      const mg = ev.target.closest('.reply-migrate');
+      if (mg) {
+        const tr = mg.closest('tr');
+        const inp = tr ? tr.querySelector('.r-mig-target') : null;
+        replyMigrate(mg.getAttribute('data-rid'), inp ? inp.value.trim() : '', tr);
+        return;
+      }
       const cb = ev.target.closest('.reply-confirm');
       if (cb) {
         const tr = cb.closest('tr');

@@ -477,69 +477,77 @@ def _event_dicts(con, where="", args=(), limit=None):
 
 # ─────────────────────────── 生成落库 / 审批 / 止损 / 转正 ───────────────────────────
 def save_proposed_batch(con, ctx, generated, actor="system", activity_path=None):
-    """把生成的词落 living_water_batches(proposed) + query_queue(pending_approval) + propose 事件。"""
-    queries = [str(q).strip() for q in (generated.get("queries") if isinstance(generated, dict) else generated) or [] if str(q).strip()]
+    """把生成的词落 living_water_batches(proposed) + query_queue(pending_approval) + propose 事件。
+
+    并行沙盒 ≤2 与批次编号都在 BEGIN IMMEDIATE 写锁内原子复查，避免并发 propose 绕过上限或撞 UNIQUE。
+    """
+    queries = [str(q or "").strip() for q in (generated.get("queries") if isinstance(generated, dict) else generated) or []
+               if str(q or "").strip()]
     if not queries:
         raise LivingWaterError("没有可落库的查询词", 400, "empty_queries")
     queries = queries[:MAX_BATCH_WORDS]
     mode = ctx["mode"]
-    if mode == "sandbox" and _active_sandbox_count(con) >= MAX_ACTIVE_SANDBOX:
-        raise LivingWaterError(
-            "并行沙盒批次已达上限（%d 个 approved/running）" % MAX_ACTIVE_SANDBOX,
-            409, "sandbox_limit")
-    code = ctx.get("code") or _next_batch_code(con)
-    exists = con.execute("SELECT 1 FROM living_water_batches WHERE code=?", (code,)).fetchone()
-    if exists:
-        code = _next_batch_code(con)
-    parent = ctx.get("parent_tree_node_id") or ("sandbox" if mode == "sandbox" else ctx.get("target_tree_node_id"))
-    target = ctx.get("target_tree_node_id") or ""
-    if mode == "sandbox" and not target:
-        trunk = parent.split("/")[0] if "/" in parent else (parent or "sandbox")
-        target = "%s/%s" % (trunk, code.lower())
-    if not target:
-        raise LivingWaterError("fission 必须指定 target_tree_node_id", 400, "missing_target")
-    origin = QUERY_ORIGINS[mode]
-    now = _now()
-    cur = con.execute(
-        "INSERT INTO living_water_batches (code, trigger_type, mode, target_tree_node_id, "
-        "parent_tree_node_id, bucket_hint, seed_candidate_ids, hypothesis, status, decision_note, "
-        "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'proposed','',?,?)",
-        (code, ctx.get("trigger_type") or ("winner_fission" if mode == "fission" else "manual_sandbox"),
-         mode, target, parent, ctx.get("bucket_hint") or "terminal",
-         json.dumps(ctx.get("seed_candidate_ids") or [], ensure_ascii=False),
-         ctx.get("hypothesis") or "", now, now),
-    )
-    batch_id = int(cur.lastrowid)
-    ids = []
-    skipped = 0
-    for q in queries:
-        try:
-            c2 = con.execute(
-                "INSERT INTO query_queue (tree_node_id, bucket_hint, query, status, batch_id, origin, approval_status) "
-                "VALUES (?,?,?,'pending',?,?, 'pending_approval')",
-                (target, ctx.get("bucket_hint") or "terminal", q, batch_id, origin),
-            )
-            ids.append(int(c2.lastrowid))
-        except sqlite3.IntegrityError:
-            skipped += 1
-    if not ids:
-        con.execute("DELETE FROM living_water_batches WHERE id=?", (batch_id,))
+    if con.in_transaction:
+        con.rollback()
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        if mode == "sandbox" and _active_sandbox_count(con) >= MAX_ACTIVE_SANDBOX:
+            raise LivingWaterError(
+                "并行沙盒批次已达上限（%d 个 approved/running）" % MAX_ACTIVE_SANDBOX,
+                409, "sandbox_limit")
+        code = ctx.get("code") or _next_batch_code(con)
+        exists = con.execute("SELECT 1 FROM living_water_batches WHERE code=?", (code,)).fetchone()
+        if exists:
+            code = _next_batch_code(con)
+        parent = ctx.get("parent_tree_node_id") or ("sandbox" if mode == "sandbox" else ctx.get("target_tree_node_id"))
+        target = ctx.get("target_tree_node_id") or ""
+        if mode == "sandbox" and not target:
+            trunk = parent.split("/")[0] if "/" in parent else (parent or "sandbox")
+            target = "%s/%s" % (trunk, code.lower())
+        if not target:
+            raise LivingWaterError("fission 必须指定 target_tree_node_id", 400, "missing_target")
+        origin = QUERY_ORIGINS[mode]
+        now = _now()
+        cur = con.execute(
+            "INSERT INTO living_water_batches (code, trigger_type, mode, target_tree_node_id, "
+            "parent_tree_node_id, bucket_hint, seed_candidate_ids, hypothesis, status, decision_note, "
+            "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'proposed','',?,?)",
+            (code, ctx.get("trigger_type") or ("winner_fission" if mode == "fission" else "manual_sandbox"),
+             mode, target, parent, ctx.get("bucket_hint") or "terminal",
+             json.dumps(ctx.get("seed_candidate_ids") or [], ensure_ascii=False),
+             ctx.get("hypothesis") or "", now, now),
+        )
+        batch_id = int(cur.lastrowid)
+        ids = []
+        skipped = 0
+        for q in queries:
+            try:
+                c2 = con.execute(
+                    "INSERT INTO query_queue (tree_node_id, bucket_hint, query, status, batch_id, origin, approval_status) "
+                    "VALUES (?,?,?,'pending',?,?, 'pending_approval')",
+                    (target, ctx.get("bucket_hint") or "terminal", q, batch_id, origin),
+                )
+                ids.append(int(c2.lastrowid))
+            except sqlite3.IntegrityError:
+                skipped += 1
+        if not ids:
+            raise LivingWaterError("去重后没有新的可入库查询词", 409, "no_new_queries")
+        _add_event(con, batch_id, target, "propose", None,
+                   {"query_ids": ids, "queries": queries, "count": len(ids),
+                    "seed_candidate_ids": ctx.get("seed_candidate_ids") or [],
+                    "mode": mode, "trigger_type": ctx.get("trigger_type") or ""},
+                   note=ctx.get("hypothesis") or "", actor=actor, created_at=now)
         con.commit()
-        raise LivingWaterError("去重后没有新的可入库查询词", 409, "no_new_queries")
-    _add_event(con, batch_id, target, "propose", None,
-               {"query_ids": ids, "queries": queries, "count": len(ids),
-                "seed_candidate_ids": ctx.get("seed_candidate_ids") or [],
-                "mode": mode, "trigger_type": ctx.get("trigger_type") or ""},
-               note=ctx.get("hypothesis") or "", actor=actor, created_at=now)
-    con.commit()
+    except Exception:
+        con.rollback()
+        raise
     _log_activity(activity_path, batch_id, "proposed", code,
-                  "提议 %s（%s · %d 词）" % (code, mode, len(ids)), actor="operator")
+                  "提议 %s（%s · %d 词）" % (code, mode, len(ids)), actor=actor)
     batch = _get_batch(con, batch_id)
     batch["queries"] = _batch_queries(con, batch_id)
     return {"batch": batch, "queries": batch["queries"], "skipped_duplicates": skipped,
             "dropped_duplicates": int((generated or {}).get("dropped_duplicates", 0))
             if isinstance(generated, dict) else 0}
-
 
 def propose_batch(con, mode, target_tree_node_id=None, parent_tree_node_id=None,
                   bucket_hint="terminal", trigger_type=None, hypothesis="",
@@ -556,30 +564,36 @@ def propose_batch(con, mode, target_tree_node_id=None, parent_tree_node_id=None,
 
 
 def approve_batch(con, batch_id, note="", actor="user", activity_path=None):
-    b = _get_batch(con, batch_id)
-    if b["status"] != "proposed":
-        raise LivingWaterError("仅 proposed 批次可审批（当前 %s）" % b["status"], 409, "bad_status")
-    if b["mode"] == "sandbox" and _active_sandbox_count(con, exclude_batch_id=batch_id) >= MAX_ACTIVE_SANDBOX:
-        raise LivingWaterError(
-            "并行沙盒批次已达上限（%d 个 approved/running）" % MAX_ACTIVE_SANDBOX, 409, "sandbox_limit")
-    now = _now()
-    cur = con.execute(
-        "UPDATE query_queue SET approval_status='approved' WHERE batch_id=? AND approval_status='pending_approval'",
-        (int(batch_id),))
-    n = int(cur.rowcount or 0)
-    con.execute(
-        "UPDATE living_water_batches SET status='approved', approved_at=?, decision_note=?, updated_at=? WHERE id=?",
-        (now, str(note or ""), now, int(batch_id)))
-    _add_event(con, batch_id, b["target_tree_node_id"], "approve", None,
-               {"approved_queries": n, "query_ids": [q["id"] for q in b.get("queries") or []]},
-               note=note, actor=actor, created_at=now)
-    con.commit()
+    if con.in_transaction:
+        con.rollback()
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        b = _get_batch(con, batch_id)
+        if b["status"] != "proposed":
+            raise LivingWaterError("仅 proposed 批次可审批（当前 %s）" % b["status"], 409, "bad_status")
+        if b["mode"] == "sandbox" and _active_sandbox_count(con, exclude_batch_id=batch_id) >= MAX_ACTIVE_SANDBOX:
+            raise LivingWaterError(
+                "并行沙盒批次已达上限（%d 个 approved/running）" % MAX_ACTIVE_SANDBOX, 409, "sandbox_limit")
+        now = _now()
+        cur = con.execute(
+            "UPDATE query_queue SET approval_status='approved' WHERE batch_id=? AND approval_status='pending_approval'",
+            (int(batch_id),))
+        n = int(cur.rowcount or 0)
+        con.execute(
+            "UPDATE living_water_batches SET status='approved', approved_at=?, decision_note=?, updated_at=? WHERE id=?",
+            (now, str(note or ""), now, int(batch_id)))
+        _add_event(con, batch_id, b["target_tree_node_id"], "approve", None,
+                   {"approved_queries": n, "query_ids": [q["id"] for q in b.get("queries") or []]},
+                   note=note, actor=actor, created_at=now)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
     _log_activity(activity_path, batch_id, "approved", b.get("code") or "",
-                  "批准 %s（%d 词）" % (b.get("code") or "", n), actor="operator")
+                  "批准 %s（%d 词）" % (b.get("code") or "", n), actor=actor)
     out = _get_batch(con, batch_id)
     out["approved_queries"] = n
     return out
-
 
 def stop_batch(con, batch_id, note="", actor="user", activity_path=None):
     b = _get_batch(con, batch_id)
@@ -603,7 +617,7 @@ def stop_batch(con, batch_id, note="", actor="user", activity_path=None):
                note=note, actor=actor, created_at=now)
     con.commit()
     _log_activity(activity_path, batch_id, "stopped", b.get("code") or "",
-                  "止损 %s（跳过 %d 条未跑词）" % (b.get("code") or "", skipped), actor="operator")
+                  "止损 %s（跳过 %d 条未跑词）" % (b.get("code") or "", skipped), actor=actor)
     out = _get_batch(con, batch_id)
     out["skipped_queries"] = skipped
     return out
@@ -611,8 +625,11 @@ def stop_batch(con, batch_id, note="", actor="user", activity_path=None):
 
 def promote_batch(con, batch_id, note="", actor="user", activity_path=None):
     b = _get_batch(con, batch_id)
-    if b["status"] == "stopped":
-        raise LivingWaterError("已止损批次不可转正", 409, "bad_status")
+    if b["status"] not in ("approved", "running", "evaluated"):
+        if b["status"] == "stopped":
+            raise LivingWaterError("已止损批次不可转正", 409, "bad_status")
+        raise LivingWaterError("仅 approved / running / evaluated 批次可转正（当前 %s）" % b["status"],
+                               409, "bad_status")
     ev = evaluate_batch(con, batch_id)
     now = _now()
     con.execute(
@@ -623,7 +640,7 @@ def promote_batch(con, batch_id, note="", actor="user", activity_path=None):
                note=note, actor=actor, created_at=now)
     con.commit()
     _log_activity(activity_path, batch_id, "promoted", b.get("code") or "",
-                  "转正 %s" % (b.get("code") or ""), actor="operator")
+                  "转正 %s" % (b.get("code") or ""), actor=actor)
     out = _get_batch(con, batch_id)
     out["evaluation"] = eval_batch_for_output(con, batch_id)
     return out
@@ -667,7 +684,7 @@ def edit_query(con, qid, new_query, note="", actor="user", activity_path=None):
                int(qid), {"old": old, "new": nq}, note=note, actor=actor)
     con.commit()
     _log_activity(activity_path, q["batch_id"], "edited", b.get("code") or "",
-                  "改词 #%s：%s → %s" % (qid, old[:30], nq[:30]), actor="operator")
+                  "改词 #%s：%s → %s" % (qid, old[:30], nq[:30]), actor=actor)
     return {"query": _batch_queries_by_id(con, qid), "unchanged": False}
 
 
@@ -679,7 +696,7 @@ def delete_query(con, qid, note="", actor="user", activity_path=None):
                int(qid), {"deleted": True, "query": old}, note=note, actor=actor)
     con.commit()
     _log_activity(activity_path, q["batch_id"], "deleted", b.get("code") or "",
-                  "删词 #%s：%s" % (qid, old[:40]), actor="operator")
+                  "删词 #%s：%s" % (qid, old[:40]), actor=actor)
     return {"deleted": True, "query_id": int(qid), "query": old}
 
 
@@ -723,7 +740,8 @@ def _candidate_metrics(con, cand_ids):
         st = str(r.get("status") or "")
         if st not in ("rejected", "parked_qdd") and str(r.get("bucket") or "").lower() == "terminal":
             live_rows.append(r)
-    with_email = sum(1 for r in rows
+    live_domains = {_domain_of(r) for r in live_rows if _domain_of(r)}
+    with_email = sum(1 for r in live_rows
                      if (r.get("verified_email") or "").strip() or (r.get("emails") or "").strip())
     verified_ok = sum(1 for r in rows
                       if (r.get("verified_email") or "").strip()
@@ -750,7 +768,7 @@ def _candidate_metrics(con, cand_ids):
     nd = len(domains)
     lt = len(live_rows)
     return {"new_domains": nd, "live_terminal": lt,
-            "live_rate": round(lt / float(nd), 4) if nd else 0.0,
+            "live_rate": round(len(live_domains) / float(nd), 4) if nd else 0.0,
             "with_email": with_email, "verified_ok": verified_ok,
             "drafted": drafted, "replied": len(replied_ids),
             "non_anim_live_terminal": non_anim, "candidates": len(rows)}
@@ -858,7 +876,7 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
         con.commit()
         _log_activity(activity_path, batch_id, "evaluated", b.get("code") or "",
                       "评估 %s（diagnostics=%s）" % (b.get("code") or "", ",".join(bcodes) or "无"),
-                      actor="operator")
+                      actor=actor)
         result["event_id"] = eid
         result["written"] = True
     else:

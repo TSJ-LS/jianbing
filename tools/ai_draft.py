@@ -216,7 +216,10 @@ def _build_user_prompt(card_date, instruction, draft, todo_item, candidate, batc
     contact_name = str(candidate.get("contact_name") or "").strip()
     company = str(candidate.get("company") or "").strip()
     force_team = (sal_mode == "team") or (not contact_name)
-    required_greeting = ("Hi %s team," % (company or "team")) if force_team else ""
+    if force_team:
+        required_greeting = ("Hi %s team," % company) if company else "Hi team,"
+    else:
+        required_greeting = ""
     payload = {
         "card_date": card_date,
         "instruction": instruction or "Polish the email without changing its core message.",

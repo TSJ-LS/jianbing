@@ -106,20 +106,28 @@ def ensure_touch2_migration():
 
 
 def ensure_living_water_migration():
-    """活水 v3.3 阶段 3 缺表/缺列（含 query_queue 3 列）时先 backup 再迁移（已就位返回 None）。"""
-    from workbench.db import LIVING_WATER_QUERY_COLUMNS
+    """活水 v3.3 阶段 3 缺表/缺列（含两张活水表自身列与 query_queue 3 列）时先 backup 再迁移（已就位返回 None）。"""
+    from workbench.db import (LIVING_WATER_BATCH_COLUMNS, LIVING_WATER_EVENT_COLUMNS,
+                              LIVING_WATER_QUERY_COLUMNS)
     qq_need = {name for name, _ in LIVING_WATER_QUERY_COLUMNS}
+    batch_need = {name for name, _ in LIVING_WATER_BATCH_COLUMNS}
+    event_need = {name for name, _ in LIVING_WATER_EVENT_COLUMNS}
     try:
         con = _ro_conn()
         try:
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             qq_cols = ({r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
                        if "query_queue" in tables else set())
+            batch_cols = ({r[1] for r in con.execute("PRAGMA table_info(living_water_batches)")}
+                          if "living_water_batches" in tables else set())
+            event_cols = ({r[1] for r in con.execute("PRAGMA table_info(living_water_events)")}
+                          if "living_water_events" in tables else set())
         finally:
             con.close()
     except sqlite3.Error:
         return None
-    if {"living_water_batches", "living_water_events"} <= tables and qq_need <= qq_cols:
+    if ({"living_water_batches", "living_water_events"} <= tables
+            and batch_need <= batch_cols and event_need <= event_cols and qq_need <= qq_cols):
         return None
     from workbench.db import get_conn, migrate_living_water
     con = get_conn(DB)
@@ -144,6 +152,10 @@ def startup_health():
                      if "followup_drafts" in tables else set())
             qqcols = ({r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
                       if "query_queue" in tables else set())
+            lw_batch_cols = ({r[1] for r in con.execute("PRAGMA table_info(living_water_batches)")}
+                             if "living_water_batches" in tables else set())
+            lw_event_cols = ({r[1] for r in con.execute("PRAGMA table_info(living_water_events)")}
+                             if "living_water_events" in tables else set())
         finally:
             con.close()
     except Exception as e:
@@ -175,21 +187,29 @@ def startup_health():
         _miss_fu = sorted(_need_fu - fcols) if _need_fu else ["<列校验不可用>"]
         lines.append("⚠️ followup_drafts 缺列（%s；启动时会先 backup 再迁移）" % ", ".join(_miss_fu))
     try:
-        from workbench.db import LIVING_WATER_QUERY_COLUMNS as _LW_QQ_COLS
+        from workbench.db import (LIVING_WATER_BATCH_COLUMNS as _LW_BATCH_COLS,
+                                  LIVING_WATER_EVENT_COLUMNS as _LW_EVENT_COLS,
+                                  LIVING_WATER_QUERY_COLUMNS as _LW_QQ_COLS)
+        _batch_need = {name for name, _ in _LW_BATCH_COLS}
+        _event_need = {name for name, _ in _LW_EVENT_COLS}
         _qq_need = {name for name, _ in _LW_QQ_COLS}
     except Exception:  # noqa: BLE001
-        _qq_need = set()
-    _lw_tables = {"living_water_batches", "living_water_events"} <= tables
-    _lw_qq = bool(_qq_need) and _qq_need <= qqcols
-    if _lw_tables and _lw_qq:
+        _batch_need, _event_need, _qq_need = set(), set(), set()
+    _lw_ready = ({"living_water_batches", "living_water_events"} <= tables
+                 and (not _batch_need or _batch_need <= lw_batch_cols)
+                 and (not _event_need or _event_need <= lw_event_cols)
+                 and (not _qq_need or _qq_need <= qqcols))
+    if _lw_ready:
         lines.append("✅ 活水表就位（living_water_batches / living_water_events / query_queue 3 列）")
     else:
         _miss = []
-        for _t in ("living_water_batches", "living_water_events"):
+        for _t, _need, _have in (("living_water_batches", _batch_need, lw_batch_cols),
+                                 ("living_water_events", _event_need, lw_event_cols),
+                                 ("query_queue", _qq_need, qqcols)):
             if _t not in tables:
                 _miss.append(_t)
-        if not _lw_qq and _qq_need:
-            _miss += ["query_queue.%s" % n for n in sorted(_qq_need - qqcols)]
+            else:
+                _miss += ["%s.%s" % (_t, n) for n in sorted(_need - _have)]
         lines.append("⚠️ 活水缺表/缺列（%s；启动时会先 backup 再迁移）" % ", ".join(_miss or ["<未知>"]))
 
     try:

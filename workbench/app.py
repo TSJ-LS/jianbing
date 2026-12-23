@@ -849,9 +849,22 @@ def api_tree_graph():
     # ── 活水 v3.3：节点真实 living_water + 新沙盒节点挂到 parent_tree_node_id 树干下 ──
     lw_by_tid, lw_ev_by_tid = {}, {}
     for _b in lw_batches:
-        lw_by_tid.setdefault(_b.get("target_tree_node_id") or "", []).append(_b)
+        _keys = {str(_b.get("target_tree_node_id") or "").strip(),
+                 str(_b.get("parent_tree_node_id") or "").strip()}
+        for _k in _keys:
+            if _k:
+                lw_by_tid.setdefault(_k, []).append(_b)
     for _e in lw_events:
         lw_ev_by_tid.setdefault(_e.get("tree_node_id") or "", []).append(_e)
+    # 父节点也带出挂靠子批次的事件时间线（去重，不重复塞同一事件）
+    for _tid, _bs in lw_by_tid.items():
+        _bids = {_b.get("id") for _b in _bs}
+        _evs = lw_ev_by_tid.setdefault(_tid, [])
+        _seen = {x.get("id") for x in _evs}
+        for _e in lw_events:
+            if _e.get("batch_id") in _bids and _e.get("id") not in _seen:
+                _evs.append(_e)
+                _seen.add(_e.get("id"))
     _lw_batch_keys = ("id", "code", "mode", "status", "trigger_type", "target_tree_node_id",
                       "parent_tree_node_id", "bucket_hint", "hypothesis", "decision_note",
                       "created_at", "approved_at", "evaluated_at", "updated_at", "seed_candidate_ids")
@@ -1411,10 +1424,23 @@ def _sheet_rows(todo, drafts_data, con, updated_cid, updated_draft_status):
                 qa_status, draft_status = (dbrow["qa_errors"] or "质检未通过"), "质检未通过"
             else:
                 qa_status, draft_status = "未落库", "-"
+        subj, body = d.get("subject") or "", d.get("body") or ""
+        warns = _draft_qa_warnings(subj, body)
+        if warns and qa_status and not str(qa_status).startswith(("质检未通过", "未落库", "blocked")):
+            fmt_fn = getattr(outreach_push, "_qa_status_with_warnings", None)
+            if callable(fmt_fn):
+                try:
+                    qa_status = fmt_fn(qa_status, warns)
+                except Exception:  # noqa: BLE001
+                    fmt_fn = None
+            if not callable(fmt_fn):
+                qa_status = ("通过（疑似型号错配，人工复核）" if qa_status == "通过"
+                             else "%s；疑似型号错配，人工复核" % qa_status)
         rows.append(dict(company=t.get("company") or "", email=d.get("recipient_email") or t.get("recipient_email") or "",
                          recipient_name=t.get("recipient_name") or "", persona_label=t.get("route_label") or "",
-                         subject=d.get("subject") or "", body=d.get("body") or "",
-                         qa_status=qa_status, draft_status=draft_status, attr_tags=outreach_push.attr_tags_of(d)))
+                         subject=subj, body=body,
+                         qa_status=qa_status, qa_warning=bool(warns),
+                         draft_status=draft_status, attr_tags=outreach_push.attr_tags_of(d)))
     for m in todo.get("blocked") or []:
         rows.append(dict(company=m.get("company") or "", email=m.get("recipient_email") or m.get("email") or "",
                          recipient_name="", persona_label="阻断（blocked）", subject="", body="",
@@ -1682,15 +1708,53 @@ def _api_sync_sent_body():
             "activity": rec, "schedule_note": SCHEDULE_NOTE}
 
 
-_REPLY_RESULT_MAP = {"replied": "有回复", "referral": "有回复", "ooo": "OOO休假", "bounced": "退信"}
-_REPLY_TYPES = ("replied", "referral", "ooo", "bounced")
+_REPLY_RESULT_MAP = {"replied": "有回复", "referral": "有回复", "ooo": "OOO休假", "bounced": "退信",
+                     "mailbox_moved": "邮箱迁移", "auto_ack": "自动回执"}
+_REPLY_TYPES = ("replied", "referral", "ooo", "bounced", "mailbox_moved", "auto_ack")
 
 
 def _reply_dict(r):
     d = dict(r)
     d["confirmed"] = bool(d.get("confirmed"))
     d["ignored"] = bool(d.get("ignored"))
+    m = re.match(r"^\s*\[迁移目标:\s*([^\]]+)\]", str(d.get("snippet") or ""))
+    d["migration_target"] = m.group(1).strip() if m else ""
     return d
+
+
+def _norm_target_domain(value):
+    x = str(value or "").strip().lower().strip(".,;:()[]<>\"'")
+    if "://" in x:
+        x = x.split("://", 1)[1]
+    x = x.split("/", 1)[0].split("?", 1)[0]
+    if x.startswith("www.") and x.count(".") >= 2:
+        x = x[4:]
+    x = x.rstrip(".")
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", x):
+        return ""
+    return x
+
+
+def _parse_migration_target(payload):
+    raw = str(payload.get("target") or "").strip()
+    if not raw:
+        raw = str(payload.get("target_email") or "").strip() or str(payload.get("target_domain") or "").strip()
+    raw = raw.strip().strip("<>")
+    if raw.lower().startswith("mailto:"):
+        raw = raw[7:]
+    if "@" in raw:
+        em = raw.strip().lower().strip(".,;:")
+        if not re.fullmatch(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", em):
+            raise HTTPException(400, detail="目标新邮箱格式不正确（示例：new@hprobots.com）")
+        local, dom_raw = em.rsplit("@", 1)
+        dom = _norm_target_domain(dom_raw)
+        if not dom:
+            raise HTTPException(400, detail="目标新邮箱域名格式不正确")
+        return {"target": local + "@" + dom, "email": local + "@" + dom, "domain": dom}
+    dom = _norm_target_domain(raw)
+    if not dom:
+        raise HTTPException(400, detail="请输入目标新域或新邮箱（示例：hprobots.com / sales@hprobots.com）")
+    return {"target": dom, "email": "", "domain": dom}
 
 
 @app.post("/api/replies/sync")
@@ -1799,6 +1863,124 @@ def api_replies(status: str = "pending", event_type: Optional[str] = None, limit
             "scheduler": reply_scheduler_status()}
 
 
+@app.post("/api/replies/{reply_id}/migrate")
+def api_reply_migrate(reply_id: int, payload: dict = Body(default={})):
+    """mailbox_moved 人工确认迁移：单事务确认事件 + 新主域建候选 / 同域新邮箱置顶原候选 emails（不写 feedback）。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    tgt = _parse_migration_target(payload)
+    target, target_email, target_domain = tgt["target"], tgt["email"], tgt["domain"]
+    con = get_conn(DB)
+    cid = None
+    same_domain = False
+    created_cid = None
+    updated_cid = None
+    action_detail = ""
+    company = ""
+    try:
+        _ensure_reply_sync(con)
+        if con.in_transaction:
+            con.rollback()
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            r = con.execute("SELECT * FROM reply_events WHERE id=?", (reply_id,)).fetchone()
+            if not r:
+                raise HTTPException(404, detail="回信事件不存在：id=%s" % reply_id)
+            ev = dict(r)
+            if ev.get("confirmed") or ev.get("ignored"):
+                raise HTTPException(409, detail="该回信事件已处理（confirmed=%s, ignored=%s）"
+                                    % (ev.get("confirmed"), ev.get("ignored")))
+            if (ev.get("event_type") or "").strip().lower() != "mailbox_moved":
+                raise HTTPException(400, detail="仅 mailbox_moved 事件可确认迁移（当前 %s）" % ev.get("event_type"))
+            cid = ev.get("candidate_id")
+            if cid is None:
+                raise HTTPException(400, detail="该事件未匹配到原候选线索，无法迁移")
+            cand = con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone()
+            if not cand:
+                raise HTTPException(404, detail="原候选线索不存在：id=%s" % cid)
+            cand_d = dict(cand)
+            company = cand_d.get("company") or cand_d.get("name") or ""
+            orig_domain = _norm_target_domain(cand_d.get("root_domain") or cand_d.get("domain") or "")
+            if not orig_domain:
+                fe = (ev.get("from_email") or "").strip().lower()
+                orig_domain = _norm_target_domain(fe.split("@")[-1]) if "@" in fe else ""
+            same_domain = bool(orig_domain) and (target_domain == orig_domain
+                                                 or target_domain.endswith("." + orig_domain)
+                                                 or orig_domain.endswith("." + target_domain))
+            now_day = date.today().isoformat()
+            if same_domain:
+                if not target_email:
+                    raise HTTPException(400, detail="目标与原候选同域：请填写新邮箱（如 new@%s）" % target_domain)
+                old_emails = [x.strip() for x in re.split(r"[,;\s]+", str(cand_d.get("emails") or "")) if x.strip()]
+                seen, new_list = set(), []
+                for em in [target_email] + old_emails:
+                    k = em.lower()
+                    if k not in seen:
+                        seen.add(k)
+                        new_list.append(em)
+                con.execute("UPDATE candidates SET emails=?, verified_on='' WHERE id=?",
+                            (",".join(new_list), int(cid)))
+                updated_cid = int(cid)
+                action_detail = "same_domain_email_prepended"
+            else:
+                dup = con.execute(
+                    "SELECT id FROM candidates WHERE LOWER(TRIM(COALESCE(root_domain,''))) IN (?,?) "
+                    "OR LOWER(TRIM(COALESCE(domain,''))) IN (?,?) LIMIT 1",
+                    (target_domain, "www." + target_domain, target_domain, "www." + target_domain)).fetchone()
+                if dup:
+                    raise HTTPException(409, detail="目标主域已存在候选 #%s，未新建（请人工核对）" % dup[0])
+                brand = ""
+                clean_fn = getattr(outreach_push, "clean_brand_name", None)
+                if callable(clean_fn):
+                    try:
+                        brand = str(clean_fn(target_domain) or "").strip()
+                    except Exception:  # noqa: BLE001
+                        brand = ""
+                if not brand:
+                    base = target_domain.split(".")[0]
+                    brand = (base[:1].upper() + base[1:]) if base else target_domain
+                context = ("[mailbox_redirect %s] 原候选 #%s（%s）；原发件 %s；事件 #%s；原域 %s → 新域 %s%s；"
+                           "由人工确认迁移并排期重抓") % (
+                    now_day, int(cid), company or "—", ev.get("from_email") or "—", int(reply_id),
+                    orig_domain or "—", target_domain,
+                    ("；新邮箱 %s" % target_email) if target_email else "")
+                cur = con.execute(
+                    "INSERT INTO candidates (source, handle, name, company, domain, root_domain, website, emails, "
+                    "status, fetched, tree_node_id, bucket, f_caution, found_on) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("mailbox_redirect", target_domain, brand, brand, target_domain, target_domain,
+                     "https://" + target_domain, target_email, "new", 0,
+                     cand_d.get("tree_node_id") or "", cand_d.get("bucket") or "", context[:2000], now_day))
+                created_cid = int(cur.lastrowid)
+                action_detail = "new_domain_candidate_created"
+            new_snip = str(ev.get("snippet") or "")
+            hdr = "[迁移目标: %s]" % target
+            if re.match(r"^\s*\[迁移目标:\s*[^\]]+\]", new_snip):
+                new_snip = re.sub(r"^\s*\[迁移目标:\s*[^\]]+\]", hdr, new_snip, count=1)
+            else:
+                new_snip = (hdr + " " + new_snip)[:500]
+            con.execute("UPDATE reply_events SET confirmed=1, ignored=0, snippet=? WHERE id=?",
+                        (new_snip, reply_id))
+            con.commit()
+        except HTTPException:
+            con.rollback()
+            raise
+        except Exception:
+            con.rollback()
+            raise
+    finally:
+        con.close()
+    rec = wb_activity.log_activity(
+        "reply", reply_id, "mailbox_migrated", company=company, field="mailbox_moved",
+        old_val="pending", new_val=target, path=ACTIVITY_FILE)
+    return {"ok": True, "id": reply_id, "action": "mailbox_migrated", "target": target,
+            "target_domain": target_domain, "target_email": target_email, "same_domain": same_domain,
+            "candidate_id": cid, "created_candidate_id": created_cid,
+            "updated_candidate_id": updated_cid, "detail": action_detail,
+            "feedback_created": False, "activity": rec, "schedule_note": SCHEDULE_NOTE}
+
+
 @app.post("/api/replies/{reply_id}/confirm")
 def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
     """人工确认：confirm → 写入 feedback；bounced + mark_invalid=true 才把候选标退信失效；ignore → 忽略。"""
@@ -1826,6 +2008,9 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
         if ev.get("confirmed") or ev.get("ignored"):
             raise HTTPException(409, detail="该回信事件已处理（confirmed=%s, ignored=%s）"
                                 % (ev.get("confirmed"), ev.get("ignored")))
+        if action == "confirm" and (ev.get("event_type") or "") in ("mailbox_moved", "auto_ack"):
+            raise HTTPException(400, detail="%s 事件不写有效回信 feedback；mailbox_moved 请使用「确认迁移并排期重抓」，auto_ack 请忽略"
+                                % ev.get("event_type"))
         company = ""
         if action == "ignore":
             con.execute("UPDATE reply_events SET ignored=1 WHERE id=?", (reply_id,))

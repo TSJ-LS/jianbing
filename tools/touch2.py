@@ -160,10 +160,10 @@ def _check_locks(con, parent, cand, exclude_followup_id=None, include_status_loc
             con,
             "SELECT event_type, received_at FROM reply_events WHERE (candidate_id=? OR draft_id=?) "
             "AND COALESCE(ignored, 0) = 0 "
-            "AND event_type IN ('replied','referral','bounced','ooo')", (cid, did))
+            "AND event_type IN ('replied','referral','bounced','mailbox_moved','ooo')", (cid, did))
         for r in rows:
             et = (r.get("event_type") or "").strip().lower()
-            if et in ("replied", "referral", "bounced"):
+            if et in ("replied", "referral", "bounced", "mailbox_moved"):
                 code = "reply_event:%s" % et
                 if code not in reasons:
                     reasons.append(code)

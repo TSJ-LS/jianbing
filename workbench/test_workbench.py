@@ -2431,6 +2431,8 @@ def test_review_fixes_round2():
             con.row_factory = sqlite3.Row
             a = dict(con.execute("SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1").fetchone())
             fb_before = con.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
+            # 临时副本可能含真实自动同步落库的 reply_events → 清空后可精确断言 event_type 过滤计数
+            con.execute("DELETE FROM reply_events")
             cur = con.execute(
                 "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
                 "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, created_at) "
@@ -4020,6 +4022,11 @@ def test_living_water_api_tree_and_touch2_ignored():
                 check("/api/tree-graph：by_status 含 pending_approval 1；节点 living_water.events 含 propose",
                       tg["stats"]["by_status"].get("pending_approval") == 1
                       and any(e["stage"] == "propose" for e in (node.get("living_water") or {}).get("events", [])))
+                check("/api/tree-graph P1-4：挂靠父节点（industry/animatronics）living_water 也索引该 sandbox 批次与事件",
+                      any(b["id"] == bid for b in (idx_node.get("living_water") or {}).get("batches", []))
+                      and any(e.get("batch_id") == bid and e.get("stage") == "propose"
+                              for e in (idx_node.get("living_water") or {}).get("events", [])),
+                      str(idx_node.get("living_water"))[:220])
                 # 4) edit / delete pending_approval via API
                 qid0 = d["queries"][0]["id"]
                 qid1 = d["queries"][1]["id"]
@@ -4136,6 +4143,9 @@ def test_living_water_frontend_static():
           and "living_water: 'warn'" in html)
     check("活水控制台抽屉纳入 openSideDrawer 互斥列表 & 清单",
           "['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer']" in html)
+    check("P1-4 前端：节点活水 Tab 不再因 summary 无批次早退，始终请求 /api/living-water/batches",
+          "if (!lw.batches || !lw.batches.length)" not in html
+          and "api('/api/living-water/batches?tree_node_id=' + encodeURIComponent(n.id))" in html)
 
 
 def test_v34_prompt_and_qa_warnings():
@@ -4269,6 +4279,388 @@ def test_v34_prompt_and_qa_warnings():
           "const rwarns = Array.isArray(r.warnings)" in html and "人工复核提示（不阻断采纳）" in html)
 
 
+def test_living_water_review_fixes():
+    print("\n[M18] P1/P2 审查修复：评估口径 / promote 状态 / 预检缺列 / 并发沙盒锁 / None / actor / 称呼 / Excel 告警")
+    # 1) P1-1 + P2-9 evaluate_batch：with_email 仅 live_rows + live_rate 按去重 root_domain
+    with tempfile.TemporaryDirectory(prefix="wb_v341_lw_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        act = Path(tmp) / "act.jsonl"
+        try:
+            wdb.migrate_living_water(con, db_path=dst, backup_dir=Path(tmp) / "bk")
+            bfix, qfix = _lw_add_batch(con, "LW-FIX-01", "industry/fix", ["fix metric query"],
+                                       status="approved", statuses=["done"])
+            fixtures = (("dupfix.com", "terminal", ""), ("dupfix.com", "terminal", ""),
+                        ("chanfix.com", "channel_parked", "s@chanfix.com"), ("livefix.com", "terminal", ""))
+            for i, (dom, bkt, em) in enumerate(fixtures):
+                cid = 981001 + i
+                _lw_add_candidate(con, cid, dom, bucket=bkt, status="delivered",
+                                  verified_email=em, emails=em, name="Fix %d" % i)
+                if i == 0:
+                    # candidates.root_domain 有 UNIQUE 索引（非 NULL 不可重复）；这里用 root_domain=NULL 构造同域多候选边界
+                    con.execute("UPDATE candidates SET root_domain=NULL WHERE id=?", (cid,))
+                con.execute("INSERT INTO candidate_nodes (candidate_id, tree_node_id, query_id) VALUES (?,?,?)",
+                            (cid, "industry/fix", qfix[0]))
+            con.commit()
+            ev_fix = lw.evaluate_batch(con, bfix)
+            mf = ev_fix["metrics"]
+            check("P1-1/P2-9 evaluate_batch：with_email 仅统计 live_rows（排除 channel）；live_rate 按去重 root_domain（同域多候选不超 100%）",
+                  mf["new_domains"] == 3 and mf["live_terminal"] == 3 and mf["with_email"] == 0
+                  and mf["live_rate"] == round(2 / 3.0, 4)
+                  and "form_heavy_no_email" in ev_fix["diagnostic_codes"], str(mf)[:220])
+
+            # 2) P1-2 promote_batch 仅允许 approved/running/evaluated
+            bprop, _ = _lw_add_batch(con, "LW-FIX-PROP", "industry/fix", ["promote proposed guard"],
+                                     status="proposed")
+            try:
+                lw.promote_batch(con, bprop)
+                pe = None
+            except lw.LivingWaterError as e:
+                pe = e
+            check("P1-2 promote_batch：proposed 批次拒绝转正（409 bad_status），避免 pending_approval 词永久卡死",
+                  pe is not None and pe.status_code == 409 and pe.reason == "bad_status"
+                  and lw._get_batch(con, bprop)["status"] == "proposed", str(pe))
+
+            # 3) P2-3 None 不落成 "None" + P2-4 _log_activity 透传真实 actor
+            ctx = {"mode": "fission", "trigger_type": "winner_fission",
+                   "target_tree_node_id": "industry/fix", "parent_tree_node_id": "industry/fix",
+                   "bucket_hint": "terminal", "seed_candidate_ids": [], "hypothesis": "none guard",
+                   "code": "", "count": 3}
+            res_none = lw.save_proposed_batch(con, ctx, {"queries": [None, "   ", "servo fix none guard query"]},
+                                              actor="tester_actor", activity_path=act)
+            qn = res_none["queries"]
+            alines = [json.loads(x) for x in act.read_text(encoding="utf-8").splitlines() if x.strip()]
+            check("P2-3 save_proposed_batch：None/空白查询词被忽略，不落库字面量 'None'",
+                  len(qn) == 1 and qn[0]["query"] == "servo fix none guard query"
+                  and qn[0]["approval_status"] == "pending_approval", str([q.get("query") for q in qn]))
+            check("P2-4 _log_activity：propose 审计 actor 透传 tester_actor（不再硬编码 operator）",
+                  any(x.get("type") == "living_water_proposed" and x.get("actor") == "tester_actor" for x in alines),
+                  str([(x.get("type"), x.get("actor")) for x in alines])[:180])
+
+            # 4) P1-5 并发 approve 沙盒上限：BEGIN IMMEDIATE 串行化 → 1 成功 1 个 409，active 仍为 2
+            con.execute("UPDATE living_water_batches SET status='stopped' WHERE mode='sandbox' "
+                        "AND status IN ('approved','running')")
+            con.commit()
+            _lw_add_batch(con, "LW-FIX-ACT", "industry/fixact", ["active sandbox word"],
+                          mode="sandbox", status="approved")
+            b1, _ = _lw_add_batch(con, "LW-FIX-C1", "industry/fixc1", ["concurrent sandbox one"],
+                                  mode="sandbox", status="proposed")
+            b2, _ = _lw_add_batch(con, "LW-FIX-C2", "industry/fixc2", ["concurrent sandbox two"],
+                                  mode="sandbox", status="proposed")
+            con.commit()
+            barrier = threading.Barrier(2)
+            outcomes = []
+
+            def _approve_worker(batch_id):
+                c2 = wdb.get_conn(dst)
+                try:
+                    barrier.wait(timeout=10)
+                    try:
+                        out = lw.approve_batch(c2, batch_id)
+                        outcomes.append(("ok", batch_id, out["status"]))
+                    except lw.LivingWaterError as e:
+                        outcomes.append(("err", batch_id, e.status_code, e.reason))
+                finally:
+                    c2.close()
+
+            ths = [threading.Thread(target=_approve_worker, args=(bid,)) for bid in (b1, b2)]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join()
+            active_now = lw._active_sandbox_count(con)
+            ok_out = [x for x in outcomes if x[0] == "ok"]
+            err_out = [x for x in outcomes if x[0] == "err"]
+            check("P1-5 并发 approve sandbox ≤2：BEGIN IMMEDIATE 原子复查 → 恰 1 成功 + 1 个 409 sandbox_limit，active 仍 2",
+                  len(ok_out) == 1 and len(err_out) == 1 and err_out[0][2] == 409
+                  and err_out[0][3] == "sandbox_limit" and active_now == 2, "%s active=%s" % (outcomes, active_now))
+
+            # 5) P1-5 同 code ctx 并发/冲突：锁内 exists 复查自动重编号，不撞 UNIQUE
+            ctx_code = {"mode": "fission", "trigger_type": "winner_fission",
+                        "target_tree_node_id": "industry/fixcode", "parent_tree_node_id": "industry/fixcode",
+                        "bucket_hint": "terminal", "seed_candidate_ids": [], "hypothesis": "code guard",
+                        "code": "LW-20261223-99", "count": 2}
+            r_c1 = lw.save_proposed_batch(con, dict(ctx_code), {"queries": ["servo fix code alpha query"]})
+            r_c2 = lw.save_proposed_batch(con, dict(ctx_code), {"queries": ["servo fix code beta query"]})
+            check("P1-5 编号冲突：BEGIN IMMEDIATE 内 exists 复查后重编号，第二批不撞 UNIQUE",
+                  r_c1["batch"]["code"] == "LW-20261223-99"
+                  and r_c2["batch"]["code"] != r_c1["batch"]["code"]
+                  and r_c2["batch"]["code"].startswith("LW-"), "%s / %s" % (r_c1["batch"]["code"], r_c2["batch"]["code"]))
+            # 清掉刚建的 selected 防影响 P1-3 预检（只测缺列）
+        finally:
+            con.close()
+
+        # 6) P1-3 预检/ensure 校验两张活水表自身列（缺列触发 migrate 补修，不再误报绿）
+        lcon = sqlite3.connect(str(dst))
+        lcon.execute("ALTER TABLE living_water_batches DROP COLUMN decision_note")
+        lcon.execute("ALTER TABLE living_water_events DROP COLUMN actor")
+        lcon.commit()
+        lcon.close()
+        spec = importlib.util.spec_from_file_location("wb_launcher_mod_v341", str(ROOT / "tools" / "workbench.py"))
+        lmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lmod)
+        with patch.object(lmod, "DB", dst), patch.object(wdb, "BACKUP_DIR", Path(tmp) / "bk_fix"):
+            ok_bad, lines_bad = lmod.startup_health()
+            mig_fix = lmod.ensure_living_water_migration()
+            ok_after, lines_after = lmod.startup_health()
+        lcon = sqlite3.connect(str(dst))
+        bcols_after = {r[1] for r in lcon.execute("PRAGMA table_info(living_water_batches)")}
+        ecols_after = {r[1] for r in lcon.execute("PRAGMA table_info(living_water_events)")}
+        lcon.close()
+        check("P1-3 预检：活水 batches/events 缺列时 startup_health 报缺列；ensure_living_water_migration 触发 migrate 补齐",
+              any("活水缺表/缺列" in x and "living_water_batches.decision_note" in x
+                  and "living_water_events.actor" in x for x in lines_bad)
+              and mig_fix is not None
+              and "living_water_batches.decision_note" in (mig_fix.get("added_columns") or [])
+              and "living_water_events.actor" in (mig_fix.get("added_columns") or [])
+              and "decision_note" in bcols_after and "actor" in ecols_after, str(mig_fix)[:180])
+        check("P1-3 预检：补齐后 startup_health 恢复绿字「✅ 活水表就位」",
+              any("✅ 活水表就位" in x for x in lines_after), str(lines_after[-3:])[:160])
+
+    # 7) P2-8 company 为空 → "Hi team," 不重复 team
+    fc = {"candidate_id": 583, "company": "", "contact_name": "", "salutation_mode": "team"}
+    ti = {"route_persona": "channel", "route_label": "x", "angle": "x", "country": "US",
+          "allowed_skus": [], "needs_referral_cta": False, "max_words": 100,
+          "company": "", "salutation_mode": "team", "recipient_name": ""}
+    p_greet = json.loads(ai_draft._build_user_prompt("2026-12-21", "", {"subject": "s", "body": "b"},
+                                                     ti, fc, [], 583))
+    check("P2-8 _build_user_prompt：company 为空 → required_greeting='Hi team,'（不再 Hi team team,）",
+          p_greet["salutation"]["required_greeting"] == "Hi team,"
+          and p_greet["salutation"]["required_greeting"] != "Hi team team,", str(p_greet.get("salutation")))
+
+    # 8) P1-6 _sheet_rows 透传 qa_warning/警告文案 → write_sheet 标黄
+    with tempfile.TemporaryDirectory(prefix="wb_v341_sheet_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = wdb.get_conn(dst)
+            try:
+                todo = {"drafts": [{"candidate_id": 999777, "company": "Acme", "recipient_email": "x@acme.test",
+                                    "recipient_name": "", "route_label": "route"}]}
+                drafts = [{"candidate_id": 999777, "recipient_email": "x@acme.test", "subject": "Quick check",
+                           "body": "Not a drop-in; would this fit your fixture?", "hook_type": "x",
+                           "sku_price_tag": "", "gate_tag": ""}]
+                srows = wbapp._sheet_rows(todo, drafts, con, 999777, "已推草稿箱（安全覆推）")
+                srow = srows[0]
+                check("P1-6 _sheet_rows：qa_warnings 命中 → qa_warning=True + qa_status 带疑似型号错配人工复核（对齐 B 线 _qa_status_with_warnings）",
+                      bool(srow.get("qa_warning")) is True
+                      and "疑似型号错配" in (srow.get("qa_status") or "")
+                      and "人工复核" in (srow.get("qa_status") or ""), str(srow)[:240])
+                from openpyxl import load_workbook
+                card = out / "客户卡-2026-12-21.xlsx"
+                outreach_push.write_sheet(card, srows)
+                wb = load_workbook(card)
+                ws = wb["首封开发信"]
+                c8 = ws.cell(row=2, column=8)
+                fill_rgb = str(getattr(c8.fill.fgColor, "rgb", "") or "")
+                wb.close()
+                check("P1-6 工作台安全覆推重建 xlsx：write_sheet 第 8 列保留标黄 FFF2CC",
+                      "FFF2CC" in fill_rgb, fill_rgb)
+            finally:
+                con.close()
+
+
+def test_v341_reply_migration():
+    print("\n[M19] v3.4.1：mailbox_moved/auto_ack 分类 + 迁移目标提取 + Touch2 硬锁 + 迁移确认 API + 前端")
+    # 1) 目标提取（排除 robotreal.cn、原发件域、社媒噪音域；邮箱优先，否则主域）
+    t1 = rs._extract_migration_target(
+        "Our old info@old.com box is no longer monitored; please contact sales@hprobots.com instead. "
+        "suzhi@robotreal.cn https://www.linkedin.com/company/old", "someone@old.com")
+    t2 = rs._extract_migration_target("We moved. New site: https://www.hprobots.com", "someone@old.com")
+    t3 = rs._extract_migration_target("Contact suzhi@robotreal.cn or info@old.com or linkedin.com/company/x",
+                                      "someone@old.com")
+    check("v3.4.1 提取迁移目标：排除原发件域/robotreal.cn/社媒噪音域 → 新邮箱优先",
+          t1 == "sales@hprobots.com", str(t1))
+    check("v3.4.1 提取迁移目标：无邮箱时取新主域（剥 URL/www）", t2 == "hprobots.com", str(t2))
+    check("v3.4.1 提取迁移目标：全噪音/原域 → 空", t3 == "", str(t3))
+
+    # 2) reply_sync 分类 + snippet 头部 + 优先级高于 OOO + auto_ack
+    with tempfile.TemporaryDirectory(prefix="wb_v341_rs_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            con.execute("DELETE FROM reply_events")
+            con.execute("DELETE FROM imap_cursors")
+            a = _row1(con, "SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1")
+            b = _row1(con, "SELECT * FROM outreach_drafts WHERE card_date='2026-12-21' AND candidate_id<>840 "
+                           "AND recipient_email<>? ORDER BY id LIMIT 1", (a["recipient_email"],))
+            con.execute("UPDATE outreach_drafts SET sent_message_id='<v341-a@robotreal.cn>' WHERE id=?", (a["id"],))
+            con.execute("UPDATE outreach_drafts SET sent_message_id='<v341-b@robotreal.cn>' WHERE id=?", (b["id"],))
+            con.commit()
+            inbox = [
+                {"uid": 301, "raw": _mail([
+                    "From: " + a["recipient_email"], "To: suzhi@robotreal.cn",
+                    "Subject: Out of office: new contact info", "Date: Tue, 22 Dec 2026 08:00:00 +0800",
+                    "Message-ID: <moved-301@old.com>", "In-Reply-To: <v341-a@robotreal.cn>",
+                    "Auto-Submitted: auto-replied"], "Our old info@" + a["recipient_email"].split("@")[-1] +
+                    " box is no longer monitored; please contact sales@hprobots.com instead. "
+                    "https://www.linkedin.com/company/old suzhi@robotreal.cn")},
+                {"uid": 302, "raw": _mail([
+                    "From: " + b["recipient_email"], "To: suzhi@robotreal.cn",
+                    "Subject: Re: " + b["subject"], "Date: Tue, 22 Dec 2026 09:00:00 +0800",
+                    "Message-ID: <ack-302@crm.example>", "In-Reply-To: <v341-b@robotreal.cn>",
+                    "Auto-Submitted: auto-replied"], "Your request has been received. Ticket #12345 received by Zendesk.")},
+            ]
+            fake = FakeReplyIMAP({"INBOX": {"flags": "", "uidvalidity": "1", "msgs": inbox}})
+            with patch.object(outreach_push, "imap_connect", lambda env: fake):
+                summ = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30,
+                                       activity_path=Path(tmp) / "act.jsonl", db_path=dst)
+            by_uid = {e["uid"]: e for e in _rows_as_dicts_for_test(con)}
+            e301, e302 = by_uid.get("301", {}), by_uid.get("302", {})
+            check("v3.4.1 reply_sync：mailbox_moved 优先于 OOO/auto-replied；snippet 头部 [迁移目标: ...] 且 ≤200",
+                  summ.get("new") == 2 and e301.get("event_type") == "mailbox_moved"
+                  and (e301.get("snippet") or "").startswith("[迁移目标: sales@hprobots.com] ")
+                  and len(e301.get("snippet") or "") <= 200
+                  and "weiss-robotics.com" not in (e301.get("snippet") or "").split("] ", 1)[0], str(e301)[:260])
+            check("v3.4.1 reply_sync：工单/CRM 自动回执 → auto_ack（优先于 OOO）；by_type 同步",
+                  e302.get("event_type") == "auto_ack"
+                  and summ.get("by_type") == {"mailbox_moved": 1, "auto_ack": 1},
+                  "%s / %s" % (e302.get("event_type"), summ.get("by_type")))
+            check("v3.4.1 reply_sync：snippet 头部前缀不破坏正文（保留下文并仍 ≤200）",
+                  "sales@hprobots.com" in (e301.get("snippet") or "")
+                  and "no longer monitored" in (e301.get("snippet") or ""), (e301.get("snippet") or "")[:160])
+            # Touch2 锁：mailbox_moved ignored=0 硬锁；ignored=1 不拦；auto_ack 不锁
+            con.execute("DELETE FROM reply_events WHERE candidate_id=989901 OR draft_id=989901")
+            ins = ("INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                   "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, "
+                   "confirmed, ignored, created_at) VALUES ('INBOX','1',?,?,'','','x@example.com','subj','snip',"
+                   "'2026-12-22 10:00:00',989901,989901,'in_reply_to',0,?,'2026-12-22')")
+            parent = {"id": 989901, "candidate_id": 989901, "recipient_email": "x@example.com"}
+            cand = {"verify_status": "safe", "status": "delivered", "bucket": "terminal"}
+            con.execute(ins, ("l-moved-0", "mailbox_moved", 0)); con.commit()
+            l_m0 = touch2._check_locks(con, parent, cand)
+            con.execute("UPDATE reply_events SET ignored=1 WHERE uid='l-moved-0'"); con.commit()
+            l_m1 = touch2._check_locks(con, parent, cand)
+            con.execute(ins, ("l-ack-0", "auto_ack", 0)); con.commit()
+            l_ack = touch2._check_locks(con, parent, cand)
+            check("v3.4.1 Touch2 锁：未忽略 mailbox_moved 永久硬锁；ignored=1 不拦；auto_ack 不锁 Touch 2",
+                  "reply_event:mailbox_moved" in l_m0["blocked"]
+                  and "reply_event:mailbox_moved" not in l_m1["blocked"]
+                  and "reply_event:auto_ack" not in l_ack["blocked"],
+                  "%s / %s / %s" % (l_m0["blocked"], l_m1["blocked"], l_ack["blocked"]))
+        finally:
+            con.close()
+
+    # 3) 工作台 API：列表 migration_target / confirm 拒绝 / 新主域建候选 / 重复域 409 / 同域新邮箱置顶
+    with tempfile.TemporaryDirectory(prefix="wb_v341_api_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = wdb.get_conn(dst)
+            try:
+                _lw_add_candidate(con, 989800, "same-redirect.com", bucket="terminal", status="delivered",
+                                  verify_status="safe", verified_email="old@same-redirect.com",
+                                  emails="old@same-redirect.com", tree_node_id="industry/redirect",
+                                  name="Redirect Co")
+                con.execute("UPDATE candidates SET verified_on='2026-12-20' WHERE id=989800")
+                orig840 = _row1(con, "SELECT tree_node_id, bucket FROM candidates WHERE id=840")
+                ev_cols = ("folder, uidvalidity, uid, event_type, message_id, in_reply_to, from_email, subject, "
+                           "snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, created_at")
+                def ins_ev(uid, et, cid, snippet, from_email):
+                    cur = con.execute(
+                        "INSERT INTO reply_events (%s) VALUES ('INBOX','1',?,?,'','',?,?,?,'2026-12-22 10:00:00',?,NULL,'in_reply_to',0,0,'2026-12-22')"
+                        % ev_cols, (uid, et, from_email, "Re: subject", snippet, cid))
+                    con.commit()
+                    return cur.lastrowid
+                ev_new = ins_ev("api-mv-new", "mailbox_moved", 840,
+                                "[迁移目标: sales@hprobots.com] old box no longer monitored",
+                                "old@weiss-robotics.com")
+                ev_dup = ins_ev("api-mv-dup", "mailbox_moved", 840,
+                                "[迁移目标: sales@hprobots.com] old box no longer monitored",
+                                "old@weiss-robotics.com")
+                ev_same = ins_ev("api-mv-same", "mailbox_moved", 989800,
+                                 "[迁移目标: old@same-redirect.com] moved", "old@same-redirect.com")
+                ev_ack = ins_ev("api-ack", "auto_ack", 840, "ticket received", "noreply@zendesk.com")
+                fb_before = con.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
+            finally:
+                con.close()
+
+            with TestClient(wbapp.app) as client:
+                rl = client.get("/api/replies", params={"status": "pending"})
+                items = {x["id"]: x for x in rl.json().get("items", [])}
+                check("v3.4.1 GET /api/replies：mailbox_moved / auto_ack 可列出；migration_target 解析回传",
+                      rl.status_code == 200 and ev_new in items and ev_ack in items
+                      and items[ev_new].get("migration_target") == "sales@hprobots.com"
+                      and items[ev_ack].get("event_type") == "auto_ack", str(items.get(ev_new))[:200])
+                rm = client.get("/api/replies", params={"status": "pending", "event_type": "mailbox_moved"})
+                ra = client.get("/api/replies", params={"status": "pending", "event_type": "auto_ack"})
+                check("v3.4.1 GET /api/replies：event_type=mailbox_moved / auto_ack 过滤合法",
+                      rm.status_code == 200 and rm.json().get("total") >= 3
+                      and ra.status_code == 200 and all(x["event_type"] == "auto_ack" for x in ra.json()["items"]),
+                      "%s / %s" % (rm.status_code, ra.status_code))
+                rc1 = client.post("/api/replies/%d/confirm" % ev_new, json={"action": "confirm"})
+                rca = client.post("/api/replies/%d/confirm" % ev_ack, json={"action": "confirm"})
+                check("v3.4.1 confirm：mailbox_moved / auto_ack 拒绝写有效回信 feedback（400）",
+                      rc1.status_code == 400 and rca.status_code == 400, "%s / %s" % (rc1.text[:100], rca.text[:100]))
+                # 新主域且无重复 root_domain → 新建候选
+                rmig = client.post("/api/replies/%d/migrate" % ev_new,
+                                   json={"target": "sales@newredirect-example.com"})
+                dm = rmig.json()
+                check("v3.4.1 POST /api/replies/{id}/migrate：新主域建候选（200，created_candidate_id）",
+                      rmig.status_code == 200 and dm.get("ok") is True
+                      and dm.get("created_candidate_id") and dm.get("same_domain") is False
+                      and dm.get("feedback_created") is False, rmig.text[:220])
+                new_cid = dm.get("created_candidate_id")
+                # 重复主域 → 409，事件保持未确认
+                rdup = client.post("/api/replies/%d/migrate" % ev_dup,
+                                   json={"target": "sales@newredirect-example.com"})
+                # 同域新邮箱 → 置顶原候选 emails + 清 verified_on
+                rsame = client.post("/api/replies/%d/migrate" % ev_same,
+                                    json={"target": "new@same-redirect.com"})
+                ds = rsame.json()
+                # auto_ack 不可走 migrate
+                rack = client.post("/api/replies/%d/migrate" % ev_ack,
+                                   json={"target": "some-new-domain.com"})
+            con = sqlite3.connect(str(dst)); con.row_factory = sqlite3.Row
+            try:
+                nc = con.execute("SELECT * FROM candidates WHERE id=?", (new_cid,)).fetchone()
+                sc = con.execute("SELECT * FROM candidates WHERE id=989800").fetchone()
+                e_new = con.execute("SELECT confirmed, ignored FROM reply_events WHERE id=?", (ev_new,)).fetchone()
+                e_dup = con.execute("SELECT confirmed, ignored FROM reply_events WHERE id=?", (ev_dup,)).fetchone()
+                e_same = con.execute("SELECT confirmed, ignored FROM reply_events WHERE id=?", (ev_same,)).fetchone()
+                fb_after = con.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
+                dup_created = con.execute("SELECT COUNT(*) FROM candidates WHERE LOWER(TRIM(COALESCE(root_domain,'')))='newredirect-example.com'").fetchone()[0]
+            finally:
+                con.close()
+            check("v3.4.1 迁移确认（新主域）：source=mailbox_redirect/status=new/fetched=0/继承 tree_node_id·bucket/f_caution 记原上下文/emails 写入",
+                  nc is not None and nc["source"] == "mailbox_redirect" and nc["status"] == "new"
+                  and int(nc["fetched"] or 0) == 0 and nc["domain"] == "newredirect-example.com"
+                  and nc["root_domain"] == "newredirect-example.com"
+                  and nc["emails"] == "sales@newredirect-example.com"
+                  and (nc["tree_node_id"] or "") == (orig840["tree_node_id"] or "")
+                  and (nc["bucket"] or "") == (orig840["bucket"] or "")
+                  and "原候选 #840" in (nc["f_caution"] or "")
+                  and "mailbox_redirect" in (nc["f_caution"] or ""), str(dict(nc or {}))[:260])
+            check("v3.4.1 迁移确认：reply_events.confirmed=1/ignored=0；不写 feedback（feedback 数不变）",
+                  e_new and e_new["confirmed"] == 1 and e_new["ignored"] == 0
+                  and e_same and e_same["confirmed"] == 1 and fb_after == fb_before,
+                  "ev=%s fb=%s->%s" % (dict(e_new) if e_new else None, fb_before, fb_after))
+            check("v3.4.1 迁移确认：目标新主域已存在候选 → 409 且不新建、事件不确认",
+                  rdup.status_code == 409 and dup_created == 1
+                  and e_dup and e_dup["confirmed"] == 0 and e_dup["ignored"] == 0,
+                  "%s count=%s ev=%s" % (rdup.text[:120], dup_created, dict(e_dup) if e_dup else None))
+            check("v3.4.1 同域新邮箱：置顶 emails + 保留老邮箱 + 清 verified_on + 不新建候选",
+                  rsame.status_code == 200 and ds.get("same_domain") is True
+                  and ds.get("updated_candidate_id") == 989800 and ds.get("created_candidate_id") is None
+                  and (sc["emails"] or "").startswith("new@same-redirect.com,")
+                  and "old@same-redirect.com" in (sc["emails"] or "")
+                  and not (sc["verified_on"] or ""), "%s / %s" % (rsame.text[:150], str(dict(sc))[:160]))
+            check("v3.4.1 迁移 API：auto_ack 非 mailbox_moved → 400 拒绝",
+                  rack.status_code == 400, rack.text[:120])
+
+    # 4) 前端静态：徽章 / 输入框 / 按钮 / 函数 / API 路径
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("v3.4.1 前端：mailbox_moved / auto_ack 独立徽章 + reply_* 事件标签",
+          "mailbox_moved: { label: '邮箱迁移'" in html and "auto_ack: { label: '工单自动回执'" in html
+          and "reply_mailbox_moved: '邮箱迁移'" in html and "reply_auto_ack: '工单自动回执'" in html)
+    check("v3.4.1 前端：mailbox_moved 可编辑目标输入框（默认回填 migration_target）+ 确认迁移按钮 + replyMigrate 调 /migrate",
+          'class="r-mig-target"' in html and "r.migration_target" in html
+          and "reply-migrate" in html and "确认迁移并排期重抓" in html
+          and "function replyMigrate" in html and "/api/replies/' + encodeURIComponent(rid) + '/migrate'" in html
+          and ".r-mig-target" in html)
+    check("v3.4.1 前端：auto_ack 仅显示忽略（不显示确认入账）；mailbox_moved 不显示确认入账",
+          "const isMoved = r.event_type === 'mailbox_moved';" in html
+          and "const isAutoAck = r.event_type === 'auto_ack';" in html
+          and "if (isMoved)" in html and "else if (isAutoAck)" in html)
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -4368,7 +4760,8 @@ def test_static_page_and_api_alignment():
                "/api/replies/sync", "/api/replies?status=pending&limit=200", "/api/drafts/' + d.id + '/qa'",
                "/api/drafts/' + d.id + '/ai-rewrite'", "/api/drafts/' + d.id + '/save-and-repush'",
                "/api/drafts/' + d.id", "/api/mode", "/api/queue", "/api/feedback",
-               "/api/replies/' + encodeURIComponent(rid) + '/confirm'"]
+               "/api/replies/' + encodeURIComponent(rid) + '/confirm'",
+               "/api/replies/' + encodeURIComponent(rid) + '/migrate'"]
     miss2 = [n for n in needles if n not in html]
     check("API 对齐: index.html 调用路径与 app.py 一一对应", not miss2, str(miss2))
     check("index.html: 无直接代发 / 重置全表入口", "/send" not in html and "0.0.0.0" not in html)
@@ -4429,6 +4822,7 @@ def main():
                test_living_water_approval_edit_stop_promote, test_living_water_evaluate,
                test_living_water_api_tree_and_touch2_ignored, test_living_water_frontend_static,
                test_v34_prompt_and_qa_warnings,
+               test_living_water_review_fixes, test_v341_reply_migration,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()

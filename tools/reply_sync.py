@@ -54,6 +54,28 @@ _REPLY_PREFIX_RE = re.compile(
 _BOUNCE_SENDER_RE = re.compile(r"(mailer[-_]?daemon|postmaster|mail[-_]?daemon)", re.I)
 _SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_\-]{6,}|(?i:(?:api[_-]?key|token|secret|password|passwd)\s*[=:]\s*\S+))")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_MOVED_RE = re.compile(
+    r"(?:\bnew\s+(?:email|e-mail|contact\s+info(?:rmation)?|address)\b|"
+    r"\bno\s+longer\s+monitored\b|\bmailbox\s+is\s+closed\b|"
+    r"\bhas\s+moved\s+to\b|\bplease\s+contact\b[\s\S]{0,160}?\binstead\b)", re.I)
+_AUTO_ACK_RE = re.compile(
+    r"(?:\bticket\b[\s\S]{0,100}?\breceived\b|\brequest\s+has\s+been\s+received\b|"
+    r"\bhubspot[-_ ]?inbox\b|\bzendesk\b|\bfreshdesk\b|\bintercom\b)", re.I)
+_NOISE_TARGET_DOMAINS = {
+    "robotreal.cn", "linkedin.com", "facebook.com", "twitter.com", "x.com",
+    "instagram.com", "youtube.com", "github.com", "tiktok.com", "pinterest.com",
+    "medium.com", "google.com", "goo.gl", "bit.ly", "w3.org", "schema.org",
+}
+_TARGET_TLDS = {
+    "com", "net", "org", "io", "co", "ai", "cn", "cz", "de", "uk", "fr", "it", "es",
+    "nl", "pl", "eu", "shop", "store", "biz", "info", "tech", "me", "us", "ca", "au",
+    "jp", "kr", "in", "br", "mx", "se", "ch", "at", "be", "dk", "no", "fi", "pt",
+    "gr", "ru", "ua", "tr", "za", "xyz", "top", "online", "site", "app", "dev",
+    "cloud", "group", "global", "tv", "cc",
+}
+_DOMAIN_RE = re.compile(
+    r"(?<![@\w.\-])(?:https?://)?(?:www\.)?"
+    r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)", re.I)
 
 
 def _hdr(msg, name):
@@ -380,6 +402,67 @@ def _find_sent_draft_by_domain_subject(con, from_email, subject):
     return None
 
 
+def _root_like_domain(value):
+    d = str(value or "").strip().lower().strip(".,;:()[]<>\"'")
+    if "@" in d:
+        d = d.rsplit("@", 1)[-1]
+    for sep in ("://", "/", "?"):
+        if sep in d:
+            d = d.split(sep)[-1] if sep == "://" else d.split(sep)[0]
+    if d.startswith("www.") and d.count(".") >= 2:
+        d = d[4:]
+    return d.rstrip(".")
+
+
+def _valid_target_domain(d):
+    if not d or len(d) > 253 or "." not in d:
+        return False
+    labels = d.split(".")
+    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", lb) for lb in labels):
+        return False
+    tld = labels[-1]
+    return tld in _TARGET_TLDS or (len(tld) == 2 and tld.isalpha())
+
+
+def _target_domain_excluded(d, orig_dom):
+    d = _root_like_domain(d)
+    if not d:
+        return True
+    for n in _NOISE_TARGET_DOMAINS:
+        if d == n or d.endswith("." + n):
+            return True
+    o = _root_like_domain(orig_dom)
+    if o and (d == o or d.endswith("." + o) or o.endswith("." + d)):
+        return True
+    return False
+
+
+def _extract_migration_target(text, from_email):
+    """从全文提取新的非本域邮箱/主域（排除 robotreal.cn、原发件域、社媒噪音域）。"""
+    orig_dom = (from_email or "").split("@")[-1] if "@" in (from_email or "") else ""
+    body = str(text or "")
+    for m in _EMAIL_RE.finditer(body):
+        em = m.group(0).strip().strip(".,;:()[]<>\"'").lower()
+        if "@" not in em:
+            continue
+        local, dom = em.rsplit("@", 1)
+        if local in ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster"):
+            continue
+        if not _valid_target_domain(_root_like_domain(dom)):
+            continue
+        if _target_domain_excluded(dom, orig_dom):
+            continue
+        return em
+    for m in _DOMAIN_RE.finditer(body):
+        dom = _root_like_domain(m.group(1))
+        if not _valid_target_domain(dom):
+            continue
+        if _target_domain_excluded(dom, orig_dom):
+            continue
+        return dom
+    return ""
+
+
 def _classify(con, msg, full_raw, from_email, subject):
     """返回 (event_type, candidate_id, draft_id, match_method) 或 None（无关邮件，跳过）。"""
     ctype = (msg.get_content_type() or "").lower()
@@ -422,6 +505,13 @@ def _classify(con, msg, full_raw, from_email, subject):
         return None
     cid, did, method, is_referral = matched
 
+    body_text = _body_text(full_raw) if full_raw else ""
+    full_text = (subject or "") + "\n" + body_text
+    if _MOVED_RE.search(full_text):
+        return "mailbox_moved", cid, did, method
+    if _AUTO_ACK_RE.search(full_text):
+        return "auto_ack", cid, did, method
+
     is_ooo = bool((auto_sub and auto_sub != "no") or msg.get("X-Autoreply") or msg.get("X-Autoresponder")
                   or precedence in ("bulk", "auto_reply") or _OOO_SUBJECT_RE.search(subject or ""))
     if is_ooo:
@@ -459,7 +549,19 @@ def _process_message(con, folder, uidvalidity, uid, M):
     event_type, cid, did, method = cls
     if full_raw is None:
         full_raw = _fetch_full(M, uid)          # 只对命中候选的邮件拉正文（BODY.PEEK[]）
-    snippet = _snippet(_body_text(full_raw))
+    body_text = _body_text(full_raw)
+    if event_type != "bounced":
+        # 首次 _classify 时未取正文；拿到正文后再分类一次，让 mailbox_moved / auto_ack 覆盖 ooo/replied/referral
+        cls2 = _classify(con, msg, full_raw, from_email, subject)
+        if cls2 is not None:
+            event_type, cid, did, method = cls2
+    snippet = _snippet(body_text)
+    if event_type == "mailbox_moved":
+        target = _extract_migration_target((subject or "") + "\n" + body_text, from_email)
+        if target:
+            prefix = "[迁移目标: %s] " % target
+            room = max(20, SNIPPET_LEN - len(prefix))
+            snippet = (prefix + _snippet(body_text, limit=room))[:SNIPPET_LEN]
     _, received_dt = _parse_mail_date_local(_hdr(msg, "Date"))
     received_at = received_dt or date.today().isoformat()
 
