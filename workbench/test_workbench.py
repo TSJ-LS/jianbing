@@ -5127,10 +5127,10 @@ def test_shadow_phase2_forest_and_living_water():
                     r_stop = client.post("/api/shadow/batches/%s/stop" % bidd,
                                          json={"note": "0 产出止损", "prune_node": True})
                     n_dead = sdb_rows("SELECT * FROM tree_nodes WHERE id='industry/dead-end'")
-                    check("M22 stop(prune_node=True)：批次 stopped、剩余 pending 词作废、节点自动标 pruned 且 reason 写入 hypothesis",
+                    check("M22 stop(prune_node=True)：批次 stopped、剩余 pending 词作废、节点自动标 pruned_niche 且 reason 写入 hypothesis",
                           rd.status_code == 200 and r_apd.status_code == 200 and r_stop.status_code == 200
                           and r_stop.json().get("batch", {}).get("status") == "stopped"
-                          and n_dead and n_dead[0]["status"] == "pruned"
+                          and n_dead and n_dead[0]["status"] in ("pruned", "pruned_niche")
                           and "0 产出止损" in (n_dead[0].get("hypothesis") or "")
                           and all(x["status"] == "skipped" and x["approval_status"] == "rejected"
                                   for x in sdb_rows("SELECT status, approval_status FROM query_queue WHERE batch_id=?", (bidd,))),
@@ -5186,6 +5186,509 @@ def test_shadow_phase2_forest_and_living_water():
         after = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
         check("M22 全程生产 leads.db 与 _activity.jsonl 零改动（size/mtime/sha256 指纹一致）",
               before == after, "changed=%s" % [k for k in before if before.get(k) != after.get(k)])
+
+
+
+def test_shadow_phase3_tree_radar_worker():
+    print("\n[M23] v4.0-Shadow Phase 3：递归子枝 / 剪枝分型+孤星芽 / 情报雷达 / 实时 Worker")
+    import hashlib
+    from datetime import datetime as _dt
+    from workbench import shadow_trees as st
+    from workbench import shadow_worker as sw
+    import intel_radar
+
+    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl"]
+
+    def _fp(path):
+        pth = Path(path)
+        stt = pth.stat()
+        return (stt.st_size, stt.st_mtime_ns, hashlib.sha256(pth.read_bytes()).hexdigest())
+
+    before = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
+    with tempfile.TemporaryDirectory(prefix="wb_shadow3_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(tmp) / "shadow_leads.db"
+            shadow_activity = out / "_shadow_activity.jsonl"
+            wbapp.shadow_db.init_shadow_db(db_path=shadow_path, main_db_path=dst,
+                                           sources_path=tools / "sources.json")
+
+            def sdb_conn():
+                con = sqlite3.connect(str(shadow_path))
+                con.row_factory = sqlite3.Row
+                return con
+
+            def sdb_rows(sql, args=()):
+                con = sdb_conn()
+                try:
+                    return [dict(r) for r in con.execute(sql, args).fetchall()]
+                finally:
+                    con.close()
+
+            def sdb_exec(sql, args=()):
+                con = sdb_conn()
+                try:
+                    cur = con.execute(sql, args)
+                    con.commit()
+                    return cur.lastrowid
+                finally:
+                    con.close()
+
+            def _walk(node, nid):
+                if node.get("id") == nid:
+                    return node
+                for ch in node.get("children") or []:
+                    got = _walk(ch, nid)
+                    if got:
+                        return got
+                return None
+
+            con = sdb_conn()
+            saved_env = os.environ.pop("JIANBING_SHADOW_WORKER", None)
+            try:
+                with patch.dict(os.environ, {"JIANBING_REPLY_AUTO_SYNC": "0"}):
+                    with TestClient(wbapp.app) as client:
+                        # ① 3–4 层递归子枝 + 漏斗向上汇总
+                        r_sub = client.post("/api/shadow/trees", json={
+                            "trunk": "industry", "branch_slug": "de-sfx",
+                            "label": "德语 SFX 子枝", "parent_id": "industry/animatronics",
+                            "hypothesis": "递归子枝测试"})
+                        r_sub2 = client.post("/api/shadow/trees", json={
+                            "trunk": "industry", "branch_slug": "sound",
+                            "label": "声音子枝", "parent_id": "industry/animatronics/de-sfx"})
+                        sub_node = (r_sub.json() or {}).get("node") or {}
+                        sub2_node = (r_sub2.json() or {}).get("node") or {}
+                        check("M23 递归子枝：industry/animatronics/de-sfx → .../sound（sub_branch，parent_id 递归）",
+                              r_sub.status_code == 200 and sub_node.get("id") == "industry/animatronics/de-sfx"
+                              and sub_node.get("level") == "sub_branch"
+                              and sub_node.get("parent_id") == "industry/animatronics"
+                              and r_sub2.status_code == 200
+                              and sub2_node.get("id") == "industry/animatronics/de-sfx/sound"
+                              and sub2_node.get("level") == "sub_branch"
+                              and sub2_node.get("parent_id") == "industry/animatronics/de-sfx",
+                              "rc=%s/%s ids=%s/%s" % (r_sub.status_code, r_sub2.status_code,
+                                                      sub_node.get("id"), sub2_node.get("id")))
+
+                        leaf_id = "industry/animatronics/de-sfx/sound"
+                        q_ls = "p3 subbranch forest query"
+                        qid_f = sdb_exec(
+                            "INSERT INTO query_queue(tree_node_id,bucket_hint,query,status,found_cnt,batch_id,origin,approval_status) "
+                            "VALUES (?,?,?,'done',1,88,'shadow_test','approved')",
+                            (leaf_id, "terminal", q_ls))
+                        cid_f = sdb_exec(
+                            "INSERT INTO candidates(source,handle,name,domain,root_domain,bucket,status,"
+                            "verified_email,verify_status,tree_node_id,f_what) VALUES "
+                            "('p3','p3forest','P3Forest','p3forest.test','p3forest.test','terminal','new',"
+                            "'buyer@p3forest.test','valid',?, 'x')", (leaf_id,))
+                        sdb_exec("INSERT INTO candidate_nodes(query_id,candidate_id,tree_node_id) VALUES (?,?,?)",
+                                 (qid_f, cid_f, leaf_id))
+                        fd = client.get("/api/shadow/forest").json()
+                        ind = next((t for t in fd.get("trunks", []) if t.get("id") == "industry"), {})
+                        anim = _walk(ind, "industry/animatronics")
+                        de_sfx = _walk(ind, "industry/animatronics/de-sfx")
+                        sound = _walk(ind, "industry/animatronics/de-sfx/sound")
+                        check("M23 forest 按 parent_id 递归组装 + 子枝漏斗向父枝汇总（保留直属与含子枝两字段）",
+                              anim is not None and de_sfx is not None and sound is not None
+                              and de_sfx.get("direct_metrics", {}).get("live_terminal") == 0
+                              and de_sfx.get("aggregate_metrics", {}).get("live_terminal", 0) >= 1
+                              and de_sfx.get("aggregate_metrics", {}).get("live_terminal")
+                              == de_sfx.get("metrics_with_children", {}).get("live_terminal")
+                              and de_sfx.get("metrics_with_children", {}).get("live_terminal")
+                              == de_sfx.get("metrics_including_children", {}).get("live_terminal")
+                              and len(de_sfx.get("funnel_with_children") or []) == 6
+                              and anim.get("direct_metrics", {}).get("live_terminal") == 0
+                              and anim.get("aggregate_metrics", {}).get("live_terminal", 0) >= 1
+                              and ind.get("stats", {}).get("live_terminal", 0) >= 1,
+                              "direct=%s agg=%s anim_agg=%s" % (
+                                  de_sfx.get("direct_metrics", {}).get("live_terminal") if de_sfx else None,
+                                  de_sfx.get("aggregate_metrics", {}).get("live_terminal") if de_sfx else None,
+                                  anim.get("aggregate_metrics", {}).get("live_terminal") if anim else None))
+
+                        # ② lone_star_buds + pruned_query / pruned_niche + graft + wake
+                        ctx = st.prepare_propose(
+                            con, "new_branch", trunk="industry", branch_slug="lonestar-p3",
+                            label="孤星测试枝", hypothesis="孤星芽测试", count=2,
+                            main_db_path=dst)
+                        saved = st.shadow_save_proposed_batch(
+                            con, ctx, {"queries": ["p3 lone star hit query", "p3 lone star dead query"]},
+                            activity_path=shadow_activity)
+                        bid_ls = saved["batch"]["id"]
+                        qrows_ls = sorted(saved["queries"], key=lambda x: x["id"])
+                        q_hit, q_dead = qrows_ls[0], qrows_ls[1]
+                        con.execute("UPDATE query_queue SET status='done', used_on='2026-12-23' WHERE batch_id=?",
+                                    (bid_ls,))
+                        con.commit()
+                        cid_ls = sdb_exec(
+                            "INSERT INTO candidates(source,handle,name,domain,root_domain,bucket,status,"
+                            "verified_email,verify_status,tree_node_id,f_what) VALUES "
+                            "('p3','p3star','P3Star','p3star.test','p3star.test','terminal','new',"
+                            "'buyer@p3star.test','valid','industry/lonestar-p3','x')")
+                        sdb_exec("INSERT INTO candidate_nodes(query_id,candidate_id,tree_node_id) VALUES (?,?,?)",
+                                 (q_hit["id"], cid_ls, "industry/lonestar-p3"))
+                        con.commit()
+                        ev = st.evaluate_batch(con, bid_ls, write_event=False)
+                        buds = ev.get("lone_star_buds") or []
+                        check("M23 孤星芽识别：整枝不达标但单条 query 抓出存活终端/有效邮箱 → 输出 lone_star_buds",
+                              any(int(b.get("query_id")) == int(q_hit["id"])
+                                  and b.get("query") == "p3 lone star hit query"
+                                  and cid_ls in (b.get("candidate_ids") or [])
+                                  for b in buds)
+                              and not any(int(b.get("query_id")) == int(q_dead["id"]) for b in buds),
+                              "buds=%s" % [(b.get("query_id"), b.get("query")) for b in buds])
+
+                        r_pq = client.post("/api/shadow/trees/industry/lonestar-p3/prune",
+                                           json={"reason": "词路跑偏", "prune_type": "pruned_query"})
+                        pq_node = (r_pq.json() or {}).get("node") or {}
+                        avoid1 = st._shadow_avoid(con, dst)
+                        check("M23 prune_type=pruned_query：只入词法避坑（失败词），不封杀赛道（不进 shadow_pruned_nodes）",
+                              r_pq.status_code == 200 and pq_node.get("status") == "pruned_query"
+                              and pq_node.get("prune_type") == "pruned_query"
+                              and "p3 lone star hit query" in (avoid1.get("lexical_avoid_query_texts") or [])
+                              and all(x.get("id") != "industry/lonestar-p3"
+                                      for x in (avoid1.get("shadow_pruned_nodes") or []))
+                              and any(x.get("id") == "industry/lonestar-p3"
+                                      for x in (avoid1.get("shadow_pruned_query_nodes") or [])),
+                              "status=%s lex=%s" % (pq_node.get("status"),
+                                                    avoid1.get("lexical_avoid_query_texts")))
+
+                        r_bt = client.post("/api/shadow/trees", json={
+                            "trunk": "industry", "branch_slug": "niche-p3",
+                            "label": "赛道证伪枝", "parent_id": "industry"})
+                        r_pn = client.post("/api/shadow/trees/industry/niche-p3/prune",
+                                           json={"reason": "赛道证伪", "prune_type": "pruned_niche"})
+                        pn_node = (r_pn.json() or {}).get("node") or {}
+                        avoid2 = st._shadow_avoid(con, dst)
+                        ctx_probe = st.prepare_propose(
+                            con, "new_branch", trunk="industry", branch_slug="probe-avoid-p3",
+                            label="避坑检测", hypothesis="", count=1, main_db_path=dst)
+                        _sys_p, user_p = st.build_prompt(ctx_probe)
+                        check("M23 prune_type=pruned_niche：进赛道避坑，下一次提议 Prompt 自动带 pruned_niche + 词法避坑词",
+                              r_bt.status_code == 200 and r_pn.status_code == 200
+                              and pn_node.get("status") == "pruned_niche"
+                              and any(x.get("id") == "industry/niche-p3"
+                                      for x in (avoid2.get("shadow_pruned_nodes") or []))
+                              and "lexical_avoid_queries_must_avoid" in user_p
+                              and "p3 lone star hit query" in user_p
+                              and "industry/niche-p3" in user_p,
+                              "status=%s" % pn_node.get("status"))
+
+                        r_graft = client.post("/api/shadow/trees/industry/graft", json={
+                            "source_query_id": q_hit["id"], "target_trunk": "industry",
+                            "new_branch_slug": "grafted-p3", "label": "嫁接孤星芽",
+                            "hypothesis": "孤星芽继续裂变"})
+                        graft_node = (r_graft.json() or {}).get("node") or {}
+                        check("M23 孤星芽嫁接 POST /api/shadow/trees/.../graft：新枝 sandbox + 附带原赢家种子",
+                              r_graft.status_code == 200
+                              and graft_node.get("id") == "industry/grafted-p3"
+                              and graft_node.get("level") == "branch"
+                              and graft_node.get("status") == "sandbox"
+                              and cid_ls in (r_graft.json().get("seed_candidate_ids") or [])
+                              and "[graft]" in (graft_node.get("hypothesis") or "")
+                              and "p3 lone star hit query" in (graft_node.get("hypothesis") or ""),
+                              "rc=%s node=%s seeds=%s" % (r_graft.status_code, graft_node.get("id"),
+                                                          r_graft.json().get("seed_candidate_ids")))
+
+                        client.post("/api/shadow/trees", json={
+                            "trunk": "industry", "branch_slug": "wake-p3", "label": "待唤醒枝"})
+                        client.post("/api/shadow/trees/industry/wake-p3/prune",
+                                    json={"reason": "休眠", "prune_type": "pruned_niche"})
+                        r_wake = client.post("/api/shadow/trees/industry/wake-p3/wake",
+                                             json={"reason": "新外部情报支撑", "signal_id": None})
+                        wake_node = (r_wake.json() or {}).get("node") or {}
+                        act_txt = shadow_activity.read_text(encoding="utf-8") if shadow_activity.is_file() else ""
+                        check("M23 wake 唤醒休眠枝：pruned_niche → sandbox 并写审计",
+                              r_wake.status_code == 200 and wake_node.get("status") == "sandbox"
+                              and "[wake]" in (wake_node.get("hypothesis") or "")
+                              and "node_woken" in act_txt,
+                              "rc=%s status=%s" % (r_wake.status_code, wake_node.get("status")))
+
+                        # ③ intel_radar 4 路信号汇聚去重 + 基于信号起草 proposed 提案
+                        fake_stock = [{"id": 1, "store": "shop", "title": "DYNAMIXEL XM430",
+                                       "sku": "XM430", "url": "https://shop.example/xm430",
+                                       "detected_on": "2026-12-23", "note": "restock pending"}]
+                        fake_winners = [{"id": 1, "company": "OldWinnerCo", "name": "OldWinnerCo",
+                                         "domain": "oldwinner.test", "root_domain": "oldwinner.test",
+                                         "tree_node_id": "industry/animatronics", "f_what": "做仿真假人",
+                                         "f_pain": "缺舵机", "suppliers": "DYNAMIXEL",
+                                         "location": "Germany"}]
+                        fake_feedback = [{"id": 1, "candidate_id": 1, "result": "回复", "note": "要样品"}]
+                        tav_calls = []
+
+                        def fake_tav(q):
+                            tav_calls.append(q)
+                            n = len(tav_calls)
+                            return [{"title": "Radar result %d A" % n, "url": "https://rad.example/%d/a" % n,
+                                     "content": "tariff robotics"},
+                                    {"title": "Radar duplicate URL", "url": "https://rad.example/dup",
+                                     "content": "dup"}]
+
+                        before_sig = sdb_rows("SELECT COUNT(*) AS n FROM intel_signals")[0]["n"]
+                        with patch.object(intel_radar.sdb, "read_stock_out_signals", return_value=fake_stock), \
+                                patch.object(intel_radar.sdb, "read_winner_candidates", return_value=fake_winners), \
+                                patch.object(intel_radar.sdb, "read_feedback_node_attribution", return_value=fake_feedback):
+                            dry = intel_radar.run_radar_scan(shadow_db=shadow_path, main_db=dst,
+                                                             tavily_fn=fake_tav, dry_run=True)
+                            dry_tav = len(tav_calls)
+                            tav_calls.clear()
+                            scan = intel_radar.run_radar_scan(shadow_db=shadow_path, main_db=dst,
+                                                              tavily_fn=fake_tav)
+                            tav_calls.clear()
+                            scan2 = intel_radar.run_radar_scan(shadow_db=shadow_path, main_db=dst,
+                                                               tavily_fn=fake_tav)
+                        after_sig = sdb_rows("SELECT COUNT(*) AS n FROM intel_signals")[0]["n"]
+                        types = set(scan.get("by_source_type", {}).keys())
+                        check("M23 intel_radar 4 路信号汇聚 + Tavily ≤4 次 + 按 url/source_type+title 去重 + dry-run 不写库",
+                              dry.get("inserted") == 0
+                              and after_sig == before_sig + scan.get("inserted", 0)
+                              and dry_tav == 4 and scan.get("tavily_calls") == 4
+                              and {"stock_out", "policy", "expo", "winner_review"} <= types
+                              and scan.get("inserted", 0) >= 4 and scan.get("skipped_duplicates", 0) >= 1
+                              and scan2.get("inserted") == 0 and scan2.get("skipped_duplicates", 0) >= scan.get("inserted", 0),
+                              "types=%s dry=%s insert=%s dup=%s second=%s" % (
+                                  sorted(types), dry.get("inserted"), scan.get("inserted"),
+                                  scan.get("skipped_duplicates"), scan2.get("inserted")))
+
+                        r_sig = client.get("/api/shadow/radar/signals")
+                        sig_items = r_sig.json().get("items") or []
+                        check("M23 GET /api/shadow/radar/signals 返回情报列表（含 raw 解析）",
+                              r_sig.status_code == 200 and len(sig_items) >= 4
+                              and all("raw" in x and "source_type" in x for x in sig_items),
+                              "total=%s" % r_sig.json().get("total"))
+
+                        policy_sig = next((x for x in sig_items if x.get("source_type") in ("policy", "expo")), sig_items[0])
+                        fake_prop = {
+                            "proposal_type": "new_tree", "trunk": "p3-intel-tree",
+                            "trunk_label": "情报信号树", "branch_slug": "p3-intel-branch",
+                            "branch_label": "情报信号枝", "hypothesis": "五问假设：谁买/缺什么/为何现在",
+                            "five_questions": ["目标客户是谁", "痛点是什么", "为什么现在", "谁决策", "为什么选我们"],
+                            "queries": [
+                                "alpha animatronic studio OEM manufacturer",
+                                "beta medical simulator manikin supplier",
+                                "gamma subsea rov thruster fabricant",
+                                "delta theme park kinetic prop Hersteller",
+                                "epsilon lab automation robot integrator",
+                                "zeta industrial cleaning brushless OEM",
+                            ],
+                        }
+                        prop_prompts = []
+
+                        def fake_prop_llm(system, user):
+                            prop_prompts.append((system, user))
+                            return dict(fake_prop)
+
+                        with patch.object(wbapp.llm_client, "chat_json", side_effect=fake_prop_llm):
+                            r_prop = client.post("/api/shadow/radar/signals/%s/propose" % policy_sig["id"], json={})
+                        pj = r_prop.json() if r_prop.status_code == 200 else {}
+                        pqrows = sdb_rows("SELECT * FROM query_queue WHERE batch_id=?",
+                                          (pj.get("batch", {}).get("id"),)) if pj.get("batch") else []
+                        sig_row = sdb_rows("SELECT * FROM intel_signals WHERE id=?", (policy_sig["id"],))
+                        check("M23 基于情报信号起草 proposed 提案：new_tree + 6 条 pending_approval + 信号标记 proposed",
+                              r_prop.status_code == 200 and pj.get("proposal_type") == "new_tree"
+                              and (pj.get("batch") or {}).get("status") == "proposed"
+                              and len(pj.get("queries") or []) == 6
+                              and len(pqrows) == 6
+                              and all(x.get("approval_status") == "pending_approval" for x in pqrows)
+                              and bool(prop_prompts) and policy_sig.get("title", "")[:10] in prop_prompts[0][1]
+                              and sig_row and sig_row[0].get("status") == "proposed"
+                              and "[signal #%s]" % policy_sig["id"] in ((pj.get("batch") or {}).get("hypothesis") or ""),
+                              "rc=%s type=%s q=%s status=%s" % (
+                                  r_prop.status_code, pj.get("proposal_type"), len(pqrows),
+                                  sig_row[0].get("status") if sig_row else None))
+
+                        # wake_dormant 提案 + 人工批准后唤醒节点
+                        wake_sig_id = sdb_exec(
+                            "INSERT INTO intel_signals(source_type,title,summary,url,country,suggested_trunk,"
+                            "suggested_node,raw_json,status,created_at) VALUES "
+                            "('policy','唤醒信号','新情报',?, '', 'industry','industry/niche-p3','{}','new',?)",
+                            ("https://rad.example/wake", sw._now_iso()))
+                        wres = intel_radar.propose_from_signal(
+                            con, wake_sig_id, main_db=dst,
+                            llm_fn=lambda s, u: {"proposal_type": "wake_dormant",
+                                                 "target_node_id": "industry/niche-p3",
+                                                 "hypothesis": "新情报足以重试",
+                                                 "five_questions": ["q1", "q2", "q3", "q4", "q5"],
+                                                 "queries": ["wake p3 q1 manufacturer", "wake p3 q2 OEM"]},
+                            activity_path=shadow_activity)
+                        still_pruned = sdb_rows("SELECT status FROM tree_nodes WHERE id='industry/niche-p3'")[0]["status"]
+                        r_wap = client.post("/api/shadow/batches/%s/approve" % wres["batch"]["id"], json={})
+                        woke_after = sdb_rows("SELECT status FROM tree_nodes WHERE id='industry/niche-p3'")[0]["status"]
+                        check("M23 wake_dormant 提案落 proposed/pending_approval，人工批准后才唤醒节点",
+                              wres.get("proposal_type") == "wake_dormant"
+                              and (wres.get("batch") or {}).get("status") == "proposed"
+                              and all(q.get("approval_status") == "pending_approval" for q in wres.get("queries") or [])
+                              and still_pruned == "pruned_niche"
+                              and r_wap.status_code == 200 and woke_after == "sandbox",
+                              "before=%s after=%s" % (still_pruned, woke_after))
+
+                        # ④ shadow_worker 串行 run_batch（mock subprocess/LLM，验证必带 --db/--exclude-db/--batch-id）
+                        q_w = sdb_exec(
+                            "INSERT INTO living_water_batches(code,trigger_type,mode,target_tree_node_id,"
+                            "parent_tree_node_id,bucket_hint,seed_candidate_ids,hypothesis,status,decision_note,"
+                            "created_at,updated_at) VALUES ('LW-P3-WORKER','manual_new_branch','new_branch',"
+                            "'industry/animatronics','industry','terminal','[]','h','approved','',?,?)",
+                            (sw._now_iso(), sw._now_iso()))
+                        sdb_exec("INSERT INTO query_queue(tree_node_id,bucket_hint,query,status,batch_id,origin,"
+                                 "approval_status) VALUES ('industry/animatronics','terminal','p3 worker query',"
+                                 "'pending',?,'shadow_test','approved')", (q_w,))
+                        q_wq = sdb_rows("SELECT id FROM query_queue WHERE batch_id=?", (q_w,))[0]["id"]
+                        cid_w = sdb_exec(
+                            "INSERT INTO candidates(source,handle,name,domain,root_domain,bucket,status,"
+                            "verified_email,verify_status,tree_node_id) VALUES "
+                            "('p3','p3worker','P3Worker','p3worker.test','p3worker.test','terminal','new',"
+                            "'buyer@p3worker.test','valid','industry/animatronics')")
+                        sdb_exec("INSERT INTO candidate_nodes(query_id,candidate_id,tree_node_id) VALUES (?,?,?)",
+                                 (q_wq, cid_w, "industry/animatronics"))
+                        cmds = []
+
+                        class _R:
+                            returncode = 0
+                            stdout = "ok"
+                            stderr = ""
+
+                        def fake_runner(cmd, cwd=None, timeout=None):
+                            cmds.append([str(x) for x in cmd])
+                            return _R()
+
+                        def fake_bf(system, user):
+                            return {"f_what": "做什么", "f_hook": "切入点", "f_pain": "痛点"}
+
+                        job_rb = sw.enqueue_job(con, "run_batch", {"batch_id": q_w})
+                        res_rb = sw.run_once(db_path=shadow_path, main_db_path=dst,
+                                             activity_path=shadow_activity,
+                                             lock_path=Path(tmp) / ".shadow_worker.lock",
+                                             runner=fake_runner, llm_fn=fake_bf)
+                        job_rb_after = sdb_rows("SELECT * FROM shadow_jobs WHERE id=?", (job_rb["id"],))[0]
+
+                        def _flag(cmd, flag):
+                            return cmd[cmd.index(flag) + 1] if flag in cmd and cmd.index(flag) + 1 < len(cmd) else None
+
+                        rb_ok_args = (len(cmds) == 5
+                                      and [Path(c[1]).name for c in cmds] == [
+                                          "harvest_tavily.py", "enrich_candidates.py", "classify.py",
+                                          "deep_probe.py", "email_hunt.py"]
+                                      and all(_flag(c, "--db") == str(shadow_path) for c in cmds)
+                                      and _flag(cmds[0], "--exclude-db") == str(dst)
+                                      and _flag(cmds[0], "--batch-id") == str(q_w)
+                                      and _flag(cmds[1], "--limit") == "60"
+                                      and "--write" in cmds[2] and "--write" in cmds[3]
+                                      and _flag(cmds[4], "--limit") == "30")
+                        cand_w = sdb_rows("SELECT f_what,f_hook,f_pain FROM candidates WHERE id=?", (cid_w,))[0]
+                        check("M23 shadow_worker run_batch：串行 5 步子进程全部强制 --db shadow，harvest 带 --exclude-db/--batch-id，日志/结果落库",
+                              res_rb.get("ok") is True and rb_ok_args
+                              and job_rb_after.get("status") == "done"
+                              and "step 5/5" in (job_rb_after.get("log_text") or "")
+                              and "evaluate" in (job_rb_after.get("log_text") or "")
+                              and cand_w.get("f_what") == "做什么"
+                              and cand_w.get("f_hook") == "切入点" and cand_w.get("f_pain") == "痛点"
+                              and sdb_rows("SELECT status FROM living_water_batches WHERE id=?", (q_w,))[0]["status"] == "evaluated",
+                              "ok=%s cmds=%d status=%s backfill=%s" % (
+                                  res_rb.get("ok"), len(cmds), job_rb_after.get("status"), cand_w))
+
+                        r_jobs = client.get("/api/shadow/jobs")
+                        r_job = client.get("/api/shadow/jobs/%s" % job_rb["id"])
+                        check("M23 GET /api/shadow/jobs 与 /api/shadow/jobs/{id} 返回队列/详情（含 log_text/result_json）",
+                              r_jobs.status_code == 200 and any(x.get("id") == job_rb["id"] for x in r_jobs.json().get("items") or [])
+                              and r_job.status_code == 200 and r_job.json().get("status") == "done"
+                              and "steps" in (r_job.json().get("result") or {}),
+                              "jobs=%s detail=%s" % (r_jobs.status_code, r_job.status_code))
+
+                        # ⑤ verify_surplus 时段门禁 / 底仓熔断 / 必带 --daily-only --reserve-daily 10
+                        g10 = sw.verify_surplus_gate(now="2026-12-23T10:00:00", balance_fn=lambda k: (20, 0))
+                        g16 = sw.verify_surplus_gate(now="2026-12-23T16:00:00", balance_fn=lambda k: (20, 0))
+                        glow = sw.verify_surplus_gate(now="2026-12-23T16:00:00", balance_fn=lambda k: (3, 0))
+                        check("M23 verify_surplus 门禁：10:00 拦、16:00 放、日额合计 ≤10 熔断",
+                              g10.get("allowed") is False and g10.get("reason") == "outside_window"
+                              and g16.get("allowed") is True
+                              and glow.get("allowed") is False and glow.get("reason") == "daily_budget_low"
+                              and int(glow.get("daily_total") or 0) <= 10,
+                              "g10=%s g16=%s glow=%s" % (g10.get("reason"), g16.get("allowed"), glow.get("reason")))
+
+                        cmds.clear()
+                        job_v = sw.enqueue_job(con, "verify_surplus", {"now": "2026-12-23T16:00:00"})
+                        res_v = sw.run_once(db_path=shadow_path, main_db_path=dst,
+                                            activity_path=shadow_activity,
+                                            lock_path=Path(tmp) / ".shadow_worker.lock",
+                                            runner=fake_runner, balance_fn=lambda k: (20, 0),
+                                            now="2026-12-23T16:00:00")
+                        verify_cmd = cmds[-1] if cmds else []
+                        check("M23 verify_surplus 许可后执行：必带 --db shadow --phase a --daily-only --reserve-daily 10 --budget 12（绝不动 instant/Hunter）",
+                              res_v.get("ok") is True and len(cmds) == 1
+                              and Path(verify_cmd[1]).name == "verify_api.py"
+                              and _flag(verify_cmd, "--db") == str(shadow_path)
+                              and _flag(verify_cmd, "--phase") == "a"
+                              and "--daily-only" in verify_cmd
+                              and _flag(verify_cmd, "--reserve-daily") == "10"
+                              and _flag(verify_cmd, "--budget") == "12"
+                              and "--allow-instant" not in verify_cmd
+                              and "hunter" not in " ".join(verify_cmd).lower(),
+                              "cmd=%s" % " ".join(verify_cmd))
+
+                        cmds.clear()
+                        sw.enqueue_job(con, "verify_surplus", {"now": "2026-12-23T10:00:00"})
+                        res_v10 = sw.run_once(db_path=shadow_path, main_db_path=dst,
+                                              activity_path=shadow_activity,
+                                              lock_path=Path(tmp) / ".shadow_worker.lock",
+                                              runner=fake_runner, balance_fn=lambda k: (20, 0),
+                                              now="2026-12-23T10:00:00")
+                        check("M23 verify_surplus 时段外（10:00）Job 跳过且不调用子进程",
+                              res_v10.get("ok") is True and (res_v10.get("result") or {}).get("skipped") is True
+                              and (res_v10.get("result") or {}).get("reason") == "outside_window"
+                              and len(cmds) == 0,
+                              "skipped=%s cmds=%d" % ((res_v10.get("result") or {}).get("skipped"), len(cmds)))
+
+                        sch1 = sw.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 25, 15, 30, 0),
+                                                               db_path=shadow_path, main_db_path=dst)
+                        sch2 = sw.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 25, 15, 30, 0),
+                                                               db_path=shadow_path, main_db_path=dst)
+                        check("M23 每日 15:30 verify_surplus 自动入队一次（幂等，不重复）",
+                              any(x.get("job_type") == "verify_surplus" for x in sch1.get("enqueued") or [])
+                              and len(sch2.get("enqueued") or []) == 0,
+                              "first=%s second=%s" % (sch1.get("enqueued"), sch2.get("enqueued")))
+
+                        with patch.object(sw, "reoon_balance", return_value={
+                                "keys": [{"key_idx": i, "daily_remaining": 20, "instant_remaining": 0,
+                                          "ok": True, "error": ""} for i in (1, 2, 3)],
+                                "key_count": 3, "daily_total": 60, "instant_total": 0,
+                                "reserve_daily": 10, "floor": 10, "ok": True}):
+                            r_status = client.get("/api/shadow/status")
+                        sj = r_status.json() if r_status.status_code == 200 else {}
+                        check("M23 GET /api/shadow/status：Worker 运行态 + 队列数 + Reoon 3 把 Key 日额与底仓线（10）",
+                              r_status.status_code == 200 and isinstance(sj.get("worker"), dict)
+                              and "queue" in sj and (sj.get("reoon") or {}).get("key_count") == 3
+                              and (sj.get("reoon") or {}).get("daily_total") == 60
+                              and int(sj.get("reserve_daily") or 0) == 10,
+                              "status=%s" % str(sj)[:200])
+
+                        # approve run_now 入队（不执行）
+                        q_rn = sdb_exec(
+                            "INSERT INTO living_water_batches(code,trigger_type,mode,target_tree_node_id,"
+                            "parent_tree_node_id,bucket_hint,seed_candidate_ids,hypothesis,status,decision_note,"
+                            "created_at,updated_at) VALUES ('LW-P3-RUNNOW','manual_new_branch','fission',"
+                            "'industry/animatronics','industry','terminal','[]','h','proposed','',?,?)",
+                            (sw._now_iso(), sw._now_iso()))
+                        sdb_exec("INSERT INTO query_queue(tree_node_id,bucket_hint,query,status,batch_id,origin,"
+                                 "approval_status) VALUES ('industry/animatronics','terminal','p3 runnow query',"
+                                 "'pending',?,'shadow_test','pending_approval')", (q_rn,))
+                        r_rn = client.post("/api/shadow/batches/%s/approve" % q_rn, json={"run_now": True})
+                        rnj = r_rn.json() if r_rn.status_code == 200 else {}
+                        rn_job = sdb_rows("SELECT * FROM shadow_jobs WHERE id=?", (rnj.get("job_id"),)) if rnj.get("job_id") else []
+                        check("M23 POST approve run_now=true：批准后立即入队 run_batch（queued，不阻塞等待）",
+                              r_rn.status_code == 200 and rnj.get("queued") is True
+                              and rnj.get("job_id") and rn_job and rn_job[0].get("status") == "queued"
+                              and rn_job[0].get("job_type") == "run_batch",
+                              "rc=%s job_id=%s" % (r_rn.status_code, rnj.get("job_id")))
+            finally:
+                con.close()
+                if saved_env is not None:
+                    os.environ["JIANBING_SHADOW_WORKER"] = saved_env
+                else:
+                    os.environ.pop("JIANBING_SHADOW_WORKER", None)
+
+        after = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
+        prod_shadow_act = SRC_DIR / "_shadow_activity.jsonl"
+        check("M23 全程生产 leads.db / _activity.jsonl / 生产影子活动日志零改动（size/mtime/sha256 指纹一致）",
+              before == after and not prod_shadow_act.exists(),
+              "changed=%s shadow_act_exists=%s" % (
+                  [k for k in before if before.get(k) != after.get(k)], prod_shadow_act.exists()))
 
 
 def test_static_page_and_api_alignment():
@@ -5352,6 +5855,7 @@ def main():
                test_living_water_review_fixes, test_v341_reply_migration,
                test_v341_final_patch, test_living_water_quote_cleaning,
                test_shadow_phase2_forest_and_living_water,
+               test_shadow_phase3_tree_radar_worker,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()

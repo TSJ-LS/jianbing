@@ -230,11 +230,14 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口（默认 8787；仅绑定 127.0.0.1）")
     ap.add_argument("--no-auto-sync", action="store_true",
                     help="关闭内置后台回信/退信自动同步（默认开启；多 worker 或外部 cron 时使用）")
+    ap.add_argument("--no-shadow-worker", action="store_true",
+                    help="关闭内置 Phase 3 影子实时 Worker（默认开启；多 worker 或单独跑 shadow_worker.py 时使用）")
     a = ap.parse_args(argv)
     if not (1 <= a.port <= 65535):
         ap.error("--port 必须在 1–65535 之间")
     # 必须在 import workbench.app 前显式写入：模块默认关闭（防 TestClient / 普通 import 触发真实 IMAP）
     os.environ["JIANBING_REPLY_AUTO_SYNC"] = "0" if a.no_auto_sync else "1"
+    os.environ["JIANBING_SHADOW_WORKER"] = "0" if a.no_shadow_worker else "1"
 
     print("=" * 60)
     print("尖兵外贸获客工作台 · v1 本地单操作员工位")
@@ -268,6 +271,10 @@ def main(argv=None):
         _nxt, _wait = next_reply_sync_run()
         print("  ✅ 自动同步回信 / 退信：已开启（每小时 :%02d，下次 %s；--no-auto-sync 可关闭）"
               % (REPLY_SYNC_MINUTE, _nxt.strftime("%H:%M")))
+    if a.no_shadow_worker:
+        print("  ⏸ 影子实时 Worker：已关闭（--no-shadow-worker；可单独运行 workbench/shadow_worker.py）")
+    else:
+        print("  ✅ 影子实时 Worker：已开启（串行消费 shadow_jobs；--no-shadow-worker 可关闭）")
     print("\n  访问地址：http://%s:%d/" % (HOST, a.port))
     print("  监听：%s:%d（不提供 0.0.0.0；无鉴权，仅本机可访问）" % (HOST, a.port))
     print("  v1 只推草稿箱、不代发；写操作请避开 07:00 / 08:15 / 13:00 定时任务窗口")

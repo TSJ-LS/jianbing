@@ -46,6 +46,8 @@ from workbench import activity as wb_activity   # noqa: E402
 from workbench import mailbox                   # noqa: E402
 from workbench import shadow_db                 # noqa: E402
 from workbench import shadow_trees              # noqa: E402
+from workbench import shadow_worker             # noqa: E402
+import intel_radar                              # noqa: E402
 from workbench.db import (                      # noqa: E402
     backup_db, feedback_attribution, file_lock, get_conn, migrate_reply_sync, migrate_touch2,
 )
@@ -179,7 +181,7 @@ def _reply_sync_loop(stop_event, minute=None):
 
 @contextlib.asynccontextmanager
 async def _app_lifespan(_app):
-    """FastAPI lifespan：仅在显式开启（JIANBING_REPLY_AUTO_SYNC=1）时启动后台同步守护线程。"""
+    """FastAPI lifespan：显式开启时启动后台只读同步 + Phase3 影子实时 Worker 守护线程。"""
     stop_event = threading.Event()
     thread = None
     if reply_auto_sync_enabled():
@@ -188,6 +190,19 @@ async def _app_lifespan(_app):
         thread.start()
     else:
         _set_reply_sync_state(enabled=False, running=False)
+    sw_stop = threading.Event()
+    sw_thread = None
+    if shadow_worker.shadow_worker_enabled():
+        sw_thread = threading.Thread(
+            target=shadow_worker.run_worker_loop,
+            args=(sw_stop,),
+            kwargs={"interval": 5.0, "db_path": SHADOW_DB, "main_db_path": DB,
+                    "activity_path": SHADOW_ACTIVITY_FILE,
+                    "lock_path": OUT_DIR / ".shadow_worker.lock"},
+            name="shadow-worker", daemon=True)
+        sw_thread.start()
+    else:
+        shadow_worker._set_worker_state(enabled=False, running=False, busy=False)
     try:
         yield
     finally:
@@ -195,6 +210,10 @@ async def _app_lifespan(_app):
         if thread is not None:
             thread.join(timeout=5.0)
         _set_reply_sync_state(enabled=False, running=False, next_run_at=None)
+        sw_stop.set()
+        if sw_thread is not None:
+            sw_thread.join(timeout=5.0)
+        shadow_worker._set_worker_state(enabled=False, running=False, busy=False)
 
 
 app = FastAPI(title="尖兵外贸获客工作台", version="1.0.0", lifespan=_app_lifespan)
@@ -2982,6 +3001,7 @@ def api_shadow_prune_node(node_id: str, payload: dict = Body(default={})):
         try:
             node = shadow_trees.prune_node(
                 con, node_id, reason=str(payload.get("reason") or payload.get("note") or ""),
+                prune_type=str(payload.get("prune_type") or "pruned_niche"),
                 activity_path=SHADOW_ACTIVITY_FILE, actor="user")
         except shadow_trees.ShadowTreeError as e:
             raise _shadow_http_err(e)
@@ -3146,18 +3166,31 @@ def api_shadow_approve(batch_id: int, payload: dict = Body(default={})):
     payload = _shadow_payload_dict(payload)
     _ensure_shadow_db()
     con = _shadow_conn()
+    job = None
     try:
         try:
             out = shadow_trees.shadow_approve_batch(
                 con, batch_id, note=str(payload.get("note") or ""), actor="user",
                 activity_path=SHADOW_ACTIVITY_FILE)
+            run_now = payload.get("run_now")
+            run_now = bool(run_now is True or run_now in (1, "1", "true", "True"))
+            if run_now:
+                job = shadow_worker.enqueue_job(con, "run_batch",
+                                                {"batch_id": int(batch_id), "approved_via": "approve_run_now"})
         except shadow_trees.ShadowTreeError as e:
             raise _shadow_http_err(e)
         except living_water.LivingWaterError as e:
             raise _shadow_http_err(e)
+        except shadow_worker.WorkerError as e:
+            raise _shadow_http_err(e)
     finally:
         con.close()
-    return {"ok": True, "batch": out}
+    out_resp = {"ok": True, "batch": out}
+    if job is not None:
+        out_resp.update({"job": job, "job_id": job.get("id"), "queued": True})
+    else:
+        out_resp.update({"job": None, "job_id": None, "queued": False})
+    return out_resp
 
 
 @app.post("/api/shadow/batches/{batch_id}/stop")
@@ -3170,6 +3203,7 @@ def api_shadow_stop(batch_id: int, payload: dict = Body(default={})):
             out = shadow_trees.shadow_stop_batch(
                 con, batch_id, note=str(payload.get("note") or ""),
                 prune_node=bool(payload.get("prune_node") is True or payload.get("prune_node") in (1, "1", "true", "True")),
+                prune_type=str(payload.get("prune_type") or "pruned_niche"),
                 actor="user", activity_path=SHADOW_ACTIVITY_FILE)
         except shadow_trees.ShadowTreeError as e:
             raise _shadow_http_err(e)
@@ -3217,6 +3251,209 @@ def api_shadow_evaluate(batch_id: int, payload: dict = Body(default={})):
     finally:
         con.close()
     return {"ok": True, "evaluation": ev, "schedule_note": SCHEDULE_NOTE}
+
+
+# ─────────────────────────── v4.0-Shadow Phase 3（树谱增强 / 情报雷达 / 实时 Worker） ───────────────────────────
+@app.post("/api/shadow/trees/{node_id:path}/graft")
+def api_shadow_graft_bud(node_id: str, payload: dict = Body(...)):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            src_qid = payload.get("source_query_id")
+            if src_qid in (None, ""):
+                raise HTTPException(400, detail="必须提供 source_query_id")
+            node=None
+            if "tree_nodes" in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                node = con.execute("SELECT * FROM tree_nodes WHERE id=?", (str(node_id),)).fetchone()
+            target_trunk = str(payload.get("target_trunk") or payload.get("trunk") or "").strip()
+            parent_id = payload.get("parent_id")
+            if node is not None:
+                nd = dict(node)
+                if nd.get("level") == "trunk":
+                    target_trunk = target_trunk or nd["id"]
+                else:
+                    target_trunk = target_trunk or (nd.get("trunk") or "")
+                    if not parent_id:
+                        parent_id = nd["id"]
+            if not target_trunk and "/" in str(node_id):
+                target_trunk = str(node_id).split("/", 1)[0]
+                if not parent_id:
+                    parent_id = str(node_id)
+            bslug = str(payload.get("new_branch_slug") or payload.get("branch_slug")
+                        or payload.get("slug") or "").strip()
+            if not target_trunk or not bslug:
+                raise HTTPException(400, detail="必须提供 target_trunk 与 new_branch_slug")
+            label = str(payload.get("label") or payload.get("name") or bslug).strip()
+            out = shadow_trees.graft_bud(
+                con, src_qid, target_trunk, bslug, label, parent_id=parent_id,
+                hypothesis=str(payload.get("hypothesis") or ""),
+                activity_path=SHADOW_ACTIVITY_FILE, actor="user")
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "node": out, "source_query_id": out.get("source_query_id"),
+            "seed_candidate_ids": out.get("seed_candidate_ids") or []}
+
+
+@app.post("/api/shadow/trees/{node_id:path}/wake")
+def api_shadow_wake_node(node_id: str, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            node = shadow_trees.wake_node(
+                con, node_id, signal_id=payload.get("signal_id"),
+                reason=str(payload.get("reason") or payload.get("note") or ""),
+                activity_path=SHADOW_ACTIVITY_FILE, actor="user")
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "node": node}
+
+
+@app.get("/api/shadow/radar/signals")
+def api_shadow_radar_signals(status: Optional[str] = None, source_type: Optional[str] = None,
+                             limit: int = Query(100)):
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        rows = intel_radar.list_signals(con, status=status, source_type=source_type, limit=limit)
+    finally:
+        con.close()
+    return {"total": len(rows), "items": rows}
+
+
+@app.post("/api/shadow/radar/scan")
+def api_shadow_radar_scan(payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            job = shadow_worker.enqueue_job(
+                con, "radar_scan",
+                {"dry_run": bool(payload.get("dry_run")), "manual": True})
+        except shadow_worker.WorkerError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "queued": True, "job": job, "job_id": job.get("id")}
+
+
+@app.post("/api/shadow/radar/signals/{signal_id}/propose")
+def api_shadow_radar_propose(signal_id: int, payload: dict = Body(default={})):
+    _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            prep = intel_radar._prepare_signal_proposal(con, signal_id, main_db=DB)
+        except intel_radar.IntelRadarError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    try:
+        proposal = intel_radar.generate_signal_proposal(prep)
+    except intel_radar.IntelRadarError as e:
+        raise _shadow_http_err(e)
+    except llm_client.LLMError as e:
+        raise HTTPException(502, detail="情报提案生成失败：%s" % e)
+    con2 = _shadow_conn()
+    try:
+        try:
+            res = intel_radar.save_signal_proposal(
+                con2, prep, proposal, activity_path=SHADOW_ACTIVITY_FILE, actor="user")
+        except intel_radar.IntelRadarError as e:
+            raise _shadow_http_err(e)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con2.close()
+    return res
+
+
+@app.post("/api/shadow/batches/{batch_id}/run")
+def api_shadow_run_batch(batch_id: int, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        row = con.execute("SELECT id, status FROM living_water_batches WHERE id=?",
+                          (int(batch_id),)).fetchone()
+        if not row:
+            raise HTTPException(404, detail="影子活水批次不存在：id=%s" % batch_id)
+        if str(row["status"] or "") not in ("approved", "running", "evaluated"):
+            raise HTTPException(409, detail="仅 approved / running / evaluated 批次可执行（当前 %s）" % row["status"])
+        try:
+            job = shadow_worker.enqueue_job(con, "run_batch",
+                                            {"batch_id": int(batch_id), "manual": True})
+        except shadow_worker.WorkerError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "queued": True, "job": job, "job_id": job.get("id")}
+
+
+@app.get("/api/shadow/jobs")
+def api_shadow_jobs(status: Optional[str] = None, job_type: Optional[str] = None,
+                    limit: int = Query(100)):
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        rows = shadow_worker.list_jobs(con, status=status, job_type=job_type, limit=limit)
+    finally:
+        con.close()
+    return {"total": len(rows), "items": rows}
+
+
+@app.get("/api/shadow/jobs/{job_id}")
+def api_shadow_job_detail(job_id: int):
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            job = shadow_worker.get_job(con, job_id)
+        except shadow_worker.WorkerError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return job
+
+
+@app.post("/api/shadow/verify-surplus")
+def api_shadow_verify_surplus(payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        job_payload = {"manual": True}
+        if payload.get("now"):
+            job_payload["now"] = str(payload.get("now"))
+        try:
+            job = shadow_worker.enqueue_job(con, "verify_surplus", job_payload)
+        except shadow_worker.WorkerError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "queued": True, "job": job, "job_id": job.get("id")}
+
+
+@app.get("/api/shadow/status")
+def api_shadow_status():
+    _ensure_shadow_db()
+    try:
+        return shadow_worker.status_payload(db_path=SHADOW_DB, main_db_path=DB)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, detail="影子状态获取失败：%s" % e)
 
 
 # ─────────────────────────── 静态单页（M3） ───────────────────────────

@@ -1,0 +1,773 @@
+"""v4.0-Shadow Phase 3：工作台内置实时 Worker（A 线新增文件）。
+
+- 单任务串行 + 独立文件锁 02-线索/.shadow_worker.lock 消费 shadow_jobs（queued → running → done/failed）；
+- 仅子进程调用 B 线脚本并强制 --db 影子库；绝不写主库 / 不调用 daily_card / outreach_push / 发信；
+- 3 类 Job：run_batch / verify_surplus / radar_scan；审计写独立 _shadow_activity.jsonl。
+"""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime, time as dtime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+for _p in (str(ROOT), str(TOOLS)):
+    while _p in sys.path:
+        sys.path.remove(_p)
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(ROOT))
+
+import intel_radar  # noqa: E402
+import llm_client  # noqa: E402
+import verify_api  # noqa: E402
+from workbench import activity as wb_activity  # noqa: E402
+from workbench import db as wdb  # noqa: E402
+from workbench import shadow_db as sdb  # noqa: E402
+from workbench import shadow_trees as st  # noqa: E402
+
+SHADOW_DB = sdb.SHADOW_DB
+MAIN_DB = sdb.MAIN_DB
+SHADOW_ACTIVITY_FILE = ROOT / "02-线索" / "_shadow_activity.jsonl"
+SHADOW_LOCK_FILE = ROOT / "02-线索" / ".shadow_worker.lock"
+WORKER_ENV = "JIANBING_SHADOW_WORKER"
+RESERVE_DAILY = 10
+VERIFY_BUDGET = 12
+MAX_BACKFILL = 15
+JOB_TYPES = ("run_batch", "verify_surplus", "radar_scan")
+VERIFY_WINDOW_START = dtime(15, 0)
+VERIFY_WINDOW_END = dtime(23, 30)
+VERIFY_SCHEDULE_HOUR, VERIFY_SCHEDULE_MINUTE = 15, 30
+RADAR_SCHEDULE_HOUR, RADAR_SCHEDULE_MINUTE = 10, 30
+RADAR_WEEKDAYS = (0, 3)  # 周一 / 周四
+
+_WORKER_STATE = {
+    "enabled": False, "running": False, "busy": False, "last_run_at": None,
+    "last_error": None, "started_at": None, "pid": None, "thread": "shadow-worker",
+}
+_WORKER_STATE_LOCK = threading.Lock()
+
+
+class WorkerError(ValueError):
+    def __init__(self, message, status_code=400, reason=""):
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.reason = reason or ""
+
+
+def _now_iso():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _parse_now(now=None):
+    if now is None:
+        return datetime.now()
+    if isinstance(now, datetime):
+        return now
+    try:
+        return datetime.fromisoformat(str(now).replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return datetime.now()
+
+
+def _paths(db_path=None, main_db_path=None, activity_path=None, lock_path=None):
+    return (Path(db_path) if db_path else Path(SHADOW_DB),
+            Path(main_db_path) if main_db_path else Path(MAIN_DB),
+            Path(activity_path) if activity_path else Path(SHADOW_ACTIVITY_FILE),
+            Path(lock_path) if lock_path else Path(SHADOW_LOCK_FILE))
+
+
+def _shadow_conn(db_path=None):
+    return wdb.get_conn(db_path or SHADOW_DB)
+
+
+def shadow_worker_enabled():
+    return str(os.environ.get(WORKER_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _set_worker_state(**kw):
+    with _WORKER_STATE_LOCK:
+        _WORKER_STATE.update(kw)
+
+
+def get_worker_state():
+    with _WORKER_STATE_LOCK:
+        return dict(_WORKER_STATE)
+
+
+def _audit(path, job_id, action, detail="", actor="worker"):
+    try:
+        wb_activity.log_activity("shadow", job_id, action, company="",
+                                 field="", old_val="", new_val=str(detail or "")[:500],
+                                 actor=actor, path=Path(path))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ─────────────────────────── 时间门禁 / Reoon 日额 ───────────────────────────
+def time_window_gate(now=None):
+    t = _parse_now(now)
+    tt = t.time()
+    in_window = VERIFY_WINDOW_START <= tt <= VERIFY_WINDOW_END
+    return {
+        "allowed": bool(in_window), "in_window": bool(in_window), "now": t.isoformat(timespec="seconds"),
+        "window": "%02d:%02d-%02d:%02d" % (VERIFY_WINDOW_START.hour, VERIFY_WINDOW_START.minute,
+                                           VERIFY_WINDOW_END.hour, VERIFY_WINDOW_END.minute),
+        "reason": "" if in_window else "outside_window",
+    }
+
+
+def reoon_balance(balance_fn=None):
+    """实时读取 3 把 Reoon Key 的日额/instant 余量（只读余额接口，不消耗验证额度）。"""
+    keys = list(getattr(verify_api, "KEYS", []) or [])
+    fn = balance_fn or getattr(verify_api, "_balance_silent", None)
+    out_keys = []
+    daily_total = 0
+    instant_total = 0
+    ok_all = True
+    for idx, key in enumerate(keys, 1):
+        d = inst = None
+        err = ""
+        try:
+            res = fn(key) if fn else (None, None)
+            if isinstance(res, dict):
+                d = res.get("remaining_daily_credits", res.get("daily"))
+                inst = res.get("remaining_instant_credits", res.get("instant"))
+            elif isinstance(res, (tuple, list)) and len(res) >= 2:
+                d, inst = res[0], res[1]
+        except Exception as e:  # noqa: BLE001
+            err = "%s: %s" % (type(e).__name__, e)
+        if d is None:
+            daily_total += 0
+            ok_all = False
+            d = 0
+        else:
+            daily_total += int(d or 0)
+        try:
+            inst_i = int(inst or 0) if inst is not None else 0
+        except (TypeError, ValueError):
+            inst_i = 0
+        instant_total += inst_i
+        out_keys.append({"key_idx": idx, "daily_remaining": int(d or 0),
+                         "instant_remaining": inst_i, "ok": not err, "error": err})
+    return {"keys": out_keys, "key_count": len(keys), "daily_total": daily_total,
+            "instant_total": instant_total, "reserve_daily": RESERVE_DAILY,
+            "floor": RESERVE_DAILY, "ok": bool(ok_all)}
+
+
+def verify_surplus_gate(now=None, balance_fn=None):
+    """四重硬闸里的前两项：时段门禁 + 日额底仓熔断。"""
+    tg = time_window_gate(now)
+    if not tg["allowed"]:
+        return {"ok": True, **tg, "skipped": True, "can_run": False,
+                "reason": "outside_window", "daily_total": None, "reserve_daily": RESERVE_DAILY}
+    bal = reoon_balance(balance_fn=balance_fn)
+    daily_total = int(bal.get("daily_total") or 0)
+    if daily_total <= RESERVE_DAILY:
+        return {"ok": True, "allowed": False, "can_run": False, "skipped": True,
+                "reason": "daily_budget_low", "now": tg["now"], "window": tg["window"],
+                "daily_total": daily_total, "reserve_daily": RESERVE_DAILY, "reoon": bal}
+    return {"ok": True, "allowed": True, "can_run": True, "skipped": False, "reason": "",
+            "now": tg["now"], "window": tg["window"], "daily_total": daily_total,
+            "reserve_daily": RESERVE_DAILY, "reoon": bal}
+
+
+# ─────────────────────────── shadow_jobs 队列 ───────────────────────────
+def _job_dict(row):
+    if row is None:
+        return None
+    d = dict(row)
+    for key in ("payload_json", "result_json"):
+        try:
+            d[key[:-5] if key.endswith("_json") else key] = json.loads(d.get(key) or "{}")
+        except (TypeError, ValueError):
+            d[key[:-5] if key.endswith("_json") else key] = {}
+    return d
+
+
+def enqueue_job(con, job_type, payload=None):
+    job_type = str(job_type or "").strip()
+    if job_type not in JOB_TYPES:
+        raise WorkerError("未知 job_type：%s（可选 %s）" % (job_type, " / ".join(JOB_TYPES)),
+                          400, "bad_job_type")
+    tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "shadow_jobs" not in tabs:
+        raise WorkerError("shadow_jobs 表不存在", 500, "no_table")
+    now = _now_iso()
+    cur = con.execute(
+        "INSERT INTO shadow_jobs (job_type, payload_json, status, log_text, result_json, created_at) "
+        "VALUES (?,?,'queued','','{}',?)",
+        (job_type, json.dumps(payload or {}, ensure_ascii=False), now))
+    jid = int(cur.lastrowid)
+    con.commit()
+    return get_job(con, jid)
+
+
+def get_job(con, job_id):
+    row = con.execute("SELECT * FROM shadow_jobs WHERE id=?", (int(job_id),)).fetchone()
+    if not row:
+        raise WorkerError("shadow job 不存在：id=%s" % job_id, 404, "job_not_found")
+    return _job_dict(row)
+
+
+def list_jobs(con, status=None, job_type=None, limit=100):
+    tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "shadow_jobs" not in tabs:
+        return []
+    where, args = [], []
+    if status:
+        where.append("status=?")
+        args.append(str(status))
+    if job_type:
+        where.append("job_type=?")
+        args.append(str(job_type))
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    lim = max(1, min(int(limit or 100), 500))
+    rows = con.execute("SELECT * FROM shadow_jobs" + clause + " ORDER BY id DESC LIMIT ?",
+                       tuple(args + [lim])).fetchall()
+    return [_job_dict(r) for r in rows]
+
+
+def job_counts(con):
+    tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    out = {"queued": 0, "running": 0, "done": 0, "failed": 0, "total": 0}
+    if "shadow_jobs" not in tabs:
+        return out
+    for r in con.execute("SELECT status, COUNT(*) FROM shadow_jobs GROUP BY status").fetchall():
+        out[str(r[0] or "")] = int(r[1] or 0)
+        out["total"] += int(r[1] or 0)
+    return out
+
+
+def _job_update(con, job_id, **fields):
+    if not fields:
+        return
+    cols, args = [], []
+    for k, v in fields.items():
+        if k in ("payload", "result"):
+            k = k + "_json"
+            v = json.dumps(v if v is not None else {}, ensure_ascii=False)
+        cols.append("%s=?" % k)
+        args.append(v)
+    con.execute("UPDATE shadow_jobs SET %s WHERE id=?" % ", ".join(cols), tuple(args + [int(job_id)]))
+    con.commit()
+
+
+def _has_job_for_date(con, job_type, date_str):
+    try:
+        rows = con.execute("SELECT payload_json, created_at FROM shadow_jobs WHERE job_type=? "
+                           "ORDER BY id DESC LIMIT 200", (job_type,)).fetchall()
+    except sqlite3.Error:
+        return False
+    for r in rows:
+        try:
+            p = json.loads(r[0] or "{}")
+        except (TypeError, ValueError):
+            p = {}
+        if str(p.get("date") or "") == date_str:
+            return True
+        if not p.get("date") and str(r[1] or "")[:10] == date_str:
+            return True
+    return False
+
+
+def maybe_enqueue_scheduled_jobs(now=None, con=None, db_path=None, main_db_path=None):
+    """定时入队：每日 15:30 verify_surplus 一次；每周一/四 10:30 radar_scan 一次（同日幂等）。"""
+    t = _parse_now(now)
+    date_str = t.date().isoformat()
+    own = con is None
+    if own:
+        sp, mp, _ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path)
+        sdb.init_shadow_db(db_path=sp, main_db_path=mp)
+        con = _shadow_conn(sp)
+    enqueued = []
+    try:
+        if (t.hour, t.minute) == (VERIFY_SCHEDULE_HOUR, VERIFY_SCHEDULE_MINUTE):
+            if not _has_job_for_date(con, "verify_surplus", date_str):
+                job = enqueue_job(con, "verify_surplus", {"date": date_str, "scheduled": True})
+                enqueued.append({"job_type": "verify_surplus", "job_id": job["id"], "date": date_str})
+        if t.weekday() in RADAR_WEEKDAYS and (t.hour, t.minute) == (RADAR_SCHEDULE_HOUR, RADAR_SCHEDULE_MINUTE):
+            if not _has_job_for_date(con, "radar_scan", date_str):
+                job = enqueue_job(con, "radar_scan", {"date": date_str, "scheduled": True})
+                enqueued.append({"job_type": "radar_scan", "job_id": job["id"], "date": date_str})
+        return {"ok": True, "date": date_str, "enqueued": enqueued}
+    finally:
+        if own and con is not None:
+            con.close()
+
+
+enqueue_scheduled_jobs = maybe_enqueue_scheduled_jobs
+
+
+# ─────────────────────────── 子进程 / 各 Job 执行 ───────────────────────────
+def _run_cmd(cmd, runner=None, timeout=900):
+    if runner is not None:
+        try:
+            return runner(cmd, cwd=str(ROOT), timeout=timeout)
+        except TypeError:
+            return runner(cmd)
+    return subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def _res_get(res, name, default=""):
+    if isinstance(res, dict):
+        return res.get(name, default)
+    return getattr(res, name, default)
+
+
+def _run_step(cmd, runner=None, timeout=900):
+    t0 = time.time()
+    try:
+        res = _run_cmd(cmd, runner=runner, timeout=timeout)
+        rc = int(_res_get(res, "returncode", 0 if res is None else 1) or 0)
+        out = str(_res_get(res, "stdout", "") or "")
+        err = str(_res_get(res, "stderr", "") or "")
+    except Exception as e:  # noqa: BLE001
+        rc, out, err = 1, "", "%s: %s" % (type(e).__name__, e)
+    return {"rc": rc, "stdout": out, "stderr": err,
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+def _shadow_backfill(con, batch_id, llm_fn=None, limit=MAX_BACKFILL):
+    """影子库轻量 DeepSeek 背调：补齐 f_what/f_hook/f_pain，单批 ≤15 家。"""
+    tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "candidates" not in tabs:
+        return {"attempted": 0, "updated": 0, "skipped": "no_candidates_table"}
+    rows = []
+    try:
+        if "candidate_nodes" in tabs and "query_queue" in tabs:
+            rows = con.execute(
+                "SELECT DISTINCT c.id, c.name, c.company, c.domain, c.website, c.bio, "
+                "COALESCE(c.f_what,'') AS f_what, COALESCE(c.f_hook,'') AS f_hook, "
+                "COALESCE(c.f_pain,'') AS f_pain "
+                "FROM candidates c JOIN candidate_nodes cn ON cn.candidate_id=c.id "
+                "JOIN query_queue q ON q.id=cn.query_id WHERE q.batch_id=? "
+                "AND (COALESCE(c.f_what,'')='' OR COALESCE(c.f_hook,'')='' OR COALESCE(c.f_pain,'')='') "
+                "ORDER BY c.id LIMIT ?", (int(batch_id), int(limit))).fetchall()
+    except sqlite3.Error:
+        rows = []
+    if not rows:
+        try:
+            rows = con.execute(
+                "SELECT id, name, company, domain, website, bio, "
+                "COALESCE(f_what,'') AS f_what, COALESCE(f_hook,'') AS f_hook, COALESCE(f_pain,'') AS f_pain "
+                "FROM candidates WHERE (COALESCE(f_what,'')='' OR COALESCE(f_hook,'')='' "
+                "OR COALESCE(f_pain,'')='') AND COALESCE(status,'') NOT IN ('rejected','parked_qdd') "
+                "ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        except sqlite3.Error:
+            rows = []
+    fn = llm_fn or llm_client.chat_json
+    attempted = updated = 0
+    errors = []
+    for row in rows[:int(limit)]:
+        r = dict(row) if not isinstance(row, dict) else row
+        attempted += 1
+        try:
+            payload = {"id": r.get("id"), "name": r.get("name") or "", "company": r.get("company") or "",
+                       "domain": r.get("domain") or "", "website": r.get("website") or "",
+                       "bio": r.get("bio") or "", "f_what": r.get("f_what") or "",
+                       "f_hook": r.get("f_hook") or "", "f_pain": r.get("f_pain") or ""}
+            data = fn(
+                "你是尖兵影子库轻量背调器。只输出严格 JSON：{\"f_what\":\"\",\"f_hook\":\"\",\"f_pain\":\"\"}，"
+                "每项一句话、中文、≤120字，不要 markdown。",
+                json.dumps(payload, ensure_ascii=False))
+            if not isinstance(data, dict):
+                continue
+            what = str(data.get("f_what") or "").strip()[:1000]
+            hook = str(data.get("f_hook") or "").strip()[:1000]
+            pain = str(data.get("f_pain") or "").strip()[:1000]
+            new_what = r.get("f_what") or what
+            new_hook = r.get("f_hook") or hook
+            new_pain = r.get("f_pain") or pain
+            if (new_what, new_hook, new_pain) != (r.get("f_what"), r.get("f_hook"), r.get("f_pain")):
+                con.execute("UPDATE candidates SET f_what=?, f_hook=?, f_pain=? WHERE id=?",
+                            (new_what, new_hook, new_pain, int(r["id"])))
+                con.commit()
+                updated += 1
+        except Exception as e:  # noqa: BLE001
+            errors.append("%s: %s" % (type(e).__name__, e))
+    return {"attempted": attempted, "updated": updated,
+            "skipped": "" if attempted else "no_missing_candidates",
+            "errors": errors[:3]}
+
+
+def _refresh_batch_funnels(con, batch_ids=None, limit=10, activity_path=None):
+    refreshed = []
+    try:
+        if batch_ids:
+            rows = [int(x) for x in batch_ids]
+        else:
+            rows = [int(r[0]) for r in con.execute(
+                "SELECT id FROM living_water_batches WHERE status IN ('approved','running','evaluated') "
+                "ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()]
+    except sqlite3.Error:
+        rows = []
+    for bid in rows:
+        try:
+            ev = st.evaluate_batch(con, bid, write_event=True, actor="worker",
+                                   note="phase3 refresh", activity_path=activity_path)
+            refreshed.append({"batch_id": bid, "metrics": ev.get("metrics"),
+                              "lone_star_buds": len(ev.get("lone_star_buds") or [])})
+        except Exception as e:  # noqa: BLE001
+            refreshed.append({"batch_id": bid, "error": "%s: %s" % (type(e).__name__, e)})
+    return refreshed
+
+
+def run_batch_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_path=None,
+                  activity_path=None):
+    batch_id = payload.get("batch_id")
+    if batch_id in (None, ""):
+        raise WorkerError("run_batch 缺少 batch_id", 400, "missing_batch_id")
+    batch_id = int(batch_id)
+    sp, mp, ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path, activity_path=activity_path)
+    now = _now_iso()
+    try:
+        con.execute("UPDATE living_water_batches SET status='running', updated_at=? "
+                    "WHERE id=? AND status IN ('approved','running')", (now, batch_id))
+        con.commit()
+    except sqlite3.Error:
+        pass
+    py = sys.executable or "python"
+    tools = ROOT / "tools"
+    steps = [
+        ("harvest_tavily", [py, str(tools / "harvest_tavily.py"), "--db", str(sp),
+                            "--exclude-db", str(mp), "--batch-id", str(batch_id)]),
+        ("enrich_candidates", [py, str(tools / "enrich_candidates.py"), "--db", str(sp), "--limit", "60"]),
+        ("classify", [py, str(tools / "classify.py"), "--db", str(sp), "--write"]),
+        ("deep_probe", [py, str(tools / "deep_probe.py"), "--db", str(sp), "--write"]),
+        ("email_hunt", [py, str(tools / "email_hunt.py"), "--db", str(sp), "--limit", "30"]),
+    ]
+    logs = ["[%s] start run_batch batch=%s" % (now, batch_id)]
+    step_results = []
+    ok = True
+    failed_step = ""
+    for idx, (name, cmd) in enumerate(steps, 1):
+        logs.append("[%s] step %d/%d %s: %s" % (
+            _now_iso(), idx, len(steps), name, " ".join(str(x) for x in cmd)))
+        r = _run_step(cmd, runner=runner)
+        step_results.append({"step": name, "rc": r["rc"], "elapsed_ms": r["elapsed_ms"]})
+        logs.append("[%s] step %d/%d %s rc=%s elapsed=%dms" % (
+            _now_iso(), idx, len(steps), name, r["rc"], r["elapsed_ms"]))
+        if r["stderr"]:
+            logs.append("  stderr: " + r["stderr"].strip()[:1500])
+        if r["stdout"]:
+            logs.append("  stdout: " + r["stdout"].strip()[-1500:])
+        if r["rc"] != 0:
+            ok = False
+            failed_step = name
+            break
+    backfill = {"attempted": 0, "updated": 0, "skipped": "not_run"}
+    evaluation = {}
+    if ok:
+        logs.append("[%s] shadow backfill (DeepSeek ≤%d 家)" % (_now_iso(), MAX_BACKFILL))
+        backfill = _shadow_backfill(con, batch_id, llm_fn=llm_fn, limit=MAX_BACKFILL)
+        logs.append("[%s] backfill attempted=%s updated=%s skipped=%s" % (
+            _now_iso(), backfill.get("attempted"), backfill.get("updated"), backfill.get("skipped")))
+        try:
+            evaluation = st.evaluate_batch(con, batch_id, write_event=True, actor="worker",
+                                           note="run_batch", activity_path=ap)
+            logs.append("[%s] evaluate batch=%s diagnostics=%s lone_star_buds=%s" % (
+                _now_iso(), batch_id, ",".join(evaluation.get("diagnostic_codes") or []) or "无",
+                len(evaluation.get("lone_star_buds") or [])))
+            con.execute("UPDATE living_water_batches SET status='evaluated', updated_at=? "
+                        "WHERE id=? AND status='running'", (_now_iso(), batch_id))
+            con.commit()
+        except Exception as e:  # noqa: BLE001
+            logs.append("[%s] evaluate failed: %s: %s" % (_now_iso(), type(e).__name__, e))
+    logs.append("[%s] %s run_batch batch=%s" % (_now_iso(), "done" if ok else "failed", batch_id))
+    result = {"ok": ok, "skipped": False, "batch_id": batch_id, "failed_step": failed_step,
+              "steps": step_results, "backfill": backfill,
+              "evaluation": {k: evaluation.get(k) for k in (
+                  "batch_id", "metrics", "diagnostic_codes", "lone_star_buds", "evaluated_at")}}
+    return {"result": result, "log_text": "\n".join(logs)}
+
+
+def verify_surplus_job(con, payload, runner=None, balance_fn=None, now=None,
+                       db_path=None, main_db_path=None, activity_path=None):
+    sp, mp, ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path, activity_path=activity_path)
+    effective_now = payload.get("now") if isinstance(payload, dict) and payload.get("now") else now
+    gate = verify_surplus_gate(now=effective_now, balance_fn=balance_fn)
+    logs = ["[%s] verify_surplus gate allowed=%s skipped=%s reason=%s daily_total=%s" % (
+        _now_iso(), gate.get("allowed"), gate.get("skipped"), gate.get("reason"), gate.get("daily_total"))]
+    if not gate.get("allowed"):
+        logs.append("[%s] skipped verify_surplus (%s)" % (_now_iso(), gate.get("reason")))
+        return {"result": {"ok": True, "skipped": True, "reason": gate.get("reason"),
+                           "gate": gate, "refreshed": []},
+                "log_text": "\n".join(logs)}
+    py = sys.executable or "python"
+    cmd = [py, str(ROOT / "tools" / "verify_api.py"), "--db", str(sp),
+           "--phase", "a", "--daily-only", "--reserve-daily", str(RESERVE_DAILY),
+           "--budget", str(VERIFY_BUDGET)]
+    logs.append("[%s] step verify_surplus: %s" % (_now_iso(), " ".join(cmd)))
+    r = _run_step(cmd, runner=runner)
+    logs.append("[%s] verify_surplus rc=%s elapsed=%dms" % (_now_iso(), r["rc"], r["elapsed_ms"]))
+    if r["stderr"]:
+        logs.append("  stderr: " + r["stderr"].strip()[:1500])
+    if r["stdout"]:
+        logs.append("  stdout: " + r["stdout"].strip()[-1500:])
+    refreshed = []
+    if r["rc"] == 0:
+        refreshed = _refresh_batch_funnels(con, activity_path=ap)
+        for x in refreshed:
+            logs.append("[%s] refreshed batch=%s lone_star_buds=%s" % (
+                _now_iso(), x.get("batch_id"), x.get("lone_star_buds")))
+    ok = r["rc"] == 0
+    logs.append("[%s] %s verify_surplus" % (_now_iso(), "done" if ok else "failed"))
+    return {"result": {"ok": ok, "skipped": False, "gate": gate, "rc": r["rc"],
+                       "elapsed_ms": r["elapsed_ms"], "refreshed": refreshed},
+            "log_text": "\n".join(logs)}
+
+
+def radar_scan_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_path=None,
+                   activity_path=None):
+    sp, mp, ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path, activity_path=activity_path)
+    logs = ["[%s] start radar_scan shadow=%s main=%s" % (_now_iso(), sp, mp)]
+    dry_run = bool(payload.get("dry_run")) if isinstance(payload, dict) else False
+    res = intel_radar.run_radar_scan(shadow_db=sp, main_db=mp, dry_run=dry_run)
+    logs.append("[%s] radar_scan generated=%s inserted=%s tavily_calls=%s" % (
+        _now_iso(), res.get("generated"), res.get("inserted"), res.get("tavily_calls")))
+    logs.append("[%s] done radar_scan" % _now_iso())
+    out = {k: v for k, v in res.items() if k != "signals"}
+    out["ok"] = True
+    out["skipped"] = False
+    return {"result": out, "log_text": "\n".join(logs)}
+
+
+def run_job(con, job, runner=None, llm_fn=None, balance_fn=None, now=None,
+            db_path=None, main_db_path=None, activity_path=None):
+    if isinstance(job, (int, str)):
+        job = get_job(con, int(job))
+    if isinstance(job, sqlite3.Row):
+        job = dict(job)
+    job_id = int(job["id"])
+    job_type = str(job.get("job_type") or "")
+    payload = job.get("payload") if isinstance(job.get("payload"), dict) else None
+    if payload is None:
+        raw_payload = job.get("payload_json")
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) and raw_payload.strip() else {}
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+    sp, mp, ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path, activity_path=activity_path)
+    started = _now_iso()
+    _job_update(con, job_id, status="running", started_at=started, log_text="[%s] claimed %s\n" % (started, job_type))
+    _audit(ap, job_id, "job_started", "%s payload=%s" % (job_type, json.dumps(payload, ensure_ascii=False)[:300]))
+    summary = ""
+    try:
+        if job_type == "run_batch":
+            out = run_batch_job(con, payload, runner=runner, llm_fn=llm_fn,
+                                db_path=sp, main_db_path=mp, activity_path=ap)
+        elif job_type == "verify_surplus":
+            out = verify_surplus_job(con, payload, runner=runner, balance_fn=balance_fn, now=now,
+                                     db_path=sp, main_db_path=mp, activity_path=ap)
+        elif job_type == "radar_scan":
+            out = radar_scan_job(con, payload, runner=runner, llm_fn=llm_fn,
+                                 db_path=sp, main_db_path=mp, activity_path=ap)
+        else:
+            raise WorkerError("未知 job_type：%s" % job_type, 400, "bad_job_type")
+        result = out.get("result") or {}
+        log_text = out.get("log_text") or ""
+        ok = bool(result.get("ok", True))
+        status = "done" if ok else "failed"
+        if result.get("skipped"):
+            summary = "skipped: %s" % result.get("reason")
+        elif ok:
+            summary = "ok"
+        else:
+            summary = "failed: %s" % (result.get("failed_step") or result.get("error") or "unknown")
+        _job_update(con, job_id, status=status, finished_at=_now_iso(), log_text=log_text,
+                    result=result)
+        _audit(ap, job_id, "job_done" if ok else "job_failed",
+               "%s %s" % (job_type, summary))
+        return {"ok": ok, "status": status, "job_id": job_id, "result": result, "summary": summary}
+    except Exception as e:  # noqa: BLE001
+        tb = traceback.format_exc()
+        err = "%s: %s" % (type(e).__name__, e)
+        try:
+            _job_update(con, job_id, status="failed", finished_at=_now_iso(),
+                        log_text=(job.get("log_text") or "") + "\n[%s] ERROR %s" % (_now_iso(), tb),
+                        result={"ok": False, "error": err})
+        except Exception:  # noqa: BLE001
+            pass
+        _audit(ap, job_id, "job_failed", "%s %s" % (job_type, err))
+        return {"ok": False, "status": "failed", "job_id": job_id,
+                "result": {"ok": False, "error": err}, "summary": "failed: " + err}
+
+
+def run_once(db_path=None, main_db_path=None, activity_path=None, lock_path=None,
+             runner=None, llm_fn=None, balance_fn=None, now=None):
+    """在独立锁下认领并串行执行一个 queued shadow_job。"""
+    sp, mp, ap, lp = _paths(db_path=db_path, main_db_path=main_db_path,
+                            activity_path=activity_path, lock_path=lock_path)
+    try:
+        lock_cm = wdb.file_lock(lp, timeout=0.5)
+        lock_cm.__enter__()
+    except TimeoutError:
+        return {"ok": False, "skipped": "lock_busy"}
+    try:
+        _set_worker_state(busy=True, last_run_at=None, last_error=None)
+        con = _shadow_conn(sp)
+        try:
+            tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "shadow_jobs" not in tabs:
+                return {"ok": False, "skipped": "no_jobs_table"}
+            if con.in_transaction:
+                con.rollback()
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT * FROM shadow_jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+            if not row:
+                con.commit()
+                _set_worker_state(busy=False)
+                return {"ok": True, "job": None}
+            jid = int(row["id"])
+            started = _now_iso()
+            con.execute("UPDATE shadow_jobs SET status='running', started_at=? WHERE id=?", (started, jid))
+            con.commit()
+            job = get_job(con, jid)
+        except Exception as e:  # noqa: BLE001
+            try:
+                con.rollback()
+            except sqlite3.Error:
+                pass
+            _set_worker_state(busy=False, last_error="%s: %s" % (type(e).__name__, e))
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+        try:
+            res = run_job(con, job, runner=runner, llm_fn=llm_fn, balance_fn=balance_fn,
+                          now=now, db_path=sp, main_db_path=mp, activity_path=ap)
+            _set_worker_state(busy=False, last_run_at=_now_iso(),
+                              last_error=None if res.get("ok") else res.get("summary"))
+            return res
+        finally:
+            con.close()
+    finally:
+        try:
+            lock_cm.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001
+            pass
+        _set_worker_state(busy=False)
+
+
+def run_worker_loop(stop_event, interval=5.0, db_path=None, main_db_path=None,
+                    activity_path=None, lock_path=None, runner=None, llm_fn=None,
+                    balance_fn=None, now_fn=None):
+    sp, mp, ap, lp = _paths(db_path=db_path, main_db_path=main_db_path,
+                            activity_path=activity_path, lock_path=lock_path)
+    _set_worker_state(enabled=True, running=True, busy=False, started_at=_now_iso(),
+                      pid=os.getpid(), last_error=None)
+    try:
+        try:
+            if sp.is_file() or mp.is_file():
+                sdb.init_shadow_db(db_path=sp, main_db_path=mp)
+        except Exception:  # noqa: BLE001
+            pass
+        while not stop_event.is_set():
+            try:
+                now = now_fn() if now_fn else datetime.now()
+                con = _shadow_conn(sp)
+                try:
+                    try:
+                        maybe_enqueue_scheduled_jobs(now=now, con=con)
+                    except Exception:  # noqa: BLE001
+                        pass
+                finally:
+                    con.close()
+                run_once(db_path=sp, main_db_path=mp, activity_path=ap, lock_path=lp,
+                         runner=runner, llm_fn=llm_fn, balance_fn=balance_fn,
+                         now=now_fn() if now_fn else None)
+            except Exception as e:  # noqa: BLE001  # 单轮异常绝不杀线程
+                _set_worker_state(last_error="%s: %s" % (type(e).__name__, e), busy=False)
+            if stop_event.wait(max(0.05, float(interval))):
+                break
+    finally:
+        _set_worker_state(enabled=False, running=False, busy=False)
+
+
+def worker_status(db_path=None):
+    sp, _mp, _ap, _lp = _paths(db_path=db_path)
+    stt = get_worker_state()
+    counts = {"queued": 0, "running": 0, "done": 0, "failed": 0, "total": 0}
+    try:
+        if sp.is_file():
+            con = sqlite3.connect(str(sp), timeout=5)
+            con.row_factory = sqlite3.Row
+            try:
+                counts = job_counts(con)
+            finally:
+                con.close()
+    except sqlite3.Error:
+        pass
+    return {"enabled": bool(stt.get("enabled")) or shadow_worker_enabled(),
+            "running": bool(stt.get("running")), "busy": bool(stt.get("busy")),
+            "last_run_at": stt.get("last_run_at"), "last_error": stt.get("last_error"),
+            "started_at": stt.get("started_at"), "pid": stt.get("pid"),
+            "thread": stt.get("thread"), "queue": counts, "jobs": counts}
+
+
+def status_payload(db_path=None, main_db_path=None, balance_fn=None, now=None):
+    """GET /api/shadow/status 数据：worker 运行态 + 队列数 + 今日 Reoon 3 key 日额/底仓线。"""
+    sp, mp, _ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path)
+    ws = worker_status(sp)
+    try:
+        bal = reoon_balance(balance_fn=balance_fn)
+    except Exception as e:  # noqa: BLE001
+        bal = {"keys": [], "key_count": 0, "daily_total": 0, "instant_total": 0,
+               "reserve_daily": RESERVE_DAILY, "floor": RESERVE_DAILY,
+               "ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    tg = time_window_gate(now)
+    can_run = bool(tg.get("allowed")) and int(bal.get("daily_total") or 0) > RESERVE_DAILY
+    return {
+        "ok": True, "generated_at": _now_iso(), "worker": ws,
+        "queue": ws.get("queue") or {}, "jobs": ws.get("jobs") or ws.get("queue") or {},
+        "reoon": bal, "reserve_daily": RESERVE_DAILY,
+        "daily_total": int(bal.get("daily_total") or 0),
+        "verify_surplus_window": tg,
+        "verify_surplus_can_run": can_run,
+        "worker_running": ws.get("running"), "worker_enabled": ws.get("enabled"),
+        "queue_queued": (ws.get("queue") or {}).get("queued", 0),
+        "queue_running": (ws.get("queue") or {}).get("running", 0),
+    }
+
+
+# 兼容便捷别名
+process_one_job = run_once
+run_one = run_once
+enqueue_daily_jobs = maybe_enqueue_scheduled_jobs
+schedule_due_jobs = maybe_enqueue_scheduled_jobs
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description="v4.0-Shadow Phase 3 工作台实时 Worker（串行消费 shadow_jobs）")
+    ap.add_argument("--once", action="store_true", help="只执行一个 queued job 后退出")
+    ap.add_argument("--interval", type=float, default=5.0)
+    ap.add_argument("--db", default=str(SHADOW_DB))
+    ap.add_argument("--main-db", default=str(MAIN_DB))
+    a = ap.parse_args(argv)
+    sdb.init_shadow_db(db_path=Path(a.db), main_db_path=Path(a.main_db))
+    if a.once:
+        print(json.dumps(run_once(db_path=a.db, main_db_path=a.main_db), ensure_ascii=False, indent=2))
+        return 0
+    ev = threading.Event()
+    th = threading.Thread(target=run_worker_loop, args=(ev,),
+                          kwargs={"interval": a.interval, "db_path": a.db, "main_db_path": a.main_db},
+                          name="shadow-worker", daemon=True)
+    th.start()
+    try:
+        while th.is_alive():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        ev.set()
+        th.join(timeout=5)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

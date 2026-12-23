@@ -33,7 +33,8 @@ MIN_BATCH_WORDS = 1
 MAX_ACTIVE_SANDBOX = 2
 MODES = ("fission", "new_branch", "new_tree")
 ACTIVE_SANDBOX_MODES = ("new_branch", "new_tree", "sandbox")
-NODE_STATUSES = ("sandbox", "active", "pruned")
+NODE_STATUSES = ("sandbox", "active", "pruned", "pruned_query", "pruned_niche")
+PRUNE_TYPES = ("pruned_query", "pruned_niche")
 TRIGGER_TYPES = ("low_terminal_stock", "winner_fission", "manual_sandbox",
                  "manual_new_branch", "manual_new_tree")
 QUERY_ORIGINS = {
@@ -118,6 +119,14 @@ def _clean_text(value, max_len=2000):
     return re.sub(r"\s+", " ", str(value or "")).strip()[:max_len]
 
 
+def _is_pruned(status):
+    return str(status or "") in ("pruned", "pruned_query", "pruned_niche")
+
+
+def _is_niche_pruned(status):
+    return str(status or "") in ("pruned", "pruned_niche")
+
+
 def _node_dict(row):
     if row is None:
         return None
@@ -126,6 +135,9 @@ def _node_dict(row):
         d["weight"] = float(d.get("weight") if d.get("weight") is not None else 1.0)
     except (TypeError, ValueError):
         d["weight"] = 1.0
+    status = str(d.get("status") or "")
+    d["is_pruned"] = _is_pruned(status)
+    d["prune_type"] = ("pruned_niche" if status == "pruned" else status) if status in ("pruned", "pruned_query", "pruned_niche") else ""
     return d
 
 
@@ -174,26 +186,34 @@ def _insert_branch_tx(con, trunk, branch_slug, label, parent_id=None, hypothesis
                               404, "trunk_not_found")
     if status not in NODE_STATUSES:
         raise ShadowTreeError("status 只允许 %s" % " / ".join(NODE_STATUSES), 400, "bad_status")
-    parent = str(parent_id or trunk).strip() or trunk
-    if parent == trunk:
-        parent_row = trunk_row
-    else:
-        parent_row = _get_node(con, parent, required=False)
+    requested_parent = str(parent_id or trunk).strip() or trunk
+    parent_row = trunk_row
+    node_id = "%s/%s" % (trunk, branch_slug)
+    level = "branch"
+    if requested_parent != trunk:
+        parent_row = _get_node(con, requested_parent, required=False)
         if not parent_row:
-            raise ShadowTreeError("父节点不存在：%s" % parent, 404, "parent_not_found")
+            raise ShadowTreeError("父节点不存在：%s" % requested_parent, 404, "parent_not_found")
         if str(parent_row.get("trunk") or "") != trunk:
             raise ShadowTreeError("父节点不属于树干 %s" % trunk, 400, "parent_trunk_mismatch")
-    node_id = "%s/%s" % (trunk, branch_slug)
+        if str(parent_row.get("level") or "") not in ("branch", "sub_branch", "leaf"):
+            raise ShadowTreeError("仅允许在 branch / sub_branch / leaf 下挂子枝：%s" % requested_parent,
+                                  400, "bad_parent_level")
+        if _is_pruned(parent_row.get("status")):
+            raise ShadowTreeError("父节点已剪枝，不可挂子枝：%s" % requested_parent, 409, "parent_pruned")
+        node_id = "%s/%s" % (parent_row["id"], branch_slug)
+        level = "sub_branch"
     if con.execute("SELECT 1 FROM tree_nodes WHERE id=?", (node_id,)).fetchone():
         raise ShadowTreeError("分支节点已存在：%s" % node_id, 409, "node_exists")
     label = _clean_text(label or branch_slug, 200)
     if not label:
         raise ShadowTreeError("分支 label 不能为空", 400, "empty_label")
     now = _now()
+    parent = parent_row["id"]
     con.execute(
         "INSERT INTO tree_nodes (id, trunk, parent_id, level, label, status, origin, hypothesis, weight, created_at, updated_at) "
-        "VALUES (?,?,?,'branch',?,?,?,?,?,?,?)",
-        (node_id, trunk, parent, label, status, str(origin or "user"),
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (node_id, trunk, parent, level, label, status, str(origin or "user"),
          _clean_text(hypothesis, 2000), float(weight), now, now))
     return _get_node(con, node_id)
 
@@ -223,7 +243,8 @@ def create_branch(con, trunk, branch_slug, label, parent_id=None, hypothesis="",
         con.rollback()
         raise
     _log_activity(activity_path, node["id"], "branch_created", node.get("label") or "",
-                  "新建分支 %s" % node["id"], actor=actor)
+                  "新建%s %s" % ("子枝" if node.get("level") == "sub_branch" else "分支", node["id"]),
+                  actor=actor)
     return node
 
 
@@ -253,8 +274,8 @@ def create_tree_template(con, template, activity_path=None, actor="user"):
 
 def _promote_node_tx(con, node_id, note=""):
     node = _get_node(con, node_id)
-    if node.get("status") == "pruned":
-        raise ShadowTreeError("已剪枝节点不可转正：%s" % node_id, 409, "node_pruned")
+    if _is_niche_pruned(node.get("status")):
+        raise ShadowTreeError("赛道已证伪剪枝的节点不可转正（请先唤醒）：%s" % node_id, 409, "node_pruned")
     now = _now()
     trunk_promoted = False
     if node.get("status") != "active":
@@ -285,29 +306,72 @@ def promote_node(con, node_id, note="", activity_path=None, actor="user"):
     return node
 
 
-def _prune_node_tx(con, node_id, reason=""):
+def _prune_node_tx(con, node_id, reason="", prune_type="pruned_niche"):
     node = _get_node(con, node_id)
+    prune_type = str(prune_type or "pruned_niche").strip()
+    if prune_type not in PRUNE_TYPES:
+        raise ShadowTreeError("prune_type 只允许 pruned_query / pruned_niche", 400, "bad_prune_type")
     hyp = str(node.get("hypothesis") or "").strip()
     r = _clean_text(reason, 500)
-    if r and r not in hyp:
-        hyp = (hyp + " | [pruned] " + r) if hyp else ("[pruned] " + r)
+    marker = "[%s]" % prune_type
+    if r and marker + " " + r not in hyp:
+        hyp = (hyp + " | " + marker + " " + r) if hyp else (marker + " " + r)
     now = _now()
-    con.execute("UPDATE tree_nodes SET status='pruned', hypothesis=?, updated_at=? WHERE id=?",
-                (hyp, now, node_id))
+    con.execute("UPDATE tree_nodes SET status=?, hypothesis=?, updated_at=? WHERE id=?",
+                (prune_type, hyp, now, node_id))
     return _get_node(con, node_id)
 
 
-def prune_node(con, node_id, reason="", activity_path=None, actor="user"):
+def prune_node(con, node_id, reason="", prune_type="pruned_niche", activity_path=None, actor="user"):
+    prune_type = str(prune_type or "pruned_niche").strip()
+    if prune_type not in PRUNE_TYPES:
+        raise ShadowTreeError("prune_type 只允许 pruned_query / pruned_niche", 400, "bad_prune_type")
     _begin_immediate(con)
     try:
-        node = _prune_node_tx(con, node_id, reason=reason)
+        node = _prune_node_tx(con, node_id, reason=reason, prune_type=prune_type)
         con.commit()
     except Exception:
         con.rollback()
         raise
     _log_activity(activity_path, node_id, "node_pruned", node.get("label") or "",
-                  "剪枝 %s：%s" % (node_id, _clean_text(reason, 120)), actor=actor)
+                  "剪枝（%s）%s：%s" % (prune_type, node_id, _clean_text(reason, 120)), actor=actor)
     return node
+
+
+def wake_node(con, node_id, signal_id=None, reason="", activity_path=None, actor="user"):
+    """将 pruned_query / pruned_niche 节点重新唤醒回 sandbox，并记入审计。"""
+    _begin_immediate(con)
+    try:
+        node = _get_node(con, node_id)
+        if not _is_pruned(node.get("status")):
+            raise ShadowTreeError("仅已剪枝节点可唤醒（当前 %s）" % node.get("status"), 409, "not_pruned")
+        hyp = str(node.get("hypothesis") or "").strip()
+        r = _clean_text(reason, 500)
+        tail = "[wake]"
+        if signal_id not in (None, ""):
+            tail += " signal_id=%s" % signal_id
+        if r:
+            tail += " " + r
+        hyp = (hyp + " | " + tail) if hyp else tail
+        now = _now()
+        con.execute("UPDATE tree_nodes SET status='sandbox', hypothesis=?, updated_at=? WHERE id=?",
+                    (hyp, now, node_id))
+        if signal_id not in (None, "") and "intel_signals" in _tables(con):
+            try:
+                con.execute("UPDATE intel_signals SET status='woken' WHERE id=?",
+                            (int(signal_id),))
+            except (ValueError, sqlite3.Error):
+                pass
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    out = _get_node(con, node_id)
+    out["signal_id"] = signal_id
+    _log_activity(activity_path, node_id, "node_woken", out.get("label") or "",
+                  "唤醒 %s%s：%s" % (node_id, "（signal=%s）" % signal_id if signal_id not in (None, "") else "",
+                                   _clean_text(reason, 120)), actor=actor)
+    return out
 
 
 def _validate_weight(weight):
@@ -483,14 +547,31 @@ def _main_zero_output_nodes(main_db_path):
 
 
 def _shadow_avoid(con, main_db_path):
-    pruned = []
+    pruned_niche = []
+    pruned_query_nodes = []
+    lexical_queries = []
     stopped = []
     tabs = _tables(con)
     if "tree_nodes" in tabs:
-        for r in _dict_rows(con, "SELECT id, trunk, label, hypothesis, parent_id FROM tree_nodes "
-                                  "WHERE status='pruned' ORDER BY id"):
-            pruned.append({"id": r.get("id") or "", "trunk": r.get("trunk") or "",
-                           "label": r.get("label") or "", "hypothesis": r.get("hypothesis") or ""})
+        for r in _dict_rows(con, "SELECT id, trunk, label, hypothesis, parent_id, status FROM tree_nodes "
+                                  "WHERE status IN ('pruned','pruned_niche','pruned_query') ORDER BY id"):
+            rec = {"id": r.get("id") or "", "trunk": r.get("trunk") or "",
+                   "label": r.get("label") or "", "hypothesis": r.get("hypothesis") or "",
+                   "status": r.get("status") or "",
+                   "prune_type": ("pruned_query" if r.get("status") == "pruned_query" else "pruned_niche")}
+            if _is_niche_pruned(r.get("status")):
+                pruned_niche.append(rec)
+            else:
+                pruned_query_nodes.append(rec)
+    if pruned_query_nodes and "query_queue" in tabs:
+        qids = [r["id"] for r in pruned_query_nodes]
+        ph = ",".join("?" * len(qids))
+        for r in _dict_rows(
+                con, "SELECT COALESCE(query,'') AS query, tree_node_id FROM query_queue "
+                     "WHERE tree_node_id IN (%s) ORDER BY id" % ph, tuple(qids)):
+            q = str(r.get("query") or "").strip()
+            if q:
+                lexical_queries.append({"query": q, "tree_node_id": r.get("tree_node_id") or ""})
     if "living_water_batches" in tabs:
         qq_cols = _cols(con, "query_queue") if "query_queue" in tabs else set()
         for b in _dict_rows(con, "SELECT * FROM living_water_batches WHERE status='stopped' "
@@ -505,7 +586,11 @@ def _shadow_avoid(con, main_db_path):
                             "hypothesis": b.get("hypothesis") or "",
                             "decision_note": b.get("decision_note") or "", "queries": qs})
     main_zero = _main_zero_output_nodes(main_db_path)
-    return {"stopped_batches": stopped, "shadow_pruned_nodes": pruned,
+    lex_texts = [x["query"] for x in lexical_queries]
+    return {"stopped_batches": stopped, "shadow_pruned_nodes": pruned_niche,
+            "shadow_pruned_query_nodes": pruned_query_nodes,
+            "lexical_avoid_queries": lexical_queries,
+            "lexical_avoid_query_texts": lex_texts,
             "main_zero_output_nodes": main_zero,
             "zero_output_nodes_must_avoid": sorted(set(main_zero) | set(lw.ZERO_OUTPUT_NODES))}
 
@@ -577,22 +662,31 @@ def prepare_propose(con, mode, target_tree_node_id=None, parent_tree_node_id=Non
         if not target:
             raise ShadowTreeError("fission 必须指定 target_tree_node_id", 400, "missing_target")
         row = _get_node(con, target)
-        if row.get("status") == "pruned":
-            raise ShadowTreeError("目标节点已剪枝，不可裂变：%s" % target, 409, "node_pruned")
+        if _is_niche_pruned(row.get("status")):
+            raise ShadowTreeError("目标节点赛道已证伪剪枝，不可裂变（可先唤醒）：%s" % target, 409, "node_pruned")
         parent = parent or target
         trunk_slug = row.get("trunk") or (target.split("/", 1)[0] if "/" in target else target)
         bslug = target.split("/", 1)[1] if "/" in target else target
         tlabel = row.get("label") or trunk_slug
         blabel = row.get("label") or bslug
     elif mode == "new_branch":
-        if target and "/" in target:
+        parent_node = None
+        if parent:
+            prow0 = _get_node(con, parent, required=False)
+            if prow0 and prow0.get("level") == "trunk":
+                trunk_slug = trunk_slug or prow0["id"]
+                parent = prow0["id"]
+            elif prow0:
+                parent_node = prow0
+                trunk_slug = trunk_slug or (prow0.get("trunk") or "")
+        if parent_node is None and target and "/" in target:
             tpart, bpart = target.split("/", 1)
             trunk_slug = trunk_slug or tpart
             bslug = bslug or bpart
         if not bslug and target and "/" not in target:
             bslug = target
-        if not trunk_slug:
-            trunk_slug = parent if parent and "/" not in parent else ""
+        if not trunk_slug and parent and "/" not in parent:
+            trunk_slug = parent
         if not trunk_slug or not bslug:
             raise ShadowTreeError("new_branch 必须提供已有树干 trunk 与语义 branch_slug", 400, "missing_branch")
         trunk_slug = _validate_slug(trunk_slug, "trunk")
@@ -600,10 +694,22 @@ def prepare_propose(con, mode, target_tree_node_id=None, parent_tree_node_id=Non
         trunk_row = _get_node(con, trunk_slug, required=False)
         if not trunk_row or trunk_row.get("level") != "trunk":
             raise ShadowTreeError("树干不存在：%s" % trunk_slug, 404, "trunk_not_found")
-        target = "%s/%s" % (trunk_slug, bslug)
+        if parent_node is not None:
+            if str(parent_node.get("trunk") or "") != trunk_slug:
+                raise ShadowTreeError("父节点不属于树干 %s" % trunk_slug, 400, "parent_trunk_mismatch")
+            if str(parent_node.get("level") or "") not in ("branch", "sub_branch", "leaf"):
+                raise ShadowTreeError("仅允许在 branch / sub_branch / leaf 下挂子枝：%s" % parent_node["id"],
+                                      400, "bad_parent_level")
+            if _is_pruned(parent_node.get("status")):
+                raise ShadowTreeError("父节点已剪枝，不可挂子枝：%s" % parent_node["id"],
+                                      409, "parent_pruned")
+            parent = parent_node["id"]
+            target = "%s/%s" % (parent, bslug)
+        else:
+            parent = parent or trunk_slug
+            target = "%s/%s" % (trunk_slug, bslug)
         if _get_node(con, target, required=False):
             raise ShadowTreeError("分支节点已存在：%s" % target, 409, "node_exists")
-        parent = parent or trunk_slug
         blabel = _clean_text(branch_label or label or bslug, 200)
         tlabel = trunk_row.get("label") or trunk_slug
     else:  # new_tree
@@ -624,7 +730,8 @@ def prepare_propose(con, mode, target_tree_node_id=None, parent_tree_node_id=Non
     shadow_winners = _shadow_winners(con, limit=6)
     feedback = _main_feedback(main_db_path)
     avoid = _shadow_avoid(con, main_db_path)
-    existing = _merge_queries(_main_existing_queries(main_db_path), _shadow_existing_queries(con))
+    lexical = [x.get("query") for x in (avoid.get("lexical_avoid_queries") or []) if x.get("query")]
+    existing = _merge_queries(_main_existing_queries(main_db_path), _shadow_existing_queries(con), lexical)
     return {
         "mode": mode,
         "trigger_type": trig,
@@ -682,6 +789,8 @@ def build_prompt(ctx):
         "real_feedback_main": ctx.get("feedback") or [],
         "avoid_stopped_batches": avoid.get("stopped_batches") or [],
         "shadow_pruned_nodes_must_avoid": avoid.get("shadow_pruned_nodes") or [],
+        "shadow_pruned_query_nodes": avoid.get("shadow_pruned_query_nodes") or [],
+        "lexical_avoid_queries_must_avoid": avoid.get("lexical_avoid_query_texts") or [],
         "main_zero_output_nodes_must_avoid": avoid.get("main_zero_output_nodes") or [],
         "zero_output_nodes_must_avoid": avoid.get("zero_output_nodes_must_avoid") or [],
         "existing_queries_must_not_duplicate": ctx.get("existing_queries") or [],
@@ -696,7 +805,7 @@ def build_prompt(ctx):
         "最多输出 %d 条 query（硬上限 6，最少 1）；只返回严格 JSON。" % want,
         "搜索终端整机厂：优先行业产品词 + 商业实体锚点（manufacturer / OEM / studio / Hersteller / fabricant）；"
         "不要强行用引号绑死 \"servo motor\" / \"actuator\" 等内部零件词。",
-        "禁止重复或高度仿写 existing_queries_must_not_duplicate；必须避开 avoid 列表中的 pruned/stopped/0 产出方向。",
+        "禁止重复或高度仿写 existing_queries_must_not_duplicate 与 lexical_avoid_queries_must_avoid（词路跑偏的失败词）；必须避开 pruned_niche/stopped/0 产出方向；pruned_query 仅词法避坑不封杀赛道，可换词路重试。",
         "不碰飞特 FEETECH 欧洲存量经销商；不主动开发敏感军用无人机。",
     ]
     if mode == "fission":
@@ -733,8 +842,9 @@ def generate_propose_queries(ctx, llm_fn=None):
         raw = data.get("words")
     if not isinstance(raw, list):
         raise ShadowTreeError("LLM 返回缺少 queries 数组", 502, "llm_bad_queries")
-    existing_norm = [lw._norm_query(x) for x in (ctx.get("existing_queries") or [])
-                     if lw._norm_query(x)]
+    avoid = ctx.get("avoid") or {}
+    _base_existing = list(ctx.get("existing_queries") or []) + list(avoid.get("lexical_avoid_query_texts") or [])
+    existing_norm = [lw._norm_query(x) for x in _base_existing if lw._norm_query(x)]
     selected, selected_norm = [], []
     dropped = 0
     for item in raw:
@@ -860,6 +970,27 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
             "funnel": lw._funnel_view(qm, 1, qdone), "diagnostics": lw._diag_objs(qcodes),
             "diagnostic_codes": qcodes,
         })
+    lone_star_buds = []
+    overall_ok = (
+        (int(bm.get("live_terminal") or 0) >= 2
+         and float(bm.get("live_rate") or 0.0) >= float(lw.LIVE_RATE_FOR_EMAIL))
+        or ("healthy_ready_promote" in bcodes)
+    )
+    if not overall_ok:
+        for pq in per_query:
+            qm = pq.get("metrics") or {}
+            hit_live = int(qm.get("live_terminal") or 0)
+            hit_email = int(qm.get("with_email") or 0)
+            hit_verified = int(qm.get("verified_ok") or 0)
+            if hit_live >= 1 or hit_email >= 1 or hit_verified >= 1:
+                cids = sorted(cand_by_query.get(int(pq["query_id"]), set()))
+                lone_star_buds.append({
+                    "query_id": pq["query_id"], "query": pq.get("query") or "",
+                    "tree_node_id": pq.get("tree_node_id") or "",
+                    "candidates": len(cids), "candidate_ids": cids,
+                    "live_terminal": hit_live, "with_email": hit_email, "verified_ok": hit_verified,
+                    "metrics": qm,
+                })
     metrics = {k: bm[k] for k in ("queries_total", "queries_done", "new_domains", "live_terminal",
                                   "live_rate", "with_email", "verified_ok", "drafted", "replied",
                                   "non_anim_live_terminal", "candidates")}
@@ -868,12 +999,14 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
         "mode": b.get("mode") or "", "target_tree_node_id": b.get("target_tree_node_id") or "",
         "metrics": metrics, "funnel": lw._funnel_view(bm, len(qrows), done_total),
         "diagnostic_codes": bcodes, "diagnostics": lw._diag_objs(bcodes),
-        "per_query": per_query, "evaluated_at": _now(),
+        "per_query": per_query, "lone_star_buds": lone_star_buds, "evaluated_at": _now(),
     }
     if write_event:
         now = result["evaluated_at"]
         eid = lw._add_event(con, batch_id, b["target_tree_node_id"], "evaluate", None,
                             {"metrics": metrics, "diagnostic_codes": bcodes,
+                             "lone_star_buds": [{"query_id": x["query_id"], "query": x["query"],
+                                                 "candidates": x["candidates"]} for x in lone_star_buds],
                              "queries": [{"query_id": pq["query_id"], "status": pq["status"],
                                           "metrics": pq["metrics"]} for pq in per_query]},
                             note=note, actor=actor, created_at=now)
@@ -927,21 +1060,21 @@ def shadow_save_proposed_batch(con, ctx, generated, actor="system", activity_pat
             target, parent = branch["id"], trunk_slug
         elif mode == "new_branch":
             trunk_slug = ctx.get("trunk") or (target.split("/", 1)[0] if "/" in target else parent)
-            if not target:
-                target = "%s/%s" % (trunk_slug, ctx.get("branch_slug") or "")
-            branch = _insert_branch_tx(con, trunk_slug, ctx.get("branch_slug") or target.split("/", 1)[-1],
-                                       ctx.get("branch_label") or ctx.get("label") or target.split("/", 1)[-1],
-                                       parent_id=ctx.get("parent_tree_node_id") or trunk_slug,
+            parent_id = ctx.get("parent_tree_node_id") or trunk_slug
+            bslug = ctx.get("branch_slug") or (target.split("/", 1)[-1] if target else "")
+            branch = _insert_branch_tx(con, trunk_slug, bslug,
+                                       ctx.get("branch_label") or ctx.get("label") or bslug,
+                                       parent_id=parent_id,
                                        hypothesis=ctx.get("hypothesis") or "", origin="user",
                                        status="sandbox", weight=1.0)
             created_nodes = [branch["id"]]
-            target, parent = branch["id"], ctx.get("parent_tree_node_id") or trunk_slug
+            target, parent = branch["id"], branch.get("parent_id") or trunk_slug
         else:
             if not target:
                 raise ShadowTreeError("fission 必须指定 target_tree_node_id", 400, "missing_target")
             row = _get_node(con, target)
-            if row.get("status") == "pruned":
-                raise ShadowTreeError("目标节点已剪枝，不可裂变：%s" % target, 409, "node_pruned")
+            if _is_niche_pruned(row.get("status")):
+                raise ShadowTreeError("目标节点赛道已证伪剪枝，不可裂变（请先唤醒）：%s" % target, 409, "node_pruned")
         if not target:
             raise ShadowTreeError("缺少 target_tree_node_id", 400, "missing_target")
         origin = QUERY_ORIGINS.get(mode, "shadow")
@@ -1004,8 +1137,19 @@ def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=Non
         n = int(cur.rowcount or 0)
         con.execute("UPDATE living_water_batches SET status='approved', approved_at=?, decision_note=?, updated_at=? WHERE id=?",
                     (now, str(note or ""), now, int(batch_id)))
+        wake_node_out = None
+        if str(b.get("mode") or "") == "wake_dormant":
+            tgt = _get_node(con, b["target_tree_node_id"], required=False)
+            if tgt and _is_pruned(tgt.get("status")):
+                w_hyp = str(tgt.get("hypothesis") or "").strip()
+                w_mark = "[wake] approved batch #%s" % int(batch_id)
+                w_hyp = (w_hyp + " | " + w_mark) if w_hyp else w_mark
+                con.execute("UPDATE tree_nodes SET status='sandbox', hypothesis=?, updated_at=? WHERE id=?",
+                            (w_hyp, now, tgt["id"]))
+                wake_node_out = tgt["id"]
         lw._add_event(con, batch_id, b["target_tree_node_id"], "approve", None,
-                      {"approved_queries": n, "query_ids": [q["id"] for q in b.get("queries") or []]},
+                      {"approved_queries": n, "query_ids": [q["id"] for q in b.get("queries") or []],
+                       "wake_node": wake_node_out},
                       note=note, actor=actor, created_at=now)
         con.commit()
     except Exception:
@@ -1019,7 +1163,8 @@ def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=Non
     return out
 
 
-def shadow_stop_batch(con, batch_id, note="", prune_node=False, actor="user", activity_path=None):
+def shadow_stop_batch(con, batch_id, note="", prune_node=False, prune_type="pruned_niche",
+                      actor="user", activity_path=None):
     _begin_immediate(con)
     try:
         b = lw._get_batch(con, batch_id)
@@ -1044,12 +1189,12 @@ def shadow_stop_batch(con, batch_id, note="", prune_node=False, actor="user", ac
             if prune_node:
                 target = b.get("target_tree_node_id") or ""
                 if target and _get_node(con, target, required=False):
-                    pruned = _prune_node_tx(con, target, reason=note or "batch stopped")
+                    pruned = _prune_node_tx(con, target, reason=note or "batch stopped", prune_type=prune_type)
             con.commit()
         elif prune_node:
             target = b.get("target_tree_node_id") or ""
             if target and _get_node(con, target, required=False):
-                pruned = _prune_node_tx(con, target, reason=note or "batch stopped")
+                pruned = _prune_node_tx(con, target, reason=note or "batch stopped", prune_type=prune_type)
                 con.commit()
         out = lw._get_batch(con, batch_id)
         out["queries"] = _batch_queries(con, batch_id)
@@ -1106,6 +1251,52 @@ def edit_query(con, qid, new_query, note="", actor="user", activity_path=None):
 def delete_query(con, qid, note="", actor="user", activity_path=None):
     return lw.delete_query(con, qid, note=note, actor=actor,
                            activity_path=activity_path or SHADOW_ACTIVITY_FILE)
+
+
+def graft_bud(con, source_query_id, target_trunk, new_branch_slug, label,
+              parent_id=None, hypothesis="", activity_path=None, actor="user"):
+    """将孤星芽（单条词命中的存活终端/有效邮箱）嫁接为新的精准枝/子枝（sandbox）。
+
+    保留原 query 的候选种子引用（seed_candidate_ids），不自动消耗采集额度；后续需人工审批/提案。
+    """
+    qid = int(source_query_id)
+    source_query = ""
+    seed_ids = []
+    tabs = _tables(con)
+    if "query_queue" in tabs:
+        rows = _dict_rows(con, "SELECT * FROM query_queue WHERE id=?", (qid,))
+        if not rows:
+            raise ShadowTreeError("源查询词不存在：query_id=%s" % qid, 404, "query_not_found")
+        source_query = str(rows[0].get("query") or "")
+    else:
+        raise ShadowTreeError("query_queue 不存在", 500, "no_table")
+    if "candidate_nodes" in tabs:
+        for r in con.execute("SELECT candidate_id FROM candidate_nodes WHERE query_id=? ORDER BY candidate_id",
+                             (qid,)).fetchall():
+            try:
+                seed_ids.append(int(r[0]))
+            except (TypeError, ValueError):
+                pass
+    trunk = _validate_slug(target_trunk, "trunk")
+    bslug = _validate_slug(new_branch_slug, "branch_slug")
+    marker = "[graft] source_query_id=%s query=%s" % (qid, source_query[:180])
+    hy = _clean_text(hypothesis or "", 2000)
+    hy = (hy + " | " + marker) if hy else marker
+    _begin_immediate(con)
+    try:
+        node = _insert_branch_tx(con, trunk, bslug, label, parent_id=parent_id,
+                                 hypothesis=hy, origin="user", status="sandbox", weight=1.0)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    node["source_query_id"] = qid
+    node["source_query"] = source_query
+    node["seed_candidate_ids"] = seed_ids
+    _log_activity(activity_path, node["id"], "bud_grafted", node.get("label") or "",
+                  "孤星芽嫁接 %s ← query #%s：%s" % (node["id"], qid, source_query[:80]),
+                  actor=actor)
+    return node
 
 
 def list_batches(con, status=None, tree_node_id=None):
@@ -1170,7 +1361,7 @@ def _read_main_baseline(main_db_path):
 
 
 def _health_score(node, m, q_total):
-    if node.get("status") == "pruned":
+    if _is_pruned(node.get("status")):
         return 0.0, 0.1
     if not q_total and not m.get("candidates"):
         return 0.0, float(node.get("weight") or 1.0)
@@ -1202,17 +1393,53 @@ def _health_score(node, m, q_total):
     return score, sug
 
 
+_FOREST_SUM_KEYS = ("queries_total", "queries_done", "new_domains", "live_terminal",
+                    "with_email", "verified_ok", "drafted", "replied",
+                    "non_anim_live_terminal", "candidates")
+
+
+def _empty_agg():
+    d = {k: 0 for k in _FOREST_SUM_KEYS}
+    d["pending_queries"] = 0
+    d["live_rate"] = 0.0
+    return d
+
+
+def _add_agg(acc, m):
+    m = m or {}
+    for k in _FOREST_SUM_KEYS:
+        try:
+            acc[k] += int(m.get(k) or 0)
+        except (TypeError, ValueError):
+            pass
+    try:
+        acc["pending_queries"] += int(m.get("pending_queries") or 0)
+    except (TypeError, ValueError):
+        pass
+
+
+def _finish_agg(acc):
+    nd = int(acc.get("new_domains") or 0)
+    lt = int(acc.get("live_terminal") or 0)
+    acc["live_rate"] = round(lt / float(nd), 4) if nd else 0.0
+    return acc
+
+
 def build_forest(shadow_con, main_db_path=None):
+    """动态森林：按 parent_id 递归组装 3–4 层树，保留直属 metrics + 含子枝 aggregate_metrics。"""
     main_db_path = main_db_path or sdb.MAIN_DB
     baseline = _read_main_baseline(main_db_path)
     templates = [dict({"key": k}, **v) for k, v in NEW_TREE_TEMPLATES.items()]
     tabs = _tables(shadow_con)
+    empty_ret = {"generated_at": _now(), "trunk_count": 0, "trunks": [], "nodes": [],
+                 "templates": templates, "template_keys": sorted(NEW_TREE_TEMPLATES),
+                 "main_baseline": baseline, "propose_modes": list(MODES),
+                 "prune_types": list(PRUNE_TYPES)}
     if "tree_nodes" not in tabs:
-        return {"generated_at": _now(), "trunk_count": 0, "trunks": [], "nodes": [],
-                "templates": templates, "template_keys": sorted(NEW_TREE_TEMPLATES),
-                "main_baseline": baseline, "propose_modes": list(MODES)}
+        return empty_ret
     nodes_raw = [_node_dict(r) for r in _dict_rows(
         shadow_con, "SELECT * FROM tree_nodes ORDER BY CASE level WHEN 'trunk' THEN 0 ELSE 1 END, id")]
+    by_id = {n["id"]: n for n in nodes_raw if n.get("id")}
     q_rows = _dict_rows(
         shadow_con,
         "SELECT id, COALESCE(tree_node_id,'') AS tid, COALESCE(batch_id,0) AS batch_id, "
@@ -1246,14 +1473,16 @@ def build_forest(shadow_con, main_db_path=None):
         for q in qs:
             cids |= cand_by_query.get(int(q["id"]), set())
         m = _candidate_metrics(shadow_con, cids)
-        m.update({"queries_total": q_total, "queries_done": q_done})
+        m.update({"queries_total": q_total, "queries_done": q_done, "pending_queries": q_pending})
         health, sug = _health_score(n, m, q_total)
         nb = [b for b in batches if nid in (b.get("target_tree_node_id"), b.get("parent_tree_node_id"))]
         v = dict(n)
         v.update({
             "node_id": nid,
             "metrics": m,
+            "direct_metrics": m,
             "funnel": lw._funnel_view(m, q_total, q_done),
+            "direct_funnel": lw._funnel_view(m, q_total, q_done),
             "queries_total": q_total, "queries_done": q_done, "pending_queries": q_pending,
             "batch_count": len(nb),
             "batches": [{"id": b.get("id"), "code": b.get("code") or "", "mode": b.get("mode") or "",
@@ -1267,39 +1496,103 @@ def build_forest(shadow_con, main_db_path=None):
 
     trunk_rows = [n for n in nodes_raw if n.get("level") == "trunk"]
     trunk_ids = {n["id"] for n in trunk_rows}
-    # 孤儿分支归到按 trunk 名动态生成的合成树干，保证不丢节点
-    groups = {}
+    children_by_parent = {}
     for n in nodes_raw:
+        nid = n.get("id") or ""
         if n.get("level") == "trunk":
             continue
-        groups.setdefault(n.get("trunk") or (n.get("parent_id") or "orphan"), []).append(n)
+        pid = str(n.get("parent_id") or "").strip()
+        if pid and pid in views and pid != nid:
+            children_by_parent.setdefault(pid, []).append(nid)
+        else:
+            t = str(n.get("trunk") or "").strip()
+            if t in trunk_ids:
+                children_by_parent.setdefault(t, []).append(nid)
+            else:
+                children_by_parent.setdefault("__orphan__", []).append(nid)
+
+    agg_done = set()
+
+    def _build_subtree(nid, stack):
+        v = views[nid]
+        if nid in agg_done:
+            return v
+        if nid in stack:
+            return v
+        stack.add(nid)
+        kids = []
+        for cid in children_by_parent.get(nid, []):
+            if cid == nid or cid in stack or cid not in views:
+                continue
+            kids.append(_build_subtree(cid, set(stack)))
+        stack.discard(nid)
+        agg = _empty_agg()
+        _add_agg(agg, v.get("direct_metrics") or v.get("metrics"))
+        for kid in kids:
+            kg = kid.get("aggregate_metrics") or kid.get("direct_metrics") or kid.get("metrics")
+            _add_agg(agg, kg)
+        _finish_agg(agg)
+        v["children"] = kids
+        v["sub_branches"] = kids
+        v["child_count"] = len(kids)
+        v["aggregate_metrics"] = agg
+        v["metrics_with_children"] = agg
+        v["metrics_including_children"] = agg
+        v["aggregate_funnel"] = lw._funnel_view(agg, agg["queries_total"], agg["queries_done"])
+        v["funnel_with_children"] = v["aggregate_funnel"]
+        v["funnel_including_children"] = v["aggregate_funnel"]
+        agg_done.add(nid)
+        return v
+
     trunk_views = []
     seen_trunks = set()
     for t in trunk_rows:
         tid = t["id"]
         seen_trunks.add(tid)
-        branches = [views[x["id"]] for x in groups.get(tid, [])]
-        trunk_views.append(_forest_trunk(views[tid], branches, synthetic=False))
-    for tid, group in sorted(groups.items()):
-        if tid in seen_trunks:
+        tv = _build_subtree(tid, set())
+        branches = [views[c] for c in children_by_parent.get(tid, []) if c in views]
+        trunk_views.append(_forest_trunk(tv, branches, synthetic=False))
+    for tid in children_by_parent.keys():
+        if tid in seen_trunks or tid in views:
             continue
-        branches = [views[x["id"]] for x in group]
-        synth = dict(views.get(tid) or {"id": tid, "trunk": tid, "parent_id": None, "level": "trunk",
-                                        "label": tid, "status": "active", "origin": "derived",
-                                        "hypothesis": "", "weight": 1.0, "created_at": "", "updated_at": "",
-                                        "metrics": _candidate_metrics(shadow_con, [])})
-        trunk_views.append(_forest_trunk(synth, branches, synthetic=True))
+        # 孤儿分支归入合成树干，保证不丢节点
+        raw_kids = [views[c] for c in children_by_parent.get(tid, []) if c in views]
+        for kid in raw_kids:
+            _build_subtree(kid["id"], set())
+        synth = {"id": tid, "node_id": tid, "trunk": tid, "parent_id": None, "level": "trunk",
+                 "label": tid, "status": "active", "origin": "derived", "hypothesis": "",
+                 "weight": 1.0, "created_at": "", "updated_at": "",
+                 "metrics": _candidate_metrics(shadow_con, []),
+                 "direct_metrics": _candidate_metrics(shadow_con, []),
+                 "funnel": lw._funnel_view(_candidate_metrics(shadow_con, []), 0, 0),
+                 "health_score": 0.0, "suggested_weight": 1.0,
+                 "main_baseline": {"total": 0, "delivered": 0, "sent": 0, "replied": 0}}
+        agg = _empty_agg()
+        for kid in raw_kids:
+            _add_agg(agg, kid.get("aggregate_metrics") or kid.get("metrics"))
+        _finish_agg(agg)
+        synth["aggregate_metrics"] = agg
+        synth["metrics_with_children"] = agg
+        synth["aggregate_funnel"] = lw._funnel_view(agg, agg["queries_total"], agg["queries_done"])
+        synth["funnel_with_children"] = synth["aggregate_funnel"]
+        synth["direct_funnel"] = synth["funnel"]
+        trunk_views.append(_forest_trunk(synth, raw_kids, synthetic=True))
     return {"generated_at": _now(), "trunk_count": len(trunk_views), "trunks": trunk_views,
             "nodes": list(views.values()), "templates": templates,
             "template_keys": sorted(NEW_TREE_TEMPLATES), "main_baseline": baseline,
-            "propose_modes": list(MODES)}
+            "propose_modes": list(MODES), "prune_types": list(PRUNE_TYPES)}
 
 
 def _forest_trunk(trunk_view, branches, synthetic=False):
-    stat_keys = ("queries_total", "queries_done", "new_domains", "live_terminal",
-                 "with_email", "verified_ok", "drafted", "replied", "candidates")
-    stats = {k: sum(int((b.get("metrics") or {}).get(k) or 0) for b in branches) for k in stat_keys}
-    stats["pending_queries"] = sum(int(b.get("pending_queries") or 0) for b in branches)
+    stat_keys = _FOREST_SUM_KEYS
+    agg = trunk_view.get("aggregate_metrics")
+    if agg:
+        stats = {k: int(agg.get(k) or 0) for k in stat_keys}
+        stats["pending_queries"] = int(agg.get("pending_queries") or 0)
+    else:
+        stats = {k: sum(int(((b.get("aggregate_metrics") or b.get("metrics") or {})).get(k) or 0)
+                        for b in branches) for k in stat_keys}
+        stats["pending_queries"] = sum(int(b.get("pending_queries") or 0) for b in branches)
     stats["main_baseline"] = {
         "delivered": sum(int((b.get("main_baseline") or {}).get("delivered") or 0) for b in branches),
         "sent": sum(int((b.get("main_baseline") or {}).get("sent") or 0) for b in branches),
@@ -1307,5 +1600,6 @@ def _forest_trunk(trunk_view, branches, synthetic=False):
     }
     tv = dict(trunk_view)
     tv.update({"synthetic": bool(synthetic), "branches": branches, "leaves": branches,
+               "children": branches, "sub_branches": branches,
                "node_count": len(branches), "stats": stats})
     return tv
