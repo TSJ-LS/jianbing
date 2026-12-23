@@ -3254,6 +3254,8 @@ def api_shadow_evaluate(batch_id: int, payload: dict = Body(default={})):
 
 
 # ─────────────────────────── v4.0-Shadow Phase 3（树谱增强 / 情报雷达 / 实时 Worker） ───────────────────────────
+def _shadow_bool(value):
+    return value is True or value in (1, "1", "true", "True", "TRUE", "yes", "on")
 @app.post("/api/shadow/trees/{node_id:path}/graft")
 def api_shadow_graft_bud(node_id: str, payload: dict = Body(...)):
     payload = _shadow_payload_dict(payload)
@@ -3264,6 +3266,12 @@ def api_shadow_graft_bud(node_id: str, payload: dict = Body(...)):
             src_qid = payload.get("source_query_id")
             if src_qid in (None, ""):
                 raise HTTPException(400, detail="必须提供 source_query_id")
+            try:
+                src_qid = int(src_qid)
+            except (TypeError, ValueError):
+                raise HTTPException(400, detail="source_query_id 必须是整数")
+            if src_qid <= 0:
+                raise HTTPException(400, detail="source_query_id 必须是正整数")
             node=None
             if "tree_nodes" in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
                 node = con.execute("SELECT * FROM tree_nodes WHERE id=?", (str(node_id),)).fetchone()
@@ -3339,7 +3347,7 @@ def api_shadow_radar_scan(payload: dict = Body(default={})):
         try:
             job = shadow_worker.enqueue_job(
                 con, "radar_scan",
-                {"dry_run": bool(payload.get("dry_run")), "manual": True})
+                {"dry_run": _shadow_bool(payload.get("dry_run")), "manual": True})
         except shadow_worker.WorkerError as e:
             raise _shadow_http_err(e)
     finally:

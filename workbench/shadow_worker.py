@@ -325,7 +325,14 @@ def _run_step(cmd, runner=None, timeout=900):
     t0 = time.time()
     try:
         res = _run_cmd(cmd, runner=runner, timeout=timeout)
-        rc = int(_res_get(res, "returncode", 0 if res is None else 1) or 0)
+        raw_rc = _res_get(res, "returncode", None)
+        if raw_rc is None:
+            rc = -1
+        else:
+            try:
+                rc = int(raw_rc)
+            except (TypeError, ValueError):
+                rc = -1
         out = str(_res_get(res, "stdout", "") or "")
         err = str(_res_get(res, "stderr", "") or "")
     except Exception as e:  # noqa: BLE001
@@ -616,30 +623,30 @@ def run_once(db_path=None, main_db_path=None, activity_path=None, lock_path=None
         _set_worker_state(busy=True, last_run_at=None, last_error=None)
         con = _shadow_conn(sp)
         try:
-            tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "shadow_jobs" not in tabs:
-                return {"ok": False, "skipped": "no_jobs_table"}
-            if con.in_transaction:
-                con.rollback()
-            con.execute("BEGIN IMMEDIATE")
-            row = con.execute("SELECT * FROM shadow_jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
-            if not row:
-                con.commit()
-                _set_worker_state(busy=False)
-                return {"ok": True, "job": None}
-            jid = int(row["id"])
-            started = _now_iso()
-            con.execute("UPDATE shadow_jobs SET status='running', started_at=? WHERE id=?", (started, jid))
-            con.commit()
-            job = get_job(con, jid)
-        except Exception as e:  # noqa: BLE001
             try:
-                con.rollback()
-            except sqlite3.Error:
-                pass
-            _set_worker_state(busy=False, last_error="%s: %s" % (type(e).__name__, e))
-            return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
-        try:
+                tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "shadow_jobs" not in tabs:
+                    return {"ok": False, "skipped": "no_jobs_table"}
+                if con.in_transaction:
+                    con.rollback()
+                con.execute("BEGIN IMMEDIATE")
+                row = con.execute("SELECT * FROM shadow_jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+                if not row:
+                    con.commit()
+                    _set_worker_state(busy=False)
+                    return {"ok": True, "job": None}
+                jid = int(row["id"])
+                started = _now_iso()
+                con.execute("UPDATE shadow_jobs SET status='running', started_at=? WHERE id=?", (started, jid))
+                con.commit()
+                job = get_job(con, jid)
+            except Exception as e:  # noqa: BLE001
+                try:
+                    con.rollback()
+                except sqlite3.Error:
+                    pass
+                _set_worker_state(busy=False, last_error="%s: %s" % (type(e).__name__, e))
+                return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
             res = run_job(con, job, runner=runner, llm_fn=llm_fn, balance_fn=balance_fn,
                           now=now, db_path=sp, main_db_path=mp, activity_path=ap)
             _set_worker_state(busy=False, last_run_at=_now_iso(),

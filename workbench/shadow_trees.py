@@ -1024,7 +1024,7 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
 
 
 # ─────────────────────────── 落库 / 审批 / 止损 / 转正 / 转正入谱 ───────────────────────────
-def shadow_save_proposed_batch(con, ctx, generated, actor="system", activity_path=None):
+def shadow_save_proposed_batch(con, ctx, generated, actor="system", activity_path=None, before_commit=None):
     queries = [str(q or "").strip()
                for q in ((generated.get("queries") if isinstance(generated, dict) else generated) or [])
                if str(q or "").strip()]
@@ -1107,6 +1107,12 @@ def shadow_save_proposed_batch(con, ctx, generated, actor="system", activity_pat
                        "trunk": ctx.get("trunk") or "", "branch_slug": ctx.get("branch_slug") or "",
                        "tree_nodes_created": created_nodes},
                       note=ctx.get("hypothesis") or "", actor=actor, created_at=now)
+        if before_commit is not None:
+            # 供调用方（如情报雷达）在同一 BEGIN IMMEDIATE 事务内联动更新信号/溯源状态；
+            # 任一步失败会整体回滚，避免“批次已落但信号仍 new”的不一致。
+            before_commit(con, {"batch_id": batch_id, "code": code,
+                                "target_tree_node_id": target,
+                                "created_nodes": created_nodes, "queries": queries})
         con.commit()
     except Exception:
         con.rollback()
@@ -1439,7 +1445,6 @@ def build_forest(shadow_con, main_db_path=None):
         return empty_ret
     nodes_raw = [_node_dict(r) for r in _dict_rows(
         shadow_con, "SELECT * FROM tree_nodes ORDER BY CASE level WHEN 'trunk' THEN 0 ELSE 1 END, id")]
-    by_id = {n["id"]: n for n in nodes_raw if n.get("id")}
     q_rows = _dict_rows(
         shadow_con,
         "SELECT id, COALESCE(tree_node_id,'') AS tid, COALESCE(batch_id,0) AS batch_id, "
@@ -1509,7 +1514,8 @@ def build_forest(shadow_con, main_db_path=None):
             if t in trunk_ids:
                 children_by_parent.setdefault(t, []).append(nid)
             else:
-                children_by_parent.setdefault("__orphan__", []).append(nid)
+                # 保留原 trunk 身份；缺 trunk 的孤儿按 trunk slug 分别合成树干，避免多个树干被合并且丢身份
+                children_by_parent.setdefault(t or "__orphan__", []).append(nid)
 
     agg_done = set()
 
@@ -1585,21 +1591,25 @@ def build_forest(shadow_con, main_db_path=None):
 
 def _forest_trunk(trunk_view, branches, synthetic=False):
     stat_keys = _FOREST_SUM_KEYS
-    agg = trunk_view.get("aggregate_metrics")
-    if agg:
-        stats = {k: int(agg.get(k) or 0) for k in stat_keys}
-        stats["pending_queries"] = int(agg.get("pending_queries") or 0)
-    else:
-        stats = {k: sum(int(((b.get("aggregate_metrics") or b.get("metrics") or {})).get(k) or 0)
-                        for b in branches) for k in stat_keys}
-        stats["pending_queries"] = sum(int(b.get("pending_queries") or 0) for b in branches)
+    agg = trunk_view.get("aggregate_metrics") or _empty_agg()
+    stats = {k: int(agg.get(k) or 0) for k in stat_keys}
+    stats["pending_queries"] = int(agg.get("pending_queries") or 0)
+
+    def _descendants(nodes):
+        for node in nodes or []:
+            yield node
+            for child in node.get("children") or []:
+                yield from _descendants([child])
+
+    all_branches = list(_descendants(branches))
+    all_with_root = [trunk_view] + all_branches
     stats["main_baseline"] = {
-        "delivered": sum(int((b.get("main_baseline") or {}).get("delivered") or 0) for b in branches),
-        "sent": sum(int((b.get("main_baseline") or {}).get("sent") or 0) for b in branches),
-        "replied": sum(int((b.get("main_baseline") or {}).get("replied") or 0) for b in branches),
+        "delivered": sum(int((b.get("main_baseline") or {}).get("delivered") or 0) for b in all_with_root),
+        "sent": sum(int((b.get("main_baseline") or {}).get("sent") or 0) for b in all_with_root),
+        "replied": sum(int((b.get("main_baseline") or {}).get("replied") or 0) for b in all_with_root),
     }
     tv = dict(trunk_view)
     tv.update({"synthetic": bool(synthetic), "branches": branches, "leaves": branches,
                "children": branches, "sub_branches": branches,
-               "node_count": len(branches), "stats": stats})
+               "node_count": len(all_branches), "stats": stats})
     return tv
