@@ -1757,6 +1757,99 @@ def main():
           _gh_repo30 == "acme-robotics/robot-arm" and _gh_none30 == "",
           f"{_gh_repo30!r}/{_gh_none30!r}")
 
+    # ── [31] 12-23 联合审查收口：P1-7 / P2-11 / P2-12 / P2-13 / P2-14 / mailbox_redirect ──
+    print()
+    print("[31] 12-23 收口：公共后缀拦截 / qa明细 / 子域前缀 / 配额 / gateway / mailbox_redirect")
+    import email_hunt as _eh31
+    import outreach_push as _op31
+    import doms as _doms31
+    import deep_probe as _dp31
+    import daily_card as _dc31
+    import verify_api as _va31
+    import sqlite3 as _sq31
+
+    # P1-7：公共后缀污染 / 父域不可被接受
+    _ev31_bad_gh = _eh31.extract_registry_emails("John <john@github.com>", "foo.github.com")
+    _ev31_bad_uk = _eh31.extract_registry_emails("john@co.uk", "acme.co.uk")
+    _ev31_ok_uk = _eh31.extract_registry_emails("alice@acme.co.uk", "acme.co.uk")
+    _ev31_ok_sub = _eh31.extract_registry_emails("alice@sub.acme.co.uk", "acme.co.uk")
+    check("P1-7: foo.github.com 拒 github.com、acme.co.uk 拒 co.uk；同域/合法子域放行",
+          not _ev31_bad_gh and not _ev31_bad_uk
+          and _ev31_ok_uk == ["alice@acme.co.uk"]
+          and _ev31_ok_sub == ["alice@sub.acme.co.uk"],
+          f"{_ev31_bad_gh}/{_ev31_bad_uk}/{_ev31_ok_uk}/{_ev31_ok_sub}")
+
+    # P2-12：补齐 www2/www3/it/jp
+    check("P2-12: clean_brand_name 过滤 www2/www3/it/jp 前缀",
+          _doms31.clean_brand_name("www2.acme.com", "www2.acme.com") == "Acme"
+          and _doms31.clean_brand_name("www3.acme.com", "www3.acme.com") == "Acme"
+          and _doms31.clean_brand_name("jp.acme.com", "jp.acme.com") == "Acme"
+          and _doms31.clean_brand_name("it.acme.com", "it.acme.com") == "Acme",
+          str([_doms31.clean_brand_name(x, x) for x in ("www2.acme.com", "www3.acme.com", "jp.acme.com", "it.acme.com")]))
+
+    # P2-11：Excel qa_status 保留具体命中短语
+    _status31 = _op31._qa_status_with_warnings("通过", ["疑似型号错配：not a drop-in"])
+    check("P2-11: qa_status 保留具体错配短语（与工作台明细对齐）",
+          _status31 == "通过（疑似型号错配：not a drop-in，人工复核）", _status31)
+
+    # P2-14：github_dm 空 bucket 直接拒绝
+    _gh31_empty = _eh31.github_dm({"bucket": "", "domain": "acme.com",
+                                   "contact_url": "https://github.com/acme/repo"})
+    _gh31_chan = _eh31.github_dm({"bucket": "channel_parked", "domain": "acme.com",
+                                  "contact_url": "https://github.com/acme/repo"})
+    check("P2-14: github_dm 空 bucket / 非 terminal 直接返回 None（不发网络请求）",
+          _gh31_empty is None and _gh31_chan is None, f"{_gh31_empty!r}/{_gh31_chan!r}")
+
+    # P2-13：regular >= limit 时 registry 仍拿到名额；mailbox_redirect 插队最高
+    _regu31 = [{"id": i, "source": "tavily"} for i in range(10)]
+    _regst31 = [{"id": 100 + i, "source": "tavily"} for i in range(5)]
+    _merged31 = _eh31.merge_infer_targets(_regu31, _regst31, limit=5)
+    _merged31_1 = _eh31.merge_infer_targets(_regu31, _regst31, limit=1)
+    _merged31_pri = _eh31.merge_infer_targets(
+        [{"id": 1, "source": "tavily"}, {"id": 2, "source": "mailbox_redirect"}],
+        [{"id": 3, "source": "tavily"}], limit=2)
+    check("P2-13: regular 10 + registry 5 / limit 5 不饿死 registry，limit 1 也保底",
+          len(_merged31) == 5 and sum(1 for x in _merged31 if x["id"] >= 100) >= 1
+          and any(x["id"] >= 100 for x in _merged31_1)
+          and _merged31_pri[0]["id"] == 2,
+          f"{[x['id'] for x in _merged31]} | {[x['id'] for x in _merged31_1]} | {[x['id'] for x in _merged31_pri]}")
+
+    # mailbox_redirect 优先级：爬网 / email_hunt / 验活 / 出卡
+    _m31 = _sq31.connect(":memory:"); _m31.row_factory = _sq31.Row
+    _m31.execute("""CREATE TABLE candidates (
+        id INTEGER PRIMARY KEY, source TEXT, domain TEXT, company TEXT, name TEXT, status TEXT,
+        emails TEXT, f_what TEXT, bucket TEXT, verified_on TEXT, servo_hits INTEGER,
+        verify_status TEXT, location TEXT, root_domain TEXT, inferred_dm TEXT, sent_on TEXT,
+        delivered_on TEXT, f_contact TEXT, hunter_name TEXT, verify_note TEXT, fetched INT,
+        score INT, prio_override TEXT)""")
+    _m31.execute("""INSERT INTO candidates
+        (id,source,domain,company,name,status,emails,f_what,bucket,verified_on,servo_hits,
+         verify_status,location,root_domain,inferred_dm,sent_on,delivered_on,f_contact,
+         hunter_name,verify_note,fetched,score,prio_override)
+        VALUES (1,'tavily','normal.com','','Normal','new','','x','terminal','',99,'','美国','normal.com','','','','','','',0,0,'')""")
+    _m31.execute("""INSERT INTO candidates
+        (id,source,domain,company,name,status,emails,f_what,bucket,verified_on,servo_hits,
+         verify_status,location,root_domain,inferred_dm,sent_on,delivered_on,f_contact,
+         hunter_name,verify_note,fetched,score,prio_override)
+        VALUES (2,'mailbox_redirect','redir.com','','Redir','new','','x','terminal','',0,'','美国','redir.com','','','','','','',0,0,'')""")
+    _dp31_pool = _dp31.select_pool(_m31, limit=1)
+    _eh31_pool = _eh31.select_pool(_m31, limit=1)
+    _m31.execute("UPDATE candidates SET emails='info@'||domain, verify_status='catch_all' WHERE id IN (1,2)")
+    _reg31_pool2 = _eh31.select_registry_targets(_m31, limit=1)
+    _va31_pool = _va31._phase_a_pool(_m31)
+    _dc31_redir = {"id": 2, "bucket": "terminal", "source": "mailbox_redirect",
+                   "location": "美国", "prio_override": "", "servo_hits": 0, "score": 0}
+    _dc31_norm = {"id": 1, "bucket": "terminal", "source": "tavily",
+                  "location": "美国", "prio_override": "P0", "servo_hits": 99, "score": 99}
+    check("mailbox_redirect 在 deep_probe/email_hunt/verify 池与出卡排序均插到最前",
+          _dp31_pool == ["redir.com"]
+          and _eh31_pool[0]["domain"] == "redir.com"
+          and _reg31_pool2[0]["id"] == 2
+          and _va31_pool[0]["id"] == 2
+          and _dc31.terminal_sort_key(_dc31_redir) < _dc31.terminal_sort_key(_dc31_norm),
+          f"dp={_dp31_pool} eh={[r['domain'] for r in _eh31_pool]} reg={[r['id'] for r in _reg31_pool2]} va={[r['id'] for r in _va31_pool]}")
+    _m31.close()
+
     return 1 if FAILED else 0
 
 

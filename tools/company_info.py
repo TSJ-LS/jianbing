@@ -75,6 +75,16 @@ def ensure_cols(con):
     con.commit()
 
 
+def _source_order_sql(con):
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    except Exception:
+        cols = set()
+    if "source" in cols:
+        return "CASE WHEN COALESCE(source,'')='mailbox_redirect' THEN 0 ELSE 1 END"
+    return "NULL"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=15)
@@ -91,12 +101,13 @@ def main():
         rows = con.execute(f"SELECT id,domain,name,location FROM candidates WHERE domain IN ({ph})",
                            a.domain).fetchall()
     else:
-        rows = con.execute("""
+        _src = _source_order_sql(con)
+        rows = con.execute(f"""
             SELECT id,domain,name,location FROM candidates
             WHERE COALESCE(bucket,'') IN ('terminal','unknown') AND domain<>''
               AND COALESCE(info_checked_on,'')=''
               AND status NOT IN ('rejected','channel_parked','parked_qdd')
-            ORDER BY COALESCE(servo_hits,0) DESC LIMIT ?""", (a.limit,)).fetchall()
+            ORDER BY {_src}, COALESCE(servo_hits,0) DESC LIMIT ?""", (a.limit,)).fetchall()
 
     print(f"待查公司信息 {len(rows)} 家（**0 额度**）\n")
     ok = 0

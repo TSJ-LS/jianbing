@@ -600,6 +600,26 @@ def funnel_board(con, quota_pairs=None):
     print("⑥ 今日实际出卡   %3d 家（有邮箱 %d / 其中具名决策人 %d）" % (len(rows6), mail6, named6))
 
 
+def _source_order_sql(con):
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    except Exception:
+        cols = set()
+    if "source" in cols:
+        return "CASE WHEN COALESCE(source,'')='mailbox_redirect' THEN 0 ELSE 1 END"
+    return "NULL"
+
+
+def _source_rank_row(r):
+    try:
+        return 0 if str(r["source"] or "").strip() == "mailbox_redirect" else 1
+    except Exception:
+        try:
+            return 0 if str(r.get("source") or "").strip() == "mailbox_redirect" else 1
+        except Exception:
+            return 1
+
+
 def _phase_a_pool(con, today=None):
     """phase_a 选池：未验过 + unknown 冷却 3 天后允许自动复验 1 次。
 
@@ -607,7 +627,8 @@ def _phase_a_pool(con, today=None):
     复验落库时 verify_note 追加 [recheck]，之后永不再进 phase_a（最多复验 1 次）。
     """
     cutoff = ((today or date.today()) - timedelta(days=3)).isoformat()
-    return con.execute("""SELECT * FROM candidates
+    _src = _source_order_sql(con)
+    return con.execute(f"""SELECT * FROM candidates
                           WHERE COALESCE(emails,'')<>''
                           AND COALESCE(f_what,'')<>''   -- 先背调后验证：未背调不花额度
                             AND COALESCE(verify_note,'') NOT LIKE '%[recheck]%'
@@ -620,7 +641,8 @@ def _phase_a_pool(con, today=None):
                             AND COALESCE(bucket,'') IN ('terminal','channel_parked')
                             AND TRIM(COALESCE(location,''))<>''
                             AND status NOT IN ('rejected','parked_qdd')
-                          ORDER BY CASE COALESCE(bucket,'')
+                          ORDER BY {_src},
+                                   CASE COALESCE(bucket,'')
                                      WHEN 'terminal' THEN 0
                                      WHEN 'channel_parked' THEN 1
                                      ELSE 2 END,
@@ -649,7 +671,7 @@ def phase_upgrade(con, budget):
     """2026-12-21 独立升级闭环：只验证 inferred_dm 候选，safe/valid 命中才替换主邮箱/联系人。
     f_contact 直推候选最多验 16 条（2 人 × 2 域 × 4 格式），网页推导仍最多 4 条。"""
     rows = _upgrade_pool(con)
-    rows.sort(key=lambda r: (phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
+    rows.sort(key=lambda r: (_source_rank_row(r), phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
     print(f"【UPGRADE】role_account 决策人升级：{len(rows)} 条候选\n")
     for r in rows:
         if NET_STATE["open"]:
@@ -734,7 +756,7 @@ def phase_a(con, budget, only_ids=None, _allow_retry=True):
         rows = _phase_a_pool(con)
     rows = [r for r in rows if not is_banned_location(r["location"])]
     # 2026-12-17：按含金量与时机插队（有具名/推导人 + 明确时机 > 欧美高单价区 > 沉底缓冲垫）
-    rows.sort(key=lambda r: (phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
+    rows.sort(key=lambda r: (_source_rank_row(r), phase_a_key(r), -(r["servo_hits"] or 0), r["id"]))
     print(f"【A】验证已抓到的邮箱：{len(rows)} 条候选\n")
     retry_ids = []
     for r in rows:

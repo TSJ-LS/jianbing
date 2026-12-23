@@ -185,6 +185,20 @@ def field(r, name):
         return ""
 
 
+def _source_rank(r):
+    return 0 if field(r, "source") == "mailbox_redirect" else 1
+
+
+def _source_order_sql(con):
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    except Exception:
+        cols = set()
+    if "source" in cols:
+        return "CASE WHEN COALESCE(source,'')='mailbox_redirect' THEN 0 ELSE 1 END"
+    return "NULL"
+
+
 def what_they_do(r):
     """用官网上抓到的文案——不是猜的。
     营销口号不是业务描述，标题里无实义时退回标题，两者都不行就留空（由上层判低质）。"""
@@ -393,16 +407,16 @@ def _named_rank(r):
 
 
 def terminal_sort_key(r):
-    """终端/ catch_all 最终排序：非 P0 鬼屋沉底 → 优先级 → 具名 → 区域 → score。"""
+    """终端/ catch_all 最终排序：mailbox_redirect 最高优先 → 非 P0 鬼屋沉底 → 优先级 → 具名 → 区域 → score。"""
     ov = field(r, "prio_override").strip().upper()
     anim_sink = 1 if (is_animatronics(r) and ov != "P0") else 0
-    return (anim_sink, prio_rank(r), _named_rank(r), _region_rank_value(r),
+    return (_source_rank(r), anim_sink, prio_rank(r), _named_rank(r), _region_rank_value(r),
             -_int_field(r, "score"))
 
 
 def channel_sort_key(r):
-    """渠道最终排序：优先级 → 区域 → servo_hits 降序。"""
-    return (prio_rank(r), _region_rank_value(r), -_int_field(r, "servo_hits"))
+    """渠道最终排序：mailbox_redirect 最高优先 → 优先级 → 区域 → servo_hits 降序。"""
+    return (_source_rank(r), prio_rank(r), _region_rank_value(r), -_int_field(r, "servo_hits"))
 
 
 def merge_catch_all_seats(term_pool, ca_seats):
@@ -413,8 +427,11 @@ def merge_catch_all_seats(term_pool, ca_seats):
     p0_term = [r for r in term_pool
                if ((r["bucket"] if "bucket" in r.keys() else "") or "") == "terminal"
                and field(r, "prio_override").strip().upper() == "P0"]
+    mail_term = [r for r in term_pool
+                 if ((r["bucket"] if "bucket" in r.keys() else "") or "") == "terminal"
+                 and field(r, "source") == "mailbox_redirect"]
     out, seen = [], set()
-    for r in p0_term + ca_term + list(term_pool):
+    for r in mail_term + p0_term + ca_term + list(term_pool):
         rid = r["id"] if "id" in r.keys() else id(r)
         if rid in seen:
             continue
@@ -472,7 +489,8 @@ def gate_unqualified(con, min_score, card_date=None):
     """出卡硬门禁（2026-12-16）：本可过其余全部条件，但 bucket 未定性（unknown/空）或 location 为空 → 拦下报错。
     必须先定性（classify 判 terminal/channel_parked + 补 location）才能出卡，不再默认塞进终端轨。"""
     card_date = card_date or date.today().isoformat()
-    return con.execute("""
+    _src = _source_order_sql(con)
+    return con.execute(f"""
         SELECT * FROM candidates
         WHERE COALESCE(fetched,0)=1 AND status NOT IN ('rejected','parked_qdd')
           AND domain<>'' AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>''
@@ -483,7 +501,7 @@ def gate_unqualified(con, min_score, card_date=None):
           AND COALESCE(score,0) >= ?
           AND ( COALESCE(bucket,'') NOT IN ('terminal','channel_parked','hard_reject')
                 OR TRIM(COALESCE(location,''))='' )
-        ORDER BY COALESCE(score,0) DESC""", (card_date, min_score)).fetchall()
+        ORDER BY {_src}, COALESCE(score,0) DESC""", (card_date, min_score)).fetchall()
 
 
 def select(con, min_score, card_date=None):
@@ -494,7 +512,8 @@ def select(con, min_score, card_date=None):
     score 只有 3-4，按 5 过滤会把它们全砍掉。真正的准入是「三字段背调 + 已验证邮箱」。
     """
     card_date = card_date or date.today().isoformat()
-    rows = con.execute("""
+    _src = _source_order_sql(con)
+    rows = con.execute(f"""
         SELECT * FROM candidates
         WHERE COALESCE(fetched,0)=1 AND status NOT IN ('rejected','parked_qdd')
           -- 已验证地址可以放宽舵机词门槛：实测 Enactic（OpenArm 创造者）官网是 JS 渲染，
@@ -516,7 +535,7 @@ def select(con, min_score, card_date=None):
           AND COALESCE(bucket,'')='terminal'
           AND TRIM(COALESCE(location,''))<>''     -- 国家为空也拦（与 gate_unqualified 成对）
           AND COALESCE(score,0) >= ?
-        ORDER BY
+        ORDER BY {_src},
           -- 加权（2026-12-14）：有具名决策人（最好还带职位）+ 已深背调 → 排前面。
           -- 否则 score 高的 generic info@ 会把真正对口的具名联系人挤出 10 名外。
           (CASE WHEN COALESCE(hunter_name,'')<>'' AND COALESCE(hunter_position,'')<>'' THEN 3
@@ -538,7 +557,8 @@ def select_form(con, card_date=None):
     这不是抓取失败，是它们的选择。所以单列一档，别让销售误发。
     """
     card_date = card_date or date.today().isoformat()
-    return con.execute("""
+    _src = _source_order_sql(con)
+    return con.execute(f"""
         SELECT * FROM candidates
         WHERE COALESCE(fetched,0)=1 AND status NOT IN ('rejected','parked_qdd')
           AND domain<>'' AND ( COALESCE(servo_hits,0)>=5
@@ -554,15 +574,16 @@ def select_form(con, card_date=None):
           -- 跨天去重的第二道保险：已出过卡（delivered_on 非空且不是今天）不再重复，
           -- 即使没人跑过 mark_sent 也不会第二天重出同一批；同日重跑仍可见
           AND (COALESCE(delivered_on,'')='' OR delivered_on=?)
-        ORDER BY servo_hits DESC, stars DESC""", (card_date,)).fetchall()
+        ORDER BY {_src}, servo_hits DESC, stars DESC""", (card_date,)).fetchall()
 
 
 def select_channel_main(con, card_date=None):
     """真渠道补位池：验证过 + 背调过 + 不是租赁棚/不是待核技术路线。
     只用来补足主表渠道配额，不给影视租赁、二手经纪、成品整机。"""
     card_date = card_date or date.today().isoformat()
+    _src = _source_order_sql(con)
     out = []
-    for r in con.execute("""
+    for r in con.execute(f"""
         SELECT * FROM candidates
         WHERE bucket='channel_parked' AND status NOT IN ('rejected','parked_qdd')
           AND COALESCE(verified_email,'')<>''
@@ -573,7 +594,7 @@ def select_channel_main(con, card_date=None):
           -- 跨天去重的第二道保险：已出过卡（delivered_on 非空且不是今天）不再重复，
           -- 即使没人跑过 mark_sent 也不会第二天重出同一批；同日重跑仍可见
           AND (COALESCE(delivered_on,'')='' OR delivered_on=?)
-        ORDER BY servo_hits DESC, stars DESC""", (card_date,)):
+        ORDER BY {_src}, servo_hits DESC, stars DESC""", (card_date,)):
         if risk_hits(r):
             continue
         if usable(r):
@@ -592,7 +613,8 @@ def select_catch_all_terminal(con, min_score, card_date=None):
     调用方只取第 1 条，并在入卡后把渠道侧 catch_all 全部剔掉（全局 1 席）。
     """
     card_date = card_date or date.today().isoformat()
-    rows = con.execute("""
+    _src = _source_order_sql(con)
+    rows = con.execute(f"""
         SELECT * FROM candidates
         WHERE COALESCE(fetched,0)=1 AND status NOT IN ('rejected','parked_qdd')
           AND domain<>'' AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>''
@@ -603,7 +625,7 @@ def select_catch_all_terminal(con, min_score, card_date=None):
           AND COALESCE(bucket,'')='terminal'
           AND TRIM(COALESCE(location,''))<>''
           AND COALESCE(score,0) >= ?
-        ORDER BY
+        ORDER BY {_src},
           (CASE WHEN COALESCE(hunter_name,'')<>'' AND COALESCE(hunter_position,'')<>'' THEN 3
                 WHEN COALESCE(f_contact,'')<>'' AND COALESCE(f_contact_title,'')<>'' THEN 3
                 WHEN COALESCE(hunter_name,'')<>'' OR COALESCE(f_contact,'')<>'' THEN 2

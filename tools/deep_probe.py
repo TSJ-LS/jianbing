@@ -176,17 +176,29 @@ def probe(dom):
     return res
 
 
+def _source_order_sql(con):
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    except Exception:
+        cols = set()
+    if "source" in cols:
+        return "CASE WHEN COALESCE(source,'')='mailbox_redirect' THEN 0 ELSE 1 END"
+    return "NULL"
+
+
 def select_pool(con, limit=25):
     """捞邮箱候选池（2026-12-18）：以 bucket + f_what + 未验证为准入，terminal 优先。
-    不再用 servo_hits>=1 当硬门禁（它只是发现信号，会挡掉已过筛但关键词少的真终端）。"""
-    return [r["domain"] for r in con.execute("""
+    不再用 servo_hits>=1 当硬门禁（它只是发现信号，会挡掉已过筛但关键词少的真终端）。
+    mailbox_redirect 最高优先插队。"""
+    _src = _source_order_sql(con)
+    return [r["domain"] for r in con.execute(f"""
         SELECT domain FROM candidates
         WHERE status NOT IN ('rejected','parked_qdd') AND COALESCE(emails,'')=''
           AND COALESCE(f_what,'')<>''            -- 先背调后挖邮箱
           AND COALESCE(bucket,'') IN ('terminal','channel_parked')
           AND COALESCE(verified_on,'')=''
           AND domain<>''
-        ORDER BY CASE COALESCE(bucket,'') WHEN 'terminal' THEN 0 ELSE 1 END,
+        ORDER BY {_src}, CASE COALESCE(bucket,'') WHEN 'terminal' THEN 0 ELSE 1 END,
                  COALESCE(servo_hits,0) DESC, id
         LIMIT ?""", (limit,))]
 

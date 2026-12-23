@@ -23,8 +23,9 @@ STRIP_PREFIXES = ("www.", "www2.", "www3.", "shop.", "store.", "en.", "de.",
 
 # 2026-12-23 v3.4：纯子域脏词（不能当公司展示名）；clean_brand_name 命中时回退 root 主体
 BRAND_SUBDOMAIN_PREFIXES = {
-    "docs", "shop", "store", "www", "en", "es", "de", "fr", "uk", "us",
-    "eu", "blog", "app", "portal", "support", "help", "my", "edu",
+    "docs", "shop", "store", "www", "www2", "www3", "en", "es", "de", "fr",
+    "it", "jp", "uk", "us", "eu", "blog", "app", "portal", "support", "help",
+    "my", "edu",
 }
 
 

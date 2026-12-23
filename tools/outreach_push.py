@@ -323,6 +323,21 @@ def qa_warnings(subject, body):
     return out
 
 
+def _qa_status_with_warnings(base_status, warns):
+    """P2-11：Excel qa_status 保留具体命中短语，与工作台透传明细对齐。"""
+    details = []
+    for w in warns or []:
+        d = w.split("：", 1)[1] if "：" in w else str(w)
+        if d and d not in details:
+            details.append(d)
+    if not details:
+        return base_status
+    tag = "疑似型号错配：%s，人工复核" % "、".join(details)
+    if base_status == "通过":
+        return "通过（%s）" % tag
+    return "%s；%s" % (base_status, tag)
+
+
 # ─────────────────────────── 数据库 ───────────────────────────
 def ensure_schema(con):
     con.executescript("""
@@ -630,8 +645,7 @@ def push_all(con, env, todo_date, drafts_json, dry_run=False):
 
         _qa_status = status if errs else (t.get("review_note") or "通过")
         if not errs and _warns:
-            _qa_status = ("通过（疑似型号错配，人工复核）" if _qa_status == "通过"
-                          else "%s；疑似型号错配，人工复核" % _qa_status)
+            _qa_status = _qa_status_with_warnings(_qa_status, _warns)
         rows.append(dict(company=t["company"], email=d["recipient_email"],
                          recipient_name=t.get("recipient_name") or "",
                          persona_label=t["route_label"], subject=d["subject"], body=d["body"],

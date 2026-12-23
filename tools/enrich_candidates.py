@@ -223,19 +223,30 @@ def enrich_one(rec):
             "score": score, "ok_pages": ok}
 
 
+def _source_order_sql(con):
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    except Exception:
+        cols = set()
+    if "source" in cols:
+        return "CASE WHEN COALESCE(source,'')='mailbox_redirect' THEN 0 ELSE 1 END"
+    return "NULL"
+
+
 def run(limit=200, domains=None):
     con = connect()
     ensure_cols(con)
+    _src = _source_order_sql(con)
     if domains:
         ph = ",".join("?" * len(domains))
         rows = con.execute(f"""SELECT * FROM candidates
                                WHERE domain IN ({ph})
-                               ORDER BY COALESCE(servo_hits,0) DESC""",
+                               ORDER BY {_src}, COALESCE(servo_hits,0) DESC""",
                            tuple(domains)).fetchall()
     else:
-        rows = con.execute("""SELECT * FROM candidates
+        rows = con.execute(f"""SELECT * FROM candidates
                               WHERE status='new' AND COALESCE(fetched,0)=0
-                              ORDER BY (domain<>'') DESC, stars DESC LIMIT ?""",
+                              ORDER BY {_src}, (domain<>'') DESC, stars DESC LIMIT ?""",
                            (limit,)).fetchall()
     rows = [dict(r) for r in rows]
     n_cc = fill_cc_tld(con)

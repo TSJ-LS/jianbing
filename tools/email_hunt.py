@@ -41,7 +41,7 @@ DB = ROOT / "02-线索" / "leads.db"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harvest_tavily as ht          # noqa: E402  （keys() 三把 key 轮换）
 from country_norm import is_banned_location  # noqa: E402
-from doms import BRAND_SUBDOMAIN_PREFIXES  # noqa: E402
+from doms import BRAND_SUBDOMAIN_PREFIXES, root_domain as _root_domain  # noqa: E402
 
 EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
 BAD = re.compile(r"(\.png|\.jpg|\.jpeg|\.gif|\.webp|\.svg|example\.|sentry|wixpress|"
@@ -119,6 +119,30 @@ def _registry_base(dom):
     return ".".join(labels)
 
 
+def _registry_same_domain(edom, base):
+    """P1-7：只认精确同域 / 合法子域 / root_domain 严格相等。
+    拒绝父域与公共后缀污染（foo.github.com 不接受 john@github.com；acme.co.uk 不接受 john@co.uk）。
+    """
+    if not edom or not base:
+        return False
+    if edom == base or edom.endswith("." + base):
+        return True
+    rb = _root_domain(base)
+    re_ = _root_domain(edom)
+    return bool(rb and re_ and rb == re_)
+
+
+def _source_order_sql(con):
+    """mailbox_redirect 最高优先；旧测试库无 source 列时降级为无排序（不报错）。"""
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    except Exception:
+        cols = set()
+    if "source" in cols:
+        return "CASE WHEN COALESCE(source,'')='mailbox_redirect' THEN 0 ELSE 1 END"
+    return "NULL"
+
+
 def extract_registry_emails(text, dom):
     """从公开页片段提取同域非通用个人邮箱（过 BAD + 欧洲通用前缀 GENERIC_LOCAL）。"""
     base = _registry_base(dom)
@@ -133,7 +157,7 @@ def extract_registry_emails(text, dom):
         local = local.split("+")[0]
         if not local or local in GENERIC_LOCAL:
             continue
-        if not (edom == base or edom.endswith("." + base) or base.endswith("." + edom)):
+        if not _registry_same_domain(edom, base):
             continue
         if em_l not in out:
             out.append(em_l)
@@ -419,7 +443,7 @@ def github_dm(row):
         _bucket = (row["bucket"] or "").strip()
     except Exception:
         _bucket = (row.get("bucket") or "").strip() if isinstance(row, dict) else ""
-    if _bucket and _bucket != "terminal":
+    if _bucket != "terminal":          # P2-14：空 bucket 也直接拒绝
         return None
     try:
         if _is_animatronics_row(row):
@@ -592,14 +616,15 @@ def _needs_registry_hunt(row):
 
 
 def select_registry_targets(con, limit=20):
-    rows = con.execute("""
+    _src = _source_order_sql(con)
+    rows = con.execute(f"""
         SELECT * FROM candidates
         WHERE bucket='terminal' AND status NOT IN ('rejected','parked_qdd','delivered')
           AND COALESCE(f_what,'')<>'' AND TRIM(COALESCE(location,''))<>''
           AND COALESCE(domain,'')<>''
           AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
           AND COALESCE(inferred_dm,'')=''
-        ORDER BY COALESCE(servo_hits,0) DESC, id
+        ORDER BY {_src}, COALESCE(servo_hits,0) DESC, id
     """).fetchall()
     out = []
     for r in rows:
@@ -613,17 +638,63 @@ def select_registry_targets(con, limit=20):
 
 def select_pool(con, limit=20):
     """email_hunt 默认候选池（2026-12-18）：bucket + f_what + 无邮箱 + 未验证为准入，
-    terminal 优先；不再用 servo_hits>=1 挡已过筛终端。"""
-    return con.execute("""
+    terminal 优先；不再用 servo_hits>=1 挡已过筛终端。mailbox_redirect 最高优先。"""
+    _src = _source_order_sql(con)
+    return con.execute(f"""
         SELECT domain,company,name,verify_status FROM candidates
         WHERE status NOT IN ('rejected','parked_qdd') AND domain<>''
           AND COALESCE(bucket,'') IN ('terminal','channel_parked')
           AND COALESCE(f_what,'')<>''           -- 先背调后挖邮箱
           AND COALESCE(emails,'')=''
           AND COALESCE(verified_on,'')=''
-        ORDER BY CASE COALESCE(bucket,'') WHEN 'terminal' THEN 0 ELSE 1 END,
+        ORDER BY {_src}, CASE COALESCE(bucket,'') WHEN 'terminal' THEN 0 ELSE 1 END,
                  COALESCE(servo_hits,0) DESC, id
         LIMIT ?""", (limit,)).fetchall()
+
+
+def _source_rank_row(r):
+    return 0 if str(_row_val(r, "source")).strip() == "mailbox_redirect" else 1
+
+
+def merge_infer_targets(regular, registry, limit=0):
+    """P2-13：registry 目标预留配额 + 交替合并，避免 regular>=limit 时 registry 被 rows[:limit] 饿死。
+    同时保持 mailbox_redirect 最高优先（稳定排序）。
+    """
+    def _rid(r):
+        try:
+            return r["id"]
+        except Exception:
+            return r.get("id") if isinstance(r, dict) else id(r)
+    reg, seen_reg = [], set()
+    for r in registry:
+        rid = _rid(r)
+        if rid not in seen_reg:
+            seen_reg.add(rid); reg.append(r)
+    regular_u, seen_regular = [], set()
+    for r in regular:
+        rid = _rid(r)
+        if rid not in seen_regular:
+            seen_regular.add(rid); regular_u.append(r)
+    regular_u.sort(key=_source_rank_row)
+    reg_only = sorted([r for r in reg if _rid(r) not in seen_regular], key=_source_rank_row)
+    if not limit or limit <= 0:
+        return regular_u + reg_only
+    if not reg_only:
+        return regular_u[:limit]
+    q = max(1, limit // 2)
+    reg_take, reg_rest = reg_only[:q], reg_only[q:]
+    regular_take = regular_u[:max(0, limit - len(reg_take))]
+    out, i, j = [], 0, 0
+    while len(out) < limit and (i < len(regular_take) or j < len(reg_take)):
+        if i < len(regular_take):
+            out.append(regular_take[i]); i += 1
+        if len(out) < limit and j < len(reg_take):
+            out.append(reg_take[j]); j += 1
+    for r in reg_rest:
+        if len(out) >= limit:
+            break
+        out.append(r)
+    return sorted(out[:limit], key=_source_rank_row)
 
 
 def ensure_inferred_col(con):
@@ -708,8 +779,9 @@ def direct_upgrade_dm(row, extra_domains=None):
 
 
 def select_infer_targets(con, upgrade=False):
+    _src = _source_order_sql(con)
     if upgrade:
-        rows = con.execute("""
+        rows = con.execute(f"""
             SELECT * FROM candidates
             WHERE bucket='terminal' AND status NOT IN ('rejected','parked_qdd')
               AND COALESCE(f_what,'')<>'' AND TRIM(COALESCE(location,''))<>''
@@ -717,9 +789,9 @@ def select_infer_targets(con, upgrade=False):
               AND COALESCE(verify_status,'')='role_account'
               AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
               AND COALESCE(verify_note,'') NOT LIKE '%[upgrade]%'
-            ORDER BY COALESCE(servo_hits,0) DESC, id""").fetchall()
+            ORDER BY {_src}, COALESCE(servo_hits,0) DESC, id""").fetchall()
     else:
-        rows = con.execute("""
+        rows = con.execute(f"""
             SELECT * FROM candidates
             WHERE bucket='terminal' AND status NOT IN ('rejected','parked_qdd')
               AND COALESCE(f_what,'')<>'' AND TRIM(COALESCE(location,''))<>''
@@ -727,7 +799,7 @@ def select_infer_targets(con, upgrade=False):
               AND COALESCE(verify_status,'') NOT IN ('catch_all','catch_all_domain')
               AND COALESCE(verified_on,'')=''
               AND COALESCE(domain,'')<>''
-            ORDER BY COALESCE(servo_hits,0) DESC, id""").fetchall()
+            ORDER BY {_src}, COALESCE(servo_hits,0) DESC, id""").fetchall()
     out = []
     for r in rows:
         loc = r["location"] or ""
@@ -759,19 +831,15 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
     ensure_inferred_col(con)
     keys = load_keys()
     rows = select_infer_targets(con, upgrade=upgrade)
-    if not upgrade:
-        _seen_ids = {r["id"] for r in rows}
-        for _rr in select_registry_targets(con, limit=limit or 0):
-            if _rr["id"] not in _seen_ids:
-                rows.append(_rr)
-                _seen_ids.add(_rr["id"])
+    _reg_rows = [] if upgrade else select_registry_targets(con, limit=limit or 0)
     if domains:
         ds = {d.lower().replace("www.", "") for d in domains}
-        rows = [r for r in rows if any(
-            (r[k] or "").lower().replace("www.", "") in ds
-            for k in ("domain", "root_domain") if k in r.keys())]
-    if limit:
-        rows = rows[:limit]
+        def _dom_ok(r):
+            return any((r[k] or "").lower().replace("www.", "") in ds
+                       for k in ("domain", "root_domain") if k in r.keys())
+        rows = [r for r in rows if _dom_ok(r)]
+        _reg_rows = [r for r in _reg_rows if _dom_ok(r)]
+    rows = merge_infer_targets(rows, _reg_rows, limit if limit else 0)
     if not keys and not upgrade:
         print("❌ 没有 Tavily key")
         con.close()
