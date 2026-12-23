@@ -3190,6 +3190,16 @@ def test_v32_tree_graph_and_overview():
           and st({"delivered": 0, "sent": 0, "live": 0, "pending_queries": 0, "total": 0}, "pending_approval") == "pending_approval")
     with tempfile.TemporaryDirectory(prefix="wb_g32_", ignore_cleanup_errors=True) as tmp:
         with api_env(tmp) as (dst, out, tools, envfile):
+            _c0 = wdb.get_conn(dst)
+            try:
+                _t0 = {r[0] for r in _c0.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "living_water_events" in _t0:
+                    _c0.execute("DELETE FROM living_water_events")
+                if "living_water_batches" in _t0:
+                    _c0.execute("DELETE FROM living_water_batches")
+                _c0.commit()
+            finally:
+                _c0.close()
             with TestClient(wbapp.app) as client:
                 r = client.get("/api/tree-graph")
             d = r.json()
@@ -3669,6 +3679,11 @@ def test_living_water_propose_guards():
         con = wdb.get_conn(dst)
         try:
             wdb.migrate_living_water(con, db_path=dst, backup_dir=Path(tmp) / "bk")
+            # 生产库可能有真实活水批次/词，先清空临时副本，保证 M12 状态机与并行沙盒≤2 断言确定
+            con.execute("DELETE FROM living_water_events")
+            con.execute("DELETE FROM living_water_batches")
+            con.execute("DELETE FROM query_queue WHERE batch_id IS NOT NULL OR COALESCE(origin,'manual') LIKE 'lw_%'")
+            con.commit()
             act = Path(tmp) / "activity.jsonl"
             # 先造一个 stopped 批次作为避坑来源
             sb, sq = _lw_add_batch(con, "LW-20261222-99", "industry/old-dead", ["dead stopped keyword alpha"],
@@ -4663,6 +4678,170 @@ def test_v341_reply_migration():
           and "if (isMoved)" in html and "else if (isAutoAck)" in html)
 
 
+def test_living_water_quote_cleaning():
+    print("\n[M21] v4.0-Shadow Phase 1：引号安全清洗 / 影子库初始化幂等 / 主库强制只读")
+    direct = {
+        '"wrapped whole query -blog -news"': "wrapped whole query -blog -news",
+        "'single wrapped query'": "single wrapped query",
+        "“Chinese wrapped query”": "Chinese wrapped query",
+        '""a" OR "b""': '"a" OR "b"',
+        '"foo "bar" baz"': 'foo "bar" baz',
+        '"patient simulator" OR "medical simulation manikin" manufacturer -aliexpress':
+            '"patient simulator" OR "medical simulation manikin" manufacturer -aliexpress',
+        '"a" OR "b"': '"a" OR "b"',
+        '"foo "bar baz"': '"foo "bar baz"',
+        'prefix "quoted phrase" -aliexpress': 'prefix "quoted phrase" -aliexpress',
+    }
+    bad = {k: lw._strip_wrapping_quotes(k) for k, want in direct.items() if lw._strip_wrapping_quotes(k) != want}
+    check("M21 _strip_wrapping_quotes：首尾同类型成对包裹且内部引号平衡才剥最外层；单边/布尔短语/不平衡原样保留",
+          not bad, str(bad)[:240])
+
+    ctx = {"mode": "fission", "target_tree_node_id": "ecosystem/kit-shop",
+           "parent_tree_node_id": "ecosystem/kit-shop", "bucket_hint": "terminal",
+           "hypothesis": "quote guard", "count": 5, "existing_queries": []}
+    payload = {"queries": [
+        '"wrapped whole query -blog"',
+        '"patient simulator" OR "medical manikin" manufacturer -aliexpress',
+        "'another wrapped words'",
+    ]}
+    res = lw.generate_propose_queries(ctx, llm_fn=lambda system, user: payload)
+    qs = res["queries"]
+    check("M21 generate_propose_queries：整串引号剥净；以 \" 开头且以 -aliexpress 结尾的词左引号不丢",
+          len(qs) == 3 and qs[0] == "wrapped whole query -blog"
+          and qs[1] == '"patient simulator" OR "medical manikin" manufacturer -aliexpress'
+          and qs[1].startswith('"patient simulator"')
+          and qs[2] == "another wrapped words", str(qs)[:260])
+    src = (ROOT / "tools" / "living_water.py").read_text(encoding="utf-8")
+    check("M21 living_water 不再使用单边 strip('\"')/strip(\"'\") 清洗 LLM query",
+          '.strip(\'"\').strip("\'")' not in src and "def _strip_wrapping_quotes(value):" in src)
+
+    # ② init_shadow_db：建表（基础表兼容 + v4.0 三表）与老树基线同步；幂等 + 不覆盖已有新树
+    from workbench import shadow_db as sdb
+    check("M21 shadow_db：SHADOW_DB 独立路径在 02-线索/ 且与主库分离",
+          sdb.SHADOW_DB == ROOT / "02-线索" / "shadow_leads.db"
+          and sdb.MAIN_DB == PROD_DB and sdb.SHADOW_DB != sdb.MAIN_DB)
+    with tempfile.TemporaryDirectory(prefix="wb_shadow_", ignore_cleanup_errors=True) as tmp:
+        sp = Path(tmp) / "shadow_leads.db"
+        r1 = sdb.init_shadow_db(db_path=sp, main_db_path=PROD_DB, sources_path=sdb.SOURCES_FILE)
+        con = sqlite3.connect(str(sp)); con.row_factory = sqlite3.Row
+        try:
+            tabs = {x[0] for x in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            need_tabs = set(sdb.BASE_TABLES) | {"tree_nodes", "intel_signals", "shadow_jobs"}
+            qqcols = {x[1] for x in con.execute("PRAGMA table_info(query_queue)")}
+            tree = {x["id"]: dict(x) for x in con.execute("SELECT * FROM tree_nodes")}
+            check("M21 init_shadow_db：基础表 7 张 + v4.0 三表 + query_queue 活水 3 列齐全",
+                  need_tabs <= tabs and {"batch_id", "origin", "approval_status"} <= qqcols,
+                  "missing=%s qq_missing=%s" % (sorted(need_tabs - tabs),
+                                                sorted({"batch_id", "origin", "approval_status"} - qqcols)))
+            # 基础表字段与主库完全一致（含 candidates.root_domain 唯一索引）
+            mc = sdb.get_main_ro_conn(PROD_DB)
+            try:
+                col_diff = {}
+                for t in sdb.BASE_TABLES:
+                    m_cols = [x[1] for x in mc.execute("PRAGMA table_info(%s)" % t)]
+                    s_cols = [x[1] for x in con.execute("PRAGMA table_info(%s)" % t)]
+                    if m_cols != s_cols:
+                        col_diff[t] = (m_cols, s_cols)
+            finally:
+                mc.close()
+            s_idx = {x[0] for x in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            check("M21 shadow 基础表字段与主库逐一一致（含唯一索引 idx_candidates_root_domain）",
+                  not col_diff and "idx_candidates_root_domain" in s_idx,
+                  str(list(col_diff))[:160] or str(s_idx))
+            check("M21 tree_nodes 基线：三树干 + 主库/sources 老树节点（industry/animatronics、ecosystem/kit-shop、geo/us）",
+                  {"industry", "ecosystem", "geo"} <= set(tree)
+                  and all(tree.get(k) for k in ("industry/animatronics", "ecosystem/kit-shop", "geo/us"))
+                  and tree["industry"]["level"] == "trunk" and tree["industry"]["parent_id"] is None
+                  and tree["industry/animatronics"]["trunk"] == "industry"
+                  and tree["industry/animatronics"]["parent_id"] == "industry"
+                  and tree["industry/animatronics"]["level"] == "leaf"
+                  and tree["industry/animatronics"]["origin"] == "seed",
+                  "tree_total=%s r1_added=%s" % (len(tree), r1.get("tree_nodes_added")))
+            check("M21 tree_nodes：sources.json 标签合并（ecosystem/kit-shop = 商业套件独立站）",
+                  tree.get("ecosystem/kit-shop", {}).get("label") == "商业套件独立站",
+                  str(tree.get("ecosystem/kit-shop", {}).get("label")))
+            # v4.0 三表列完整
+            need_cols = {
+                "tree_nodes": {"id", "trunk", "parent_id", "level", "label", "status", "origin",
+                               "hypothesis", "weight", "created_at", "updated_at"},
+                "intel_signals": {"id", "source_type", "title", "summary", "url", "country",
+                                  "suggested_trunk", "suggested_node", "raw_json", "status", "created_at"},
+                "shadow_jobs": {"id", "job_type", "payload_json", "status", "log_text",
+                                "result_json", "created_at", "started_at", "finished_at"},
+            }
+            bad_cols = {}
+            for t, need_c in need_cols.items():
+                have_c = {x[1] for x in con.execute("PRAGMA table_info(%s)" % t)}
+                if not need_c <= have_c:
+                    bad_cols[t] = sorted(need_c - have_c)
+            check("M21 v4.0 核心表 tree_nodes / intel_signals / shadow_jobs 字段齐备", not bad_cols, str(bad_cols))
+            # 人工新树节点 + 二次 init：不得被覆盖/删除，且幂等零新增
+            con.execute(
+                "INSERT INTO tree_nodes (id,trunk,parent_id,level,label,status,origin,hypothesis,weight,created_at,updated_at) "
+                "VALUES ('industry/custom-shadow','industry','industry','leaf','自定义新树','paused','user','h',2.0,'2026-12-23','2026-12-23')")
+            con.commit()
+            total_after_first = int(con.execute("SELECT COUNT(*) FROM tree_nodes").fetchone()[0])
+        finally:
+            con.close()
+        r2 = sdb.init_shadow_db(db_path=sp, main_db_path=PROD_DB, sources_path=sdb.SOURCES_FILE)
+        con = sqlite3.connect(str(sp)); con.row_factory = sqlite3.Row
+        try:
+            total_after_second = int(con.execute("SELECT COUNT(*) FROM tree_nodes").fetchone()[0])
+            custom = dict(con.execute("SELECT * FROM tree_nodes WHERE id='industry/custom-shadow'").fetchone() or {})
+        finally:
+            con.close()
+        check("M21 init_shadow_db 幂等：二次调用 created_tables=[] / tree_nodes_added=0 / 总数不变",
+              r2.get("created_tables") == [] and r2.get("tree_nodes_added") == 0
+              and total_after_second == total_after_first and r1.get("tree_nodes_added", 0) > 0,
+              "r1=%s r2=%s counts=%s->%s" % (r1.get("tree_nodes_added"), r2.get("tree_nodes_added"),
+                                             total_after_first, total_after_second))
+        check("M21 init_shadow_db 不覆盖已有新树：origin=user 节点 status/label/weight 原样保留",
+              custom.get("status") == "paused" and custom.get("label") == "自定义新树"
+              and custom.get("origin") == "user" and float(custom.get("weight") or 0) == 2.0,
+              str(custom)[:180])
+
+    # ③ get_main_ro_conn：INSERT/UPDATE 必抛只读异常；主库文件零改动
+    import hashlib
+    main_p = Path(PROD_DB)
+    def _fp():
+        st = main_p.stat()
+        return (st.st_size, st.st_mtime_ns, hashlib.sha256(main_p.read_bytes()).hexdigest())
+    fp_before = _fp()
+    con = sdb.get_main_ro_conn(PROD_DB)
+    ins_err = upd_err = None
+    qo = None
+    try:
+        qo = int(con.execute("PRAGMA query_only").fetchone()[0])
+        try:
+            con.execute("INSERT INTO usage_log (email) VALUES ('__shadow_ro_probe__')")
+        except Exception as e:  # noqa: BLE001
+            ins_err = "%s: %s" % (type(e).__name__, e)
+        try:
+            con.execute("UPDATE candidates SET note=note WHERE id=(SELECT MIN(id) FROM candidates)")
+        except Exception as e:  # noqa: BLE001
+            upd_err = "%s: %s" % (type(e).__name__, e)
+    finally:
+        con.close()
+    fp_after = _fp()
+    check("M21 get_main_ro_conn：PRAGMA query_only=ON；INSERT/UPDATE 均抛只读异常；主库文件 hash/size/mtime 零改动",
+          qo == 1 and ins_err is not None and upd_err is not None
+          and "readonly" in (ins_err + upd_err).lower() and fp_before == fp_after,
+          "qo=%s ins=%s upd=%s fp_same=%s" % (qo, (ins_err or "")[:60], (upd_err or "")[:60],
+                                             fp_before == fp_after))
+
+    # ④ 四个只读汲取函数可用（读主库）
+    winners = sdb.read_winner_candidates(PROD_DB, limit=5)
+    fb_attr = sdb.read_feedback_node_attribution(PROD_DB)
+    stock_out = sdb.read_stock_out_signals(PROD_DB, limit=5)
+    known_dom = sdb.read_known_root_domains(PROD_DB)
+    check("M21 4 个只读汲取函数：赢家候选 / feedback 节点归因 / 断货信号 / 已入库 root_domain 集合",
+          isinstance(winners, list) and len(winners) <= 5
+          and isinstance(fb_attr, list) and all("tree_node_id" in x for x in fb_attr)
+          and isinstance(stock_out, list)
+          and isinstance(known_dom, set) and len(known_dom) > 0,
+          "winners=%s fb=%s stock=%s domains=%s" % (len(winners), len(fb_attr), len(stock_out), len(known_dom)))
+
+
 def test_v341_final_patch():
     print("\n[M20] 收口补丁：Wheelspin 回执正则 / mark_auto_ack / FB_RESULTS 旧箱迁移 / 生产 activity 不写穿")
     wheelspin = ("Thanks for getting in touch. We have your message and your ticket number is 196376.\n"
@@ -4923,7 +5102,7 @@ def main():
                test_living_water_api_tree_and_touch2_ignored, test_living_water_frontend_static,
                test_v34_prompt_and_qa_warnings,
                test_living_water_review_fixes, test_v341_reply_migration,
-               test_v341_final_patch,
+               test_v341_final_patch, test_living_water_quote_cleaning,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()

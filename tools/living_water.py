@@ -134,6 +134,48 @@ def _norm_query(q):
     return s
 
 
+def _quotes_balanced_for_strip(text, left, right):
+    """校验去掉最外层引号后的内部引号是否仍成对平衡（短语引号需在空白边界，避免 a" OR "b）。"""
+    if not text:
+        return True
+    if left == right:
+        positions = [i for i, ch in enumerate(text) if ch == left]
+        if len(positions) % 2:
+            return False
+        for k in range(0, len(positions), 2):
+            i, j = positions[k], positions[k + 1]
+            if i > 0 and not text[i - 1].isspace():
+                return False
+            if j < len(text) - 1 and not text[j + 1].isspace():
+                return False
+        return True
+    depth = 0
+    for ch in text:
+        if ch == left:
+            depth += 1
+        elif ch == right:
+            if depth <= 0:
+                return False
+            depth -= 1
+    return depth == 0
+
+
+def _strip_wrapping_quotes(value):
+    """仅当整条词首尾被同类型引号成对完整包裹、且内部引号仍平衡时才剥最外层引号。
+
+    绝不单边截断：如 `"medical manikin" OR ... -aliexpress`（以合法引号短语开头、不以下引号结尾）
+    不会被削掉左侧引号；`"a" OR "b"` 这类首尾恰好也是引号的布尔词同样原样保留。
+    """
+    s = str(value or "").strip()
+    for left, right in (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’")):
+        if len(s) >= 2 and s.startswith(left) and s.endswith(right):
+            inner = s[len(left):len(s) - len(right)].strip()
+            if _quotes_balanced_for_strip(inner, left, right):
+                s = inner
+            break
+    return s
+
+
 def _queries_similar(a, b):
     """高相似度判定：精确相等 / 词集合 Jaccard ≥0.88 / 字符序列相似度 ≥0.90。"""
     if not a or not b:
@@ -389,7 +431,7 @@ def generate_propose_queries(ctx, llm_fn=None):
             q = item.get("query") or item.get("text") or item.get("q") or ""
         else:
             q = item
-        s = str(q or "").strip().strip('"').strip("'").strip()
+        s = _strip_wrapping_quotes(q)
         if not s:
             continue
         if ctx.get("mode") == "sandbox":
