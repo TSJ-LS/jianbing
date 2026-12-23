@@ -1637,6 +1637,21 @@ def main():
         check("enrich: 连接 PRAGMA busy_timeout=30000",
               _bt27 == 30000, str(_bt27))
 
+    # ── [28] 2026-12-23 欧洲职能前缀：anfrage/pedidos/obchod/sklep/biuro/kontakt → role/generic ──
+    print()
+    print("[28] 欧洲职能前缀识别（anfrage/pedidos/obchod/sklep/biuro/kontakt）")
+    import status_map as _sm28
+    import outreach_route as _or28
+    import email_hunt as _eh28
+    import verify_api as _va28
+    for _p28 in ("anfrage", "pedidos", "obchod", "sklep", "biuro", "kontakt"):
+        check(f"status_map: safe + {_p28}@ → role",
+              _sm28.map_status("safe", f"{_p28}@acme.com") == ("valid", "role"))
+        check(f"outreach_route: {_p28}@ → generic",
+              _or28.is_generic_email(f"{_p28}@acme.com") is True)
+        check(f"email_hunt: {_p28} 在 GENERIC_LOCAL", _p28 in _eh28.GENERIC_LOCAL)
+        check(f"verify_api: {_p28} 在 GENERIC_LOCAL", _p28 in _va28.GENERIC_LOCAL)
+
     return 1 if FAILED else 0
 
 

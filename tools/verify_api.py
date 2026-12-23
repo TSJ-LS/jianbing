@@ -82,6 +82,7 @@ BUYER_FUNC = ("purchas", "procure", "buying", "buyer", "supply", "sourcing",
               "engineer", "engineering", "hardware", "r&d", "rd", "tech",
               "technical", "design", "development", "manufactur", "production")
 GENERIC_LOCAL = {"info", "infodesk", "sales", "contact", "hello", "admin", "office", "mail",
+                 "anfrage", "pedidos", "obchod", "sklep", "biuro", "kontakt",
                  "marketing", "team", "inquiry", "enquiry", "enquiries", "export",
                  "orders", "order", "service", "services", "help", "feedback",
                  "webmaster", "postmaster", "billing", "accounts", "finance",

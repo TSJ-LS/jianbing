@@ -23,7 +23,9 @@ ROLE_LOCALS = {"info", "infodesk", "sales", "hello", "contact", "orders", "sav",
                "buchhaltung", "bewerbung", "redaktion", "datenschutz",
                "kundenservice", "facturation", "recrutement", "comptabilite",
                "presse", "prensa", "contabilidad", "education", "events",
-               "shipping", "returns", "warranty", "billing", "accounts", "finance"}
+               "shipping", "returns", "warranty", "billing", "accounts", "finance",
+               # 2026-12-23：欧洲常见职能前缀（德语询价 / 西语订单 / 捷克·波兰商店 / 波兰办公室）
+               "anfrage", "pedidos", "obchod", "sklep", "biuro"}
 
 
 def map_status(reoon_status, addr=""):

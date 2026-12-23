@@ -68,7 +68,7 @@ PERSONA = {
 }
 
 ROLE_LOCAL = re.compile(
-    r"^(infodesk|info|sales|service|support|contact|hello|admin|office|enquiry|"
+    r"^(anfrage|pedidos|obchod|sklep|biuro|kontakt|infodesk|info|sales|service|support|contact|hello|admin|office|enquiry|"
     r"enquiries|openarm|team|mail|marketing|hr|careers?)", re.I)
 FREEMAIL = ("gmail.com", "googlemail.com", "yahoo.com", "hotmail.com",
             "outlook.com", "live.com", "aol.com", "icloud.com", "qq.com",

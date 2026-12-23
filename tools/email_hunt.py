@@ -52,6 +52,7 @@ FORMAT = re.compile(r"(?:most common (?:email )?format is|email format)[^.]{0,60
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
 GENERIC_LOCAL = {"info", "infodesk", "sales", "contact", "hello", "admin", "office", "mail", "support",
+                 "anfrage", "pedidos", "obchod", "sklep", "biuro", "kontakt",
                  "enquiries", "enquiry", "service", "services", "team", "marketing", "hr",
                  "press", "media", "billing", "accounts", "export", "orders", "jobs", "careers",
                  "noreply", "no-reply", "postmaster", "webmaster", "processing", "usa", "uk",

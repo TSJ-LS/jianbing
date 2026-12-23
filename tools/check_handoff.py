@@ -191,7 +191,8 @@ def main():
                "techno", "tech", "rma", "shipping", "billing", "accounting",
                # 欧陆常见职能线：sav=售后(FR) / kundendienst=客服(DE) / assistenza=技术支持(IT)
                "sav", "sac", "service", "kundendienst", "assistenza", "servicio",
-               "aftersales", "after-sales", "wsparcie", "podpora", "infodesk")
+               "aftersales", "after-sales", "wsparcie", "podpora", "infodesk",
+               "anfrage", "pedidos", "obchod")
 
     def strip_title(left):
         """「（CBO 首席商务官｜…）Kirk Rostron」→ 「Kirk Rostron」"""
