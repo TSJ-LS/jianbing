@@ -920,6 +920,14 @@ def phase_b(con, budget):
             print(f"  ✗ {r['name'][:22]:<24}{dom[:26]:<28}{len(GUESSES)} 个常见前缀都没命中")
 
 
+def effective_budget(daily, instant=0, allow_instant=False, reserve_daily=0, budget=0):
+    """P1 影子库支持：全 Key 合计日额扣除底仓后的有效上限；--daily-only 时绝不并入 instant。"""
+    daily_avail = max(0, int(daily or 0) - max(0, int(reserve_daily or 0)))
+    cap = daily_avail + (max(0, int(instant or 0)) if allow_instant else 0)
+    b = int(budget or 0)
+    return min(b, cap) if b > 0 else cap
+
+
 def report(con):
     print("=== 验证结果汇总 ===")
     for r in con.execute("""SELECT COALESCE(verify_status,'未验') s, COUNT(*) n
@@ -952,8 +960,20 @@ def main():
     ap.add_argument("--upgrade-role", action="store_true",
                     help="2026-12-21 独立流程：只对 role_account + inferred_dm 的终端验证升级候选")
     ap.add_argument("--report", action="store_true")
+    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
+    ap.add_argument("--reserve-daily", type=int, default=0,
+                    help="保留全 Key 合计 N 条日额底仓，cap=max(0,daily-N)；低于/等于底仓直接 0 消耗退出")
+    ap.add_argument("--daily-only", action="store_true",
+                    help="硬锁只用免费日额（与 --allow-instant 互斥）")
     a = ap.parse_args()
+    if a.daily_only and a.allow_instant:
+        ap.error("--daily-only 与 --allow-instant 互斥，不能同时使用")
+    if a.reserve_daily < 0:
+        ap.error("--reserve-daily 不能为负数")
 
+    global DB
+    if a.db:
+        DB = Path(a.db)
     con = sqlite3.connect(DB, timeout=30)
     con.row_factory = sqlite3.Row
     ensure(con)
@@ -972,10 +992,11 @@ def main():
         # 把一次性额度并入各 key 的可用池，否则 pick_key() 只看 DAILY_LEFT 会立刻判"额度用完"
         for k in KEYS:
             DAILY_LEFT[k] = DAILY_LEFT.get(k, 0) + INSTANT_LEFT.get(k, 0)
-    cap = (daily + instant) if a.allow_instant else daily
-    budget = cap if a.budget <= 0 else min(a.budget, cap)
+    budget = effective_budget(daily, instant, a.allow_instant, a.reserve_daily, a.budget)
     print(f"Reoon 余额：今日免费剩 {daily}，instant 剩 {instant}"
           f"{'（--allow-instant 已允许动用）' if a.allow_instant else '（不会动用）'}")
+    if a.reserve_daily:
+        print(f"  （--reserve-daily {a.reserve_daily}：日额安全底仓保留，cap=max(0,{daily}-{a.reserve_daily})）")
     print(f"本次预算：{budget} 条\n")
     if budget <= 0:
         print("⛔ 今日免费额度已用完，明天再跑（不消耗 instant）")

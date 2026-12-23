@@ -131,8 +131,15 @@ def queue_status(con):
     print(f"  pending 合计：{n} 条 → 约 {days:.1f} 天（每天 12 条）{tail}")
 
 
-def take(con, n_term, n_chan):
+def take(con, n_term, n_chan, batch_id=None):
     _ap = _approved_sql(con)
+    if batch_id is not None:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
+        if "batch_id" not in cols:
+            return []
+        return list(con.execute(
+            "SELECT * FROM query_queue WHERE status='pending' AND batch_id=?"
+            + _ap + " ORDER BY id", (batch_id,)))
     term = list(con.execute(
         "SELECT * FROM query_queue WHERE status='pending' AND bucket_hint='terminal'"
         + _ap + " ORDER BY id LIMIT ?", (n_term,)))
@@ -140,6 +147,40 @@ def take(con, n_term, n_chan):
         "SELECT * FROM query_queue WHERE status='pending' AND bucket_hint='channel'"
         + _ap + " ORDER BY id LIMIT ?", (n_chan,)))
     return term + chan
+
+
+def _sqlite_ro_uri(path):
+    """只读 SQLite URI（Windows 也按 file:C:/...?mode=ro 处理）。"""
+    return "file:" + Path(path).resolve().as_posix() + "?mode=ro"
+
+
+def load_exclude_known(path):
+    """从独立影子/主库只读提取 candidates/leads 主域集合，用于跨库去重。
+    只 SELECT + PRAGMA，绝不写入；返回 root_domain 集合。
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(str(p))
+    xcon = sqlite3.connect(_sqlite_ro_uri(p), uri=True, timeout=30)
+    known = set()
+    try:
+        for table in ("candidates", "leads"):
+            cols = {r[1] for r in xcon.execute(f"PRAGMA table_info({table})")}
+            if not cols:
+                continue
+            if "root_domain" in cols:
+                q = f"SELECT COALESCE(root_domain,''), COALESCE(domain,'') FROM {table}"
+            elif "domain" in cols:
+                q = f"SELECT '', COALESCE(domain,'') FROM {table}"
+            else:
+                continue
+            for rd, dom in xcon.execute(q):
+                r = (str(rd or "").strip().lower()) or root_domain(dom)
+                if r:
+                    known.add(r)
+    finally:
+        xcon.close()
+    return known
 
 
 def main():
@@ -153,10 +194,16 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="不写库、不标记队列")
     ap.add_argument("--queue-status", action="store_true")
     ap.add_argument("--source", default="", help="旧接口：直接跑 sources.json 里的源")
+    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
+    ap.add_argument("--exclude-db", default="",
+                    help="只读参考库：其 candidates/leads 的 root_domain 并入 known 去重集")
+    ap.add_argument("--batch-id", type=int, default=None,
+                    help="只消费该 batch_id 的 pending 且已审批查询词")
     a = ap.parse_args()
 
     cfg = json.loads(CFG.read_text(encoding="utf-8"))
-    con = sqlite3.connect(DB, timeout=30)
+    db_path = Path(a.db) if a.db else DB
+    con = sqlite3.connect(db_path, timeout=30)
     con.row_factory = sqlite3.Row
     con.execute("""CREATE TABLE IF NOT EXISTS query_queue (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -177,8 +224,13 @@ def main():
         return 2
     ki = 0
 
-    # 取查询：队列模式 或 旧 --source 模式
-    if a.source:
+    # 取查询：batch-id 模式 / 旧 --source 模式 / 队列默认模式
+    if a.batch_id is not None:
+        tasks = [{"id": r["id"], "query": r["query"],
+                  "tree_node_id": r["tree_node_id"],
+                  "bucket_hint": r["bucket_hint"], "exclude_extra": []}
+                 for r in take(con, a.term, a.chan, batch_id=a.batch_id)]
+    elif a.source:
         src = next((s for s in cfg["sources"] if s["id"] == a.source), None)
         if not src:
             print(f"❌ 未知 source：{a.source}")
@@ -209,9 +261,20 @@ def main():
         if r:
             known.add(r)
             root2id.setdefault(r, cid)
-    for (d,) in con.execute("SELECT LOWER(COALESCE(domain,'')) FROM leads"):
-        if d:
-            known.add(root_domain(d))
+    try:
+        for (d,) in con.execute("SELECT LOWER(COALESCE(domain,'')) FROM leads"):
+            if d:
+                known.add(root_domain(d))
+    except sqlite3.OperationalError:
+        pass                       # 影子库只需 candidates/leads 之一也可跑
+
+    if a.exclude_db:
+        try:
+            known |= load_exclude_known(a.exclude_db)
+        except Exception as e:
+            print(f"❌ --exclude-db 读取失败：{type(e).__name__}: {e}")
+            con.close()
+            return 1
 
     print(f"本次消费 {len(tasks)} 条查询（终端 {sum(t['bucket_hint']=='terminal' for t in tasks)}"
           f" + 渠道 {sum(t['bucket_hint']=='channel' for t in tasks)}）\n")

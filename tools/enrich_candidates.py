@@ -108,9 +108,10 @@ def cctld_country(domain):
     return ""
 
 
-def connect():
-    """短连接：WAL 模式保持原样，所有语句级等待统一 30s，避免并发写立刻 locked。"""
-    con = sqlite3.connect(DB, timeout=30)
+def connect(db_path=None):
+    """短连接：WAL 模式保持原样，所有语句级等待统一 30s，避免并发写立刻 locked。
+    --db 传影子库路径时所有读写都落该库；不传保持默认主库。"""
+    con = sqlite3.connect(Path(db_path) if db_path else DB, timeout=30)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=30000")
     return con
@@ -233,8 +234,8 @@ def _source_order_sql(con):
     return "NULL"
 
 
-def run(limit=200, domains=None):
-    con = connect()
+def run(limit=200, domains=None, db_path=None):
+    con = connect(db_path)
     ensure_cols(con)
     _src = _source_order_sql(con)
     if domains:
@@ -294,8 +295,8 @@ def run(limit=200, domains=None):
     con.close()
 
 
-def report():
-    con = connect()
+def report(db_path=None):
+    con = connect(db_path)
     ensure_cols(con)
     print("=== 富化结果（按分数）===")
     for r in con.execute("""SELECT * FROM candidates WHERE COALESCE(fetched,0)=1
@@ -320,15 +321,17 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int, default=200)
     ap.add_argument("--report", action="store_true")
     ap.add_argument("--cc-tld", action="store_true", help="只做 ccTLD 免费补国家（location 为空才填）")
+    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
     a = ap.parse_args()
+    db_path = Path(a.db) if a.db else None
     if a.cc_tld:
-        con = connect()
+        con = connect(db_path)
         ensure_cols(con)
         n = fill_cc_tld(con)
         print(f"ccTLD 自动补国家：{n} 条")
         con.close()
     elif a.report:
-        report()
+        report(db_path)
     else:
         doms = [d.strip() for d in a.domains.split(",") if d.strip()] if a.domains else None
-        run(a.limit, domains=doms)
+        run(a.limit, domains=doms, db_path=db_path)

@@ -330,11 +330,12 @@ def main():
 
     ap.add_argument("--show", default="")
 
+    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
     a = ap.parse_args()
 
 
 
-    con = sqlite3.connect(DB, timeout=30)
+    con = sqlite3.connect(Path(a.db) if a.db else DB, timeout=30)
 
     con.row_factory = sqlite3.Row
 

@@ -825,8 +825,9 @@ def merge_learned_emails(old_emails, cand_list, source):
     return list(cand_list) + [m for m in old if m.lower() not in seen]
 
 
-def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_domains=None):
-    con = sqlite3.connect(DB, timeout=30)
+def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_domains=None,
+                 db_path=None):
+    con = sqlite3.connect(Path(db_path) if db_path else DB, timeout=30)
     con.row_factory = sqlite3.Row
     ensure_inferred_col(con)
     keys = load_keys()
@@ -902,17 +903,20 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="配合 --infer-dm/--upgrade-role：只打印不写库")
     ap.add_argument("--limit", type=int, default=20,
                     help="默认 20 家；显式 --limit 0 全量")
+    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
     ap.add_argument("--extra-domains", default="",
                     help="配合 --upgrade-role：额外推导域名（逗号分隔，如 isento.de）")
     a = ap.parse_args()
 
+    db_path = Path(a.db) if a.db else DB
     if a.infer_dm or a.upgrade_role:
         doms = [d.strip() for d in a.domains.split(",") if d.strip()] if a.domains else None
         extra = [x.strip() for x in a.extra_domains.split(",") if x.strip()]
         return run_infer_dm(domains=doms, dry_run=a.dry_run, limit=a.limit,
-                            upgrade=a.upgrade_role, extra_domains=extra)
+                            upgrade=a.upgrade_role, extra_domains=extra,
+                            db_path=db_path)
 
-    con = sqlite3.connect(DB, timeout=30)
+    con = sqlite3.connect(db_path, timeout=30)
     con.row_factory = sqlite3.Row
 
     if a.list:

@@ -1850,6 +1850,194 @@ def main():
           f"dp={_dp31_pool} eh={[r['domain'] for r in _eh31_pool]} reg={[r['id'] for r in _reg31_pool2]} va={[r['id'] for r in _va31_pool]}")
     _m31.close()
 
+    # ── [32] 2026-12-23 v4.0-Shadow Phase 1：--db / --exclude-db / --batch-id / --reserve-daily / --daily-only ──
+    print()
+    print("[32] v4.0-Shadow Phase 1：影子库隔离 / 跨库去重 / 批次词 / 日额底仓")
+    import harvest_tavily as _ht32
+    import enrich_candidates as _ec32
+    import classify as _cl32
+    import deep_probe as _dp32
+    import email_hunt as _eh32
+    import verify_api as _va32
+    import tempfile as _tf32, subprocess as _sp32, os as _os32, shutil as _sh32
+    _td32 = Path(_tf32.mkdtemp(prefix="shadow32_"))
+    _ROOT32 = Path(__file__).resolve().parent.parent
+
+    # 主库（只读参照）：candidates + leads 均有主域，mtime/bytes 零变动
+    _maindb32 = _td32 / "main32.db"
+    _mc32 = _sq31.connect(str(_maindb32))
+    _mc32.executescript("""
+        CREATE TABLE candidates (id INTEGER PRIMARY KEY, root_domain TEXT, domain TEXT);
+        CREATE TABLE leads (id INTEGER PRIMARY KEY, domain TEXT);
+        INSERT INTO candidates VALUES (1,'main-known.com','www.main-known.com');
+        INSERT INTO leads VALUES (1,'lead-known.com');
+    """)
+    _mc32.commit(); _mc32.close()
+    _mbytes32 = _maindb32.read_bytes(); _mmtime32 = _maindb32.stat().st_mtime_ns
+
+    # 影子库：query_queue 两批 + 已审批/待审批混合
+    _shdb32 = _td32 / "shadow32.db"
+    _sc32 = _sq31.connect(str(_shdb32))
+    _sc32.executescript("""
+        CREATE TABLE query_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, tree_node_id TEXT NOT NULL,
+            bucket_hint TEXT NOT NULL, query TEXT NOT NULL UNIQUE,
+            status TEXT DEFAULT 'pending', used_on TEXT, found_cnt INTEGER DEFAULT 0,
+            created_on TEXT DEFAULT (date('now')), batch_id INTEGER,
+            approval_status TEXT DEFAULT 'approved');
+        CREATE TABLE candidates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, handle TEXT, repo TEXT,
+            name TEXT, domain TEXT, website TEXT, company TEXT, location TEXT,
+            gh_email TEXT, bio TEXT, stars INTEGER DEFAULT 0, status TEXT DEFAULT 'new',
+            found_on TEXT, fetched INTEGER DEFAULT 0, emails TEXT, servo_hits INTEGER DEFAULT 0,
+            contact_url TEXT, tree_node_id TEXT, bucket TEXT, root_domain TEXT);
+        CREATE TABLE candidate_nodes (
+            candidate_id INTEGER, tree_node_id TEXT, query_id INTEGER, hit_on TEXT);
+        INSERT INTO query_queue (tree_node_id,bucket_hint,query,status,batch_id,approval_status) VALUES
+            ('t/1','terminal','q batch1 A','pending',1,'approved'),
+            ('t/2','channel','q batch1 B','pending',1,'approved'),
+            ('t/3','terminal','q batch2 A','pending',2,'approved'),
+            ('t/4','terminal','q batch1 unapproved','pending',1,'pending_approval');
+    """)
+    _sc32.commit(); _sc32.close()
+
+    _orig32 = (_ht32.keys, _ht32.tv, _ht32.time.sleep)
+    _ht32.keys = lambda: ["k32"]
+    _ht32.tv = lambda q, k, n=15: [
+        {"url": "https://main-known.com/a", "title": "MainKnown"},
+        {"url": "https://www.lead-known.com/b", "title": "LeadKnown"},
+        {"url": "https://new-shadow.com/c", "title": "NewShadow"},
+    ]
+    _ht32.time.sleep = lambda *a, **kw: None
+    _old_argv32 = sys.argv
+    try:
+        sys.argv = ["harvest_tavily.py", "--db", str(_shdb32),
+                    "--exclude-db", str(_maindb32), "--batch-id", "1"]
+        _rc32 = _ht32.main()
+    finally:
+        sys.argv = _old_argv32
+        _ht32.keys, _ht32.tv, _ht32.time.sleep = _orig32
+    _sc32 = _sq31.connect(str(_shdb32)); _sc32.row_factory = _sq31.Row
+    _newdoms32 = [r["domain"] for r in _sc32.execute("SELECT domain FROM candidates")]
+    _qstat32 = {r["id"]: (r["status"], r["approval_status"]) for r in _sc32.execute("SELECT id,status,approval_status FROM query_queue")}
+    _sc32.close()
+    check("v4.0-P1: --exclude-db 跨库主域去重（candidates+leads）且主库 mtime/bytes 零变动",
+          _rc32 == 0 and _newdoms32 == ["new-shadow.com"]
+          and _maindb32.read_bytes() == _mbytes32
+          and _maindb32.stat().st_mtime_ns == _mmtime32,
+          f"rc={_rc32} new={_newdoms32} main_unchanged={_maindb32.read_bytes()==_mbytes32 and _maindb32.stat().st_mtime_ns==_mmtime32}")
+
+    check("v4.0-P1: --batch-id 仅消费目标批次的 pending 且已审批词（同批待审批/他批不动）",
+          _qstat32.get(1, (None,))[0] == "done" and _qstat32.get(2, (None,))[0] == "done"
+          and _qstat32.get(3, (None,))[0] == "pending"
+          and _qstat32.get(4, (None,))[0] == "pending",
+          str(_qstat32))
+
+    # 4 个脚本 --db 隔离读写
+    # 1) enrich_candidates --cc-tld 写临时库
+    _edb32 = _td32 / "enrich32.db"
+    _ec32_conn = _sq31.connect(str(_edb32))
+    _ec32_conn.execute("CREATE TABLE candidates (id INTEGER PRIMARY KEY, domain TEXT, location TEXT)")
+    _ec32_conn.execute("INSERT INTO candidates VALUES (1,'shop.example.de','')")
+    _ec32_conn.commit(); _ec32_conn.close()
+    _r_ec32 = _sp32.run([sys.executable, str(_ROOT32 / "tools" / "enrich_candidates.py"),
+                         "--cc-tld", "--db", str(_edb32)], capture_output=True, text=True, timeout=30)
+    _ec32_conn = _sq31.connect(str(_edb32))
+    _loc32 = _ec32_conn.execute("SELECT location FROM candidates WHERE id=1").fetchone()[0]
+    _ec32_conn.close()
+    check("v4.0-P1: enrich_candidates --db 隔离读写（ccTLD 补国落影子库）",
+          _r_ec32.returncode == 0 and _loc32 == "德国",
+          f"rc={_r_ec32.returncode} loc={_loc32!r}")
+
+    # 2) classify --db 写临时库（servo 文本 → terminal）
+    _cdb32 = _td32 / "classify32.db"
+    _cl32_conn = _sq31.connect(str(_cdb32))
+    _cl32_conn.execute("""CREATE TABLE candidates (
+        id INTEGER PRIMARY KEY, domain TEXT, name TEXT, status TEXT, bucket TEXT,
+        note TEXT, f_what TEXT, delivered_on TEXT, sent_on TEXT, location TEXT)""")
+    _cl32_conn.execute("INSERT INTO candidates VALUES (1,'example.de','Robot arm servo','new','','','','','','')")
+    _cl32_conn.commit(); _cl32_conn.close()
+    _r_cl32 = _sp32.run([sys.executable, str(_ROOT32 / "tools" / "classify.py"),
+                         "--write", "--db", str(_cdb32)], capture_output=True, text=True, timeout=30)
+    _cl32_conn = _sq31.connect(str(_cdb32))
+    _clrow32 = _cl32_conn.execute("SELECT bucket,status FROM candidates WHERE id=1").fetchone()
+    _cl32_conn.close()
+    check("v4.0-P1: classify --db 隔离读写（临时库落 bucket）",
+          _r_cl32.returncode == 0 and _clrow32[0] == "terminal",
+          f"rc={_r_cl32.returncode} row={_clrow32}")
+
+    # 3) deep_probe --db 写临时库（mock probe，不触网）
+    _ddb32 = _td32 / "deep32.db"
+    _dp32_conn = _sq31.connect(str(_ddb32))
+    _dp32_conn.execute("""CREATE TABLE candidates (
+        id INTEGER PRIMARY KEY, domain TEXT, emails TEXT, fetched INTEGER,
+        status TEXT, note TEXT, email_context TEXT)""")
+    _dp32_conn.execute("INSERT INTO candidates VALUES (1,'probe.example','',0,'new','','')")
+    _dp32_conn.commit(); _dp32_conn.close()
+    _orig_probe32 = _dp32.probe
+    _dp32.probe = lambda d: {"domain": d, "emails": {"alice@probe.example"}, "form": None,
+                             "context": {"source": "mock"}, "pages": 1}
+    _old_argv_dp32 = sys.argv
+    try:
+        sys.argv = ["deep_probe.py", "--domains", "probe.example",
+                    "--write", "--db", str(_ddb32)]
+        _rc_dp32 = _dp32.main()
+    finally:
+        sys.argv = _old_argv_dp32
+        _dp32.probe = _orig_probe32
+    _dp32_conn = _sq31.connect(str(_ddb32))
+    _dprow32 = _dp32_conn.execute("SELECT emails,status FROM candidates WHERE id=1").fetchone()
+    _dp32_conn.close()
+    check("v4.0-P1: deep_probe --db 隔离读写（临时库写回邮箱）",
+          _rc_dp32 == 0 and _dprow32[0] == "alice@probe.example",
+          f"rc={_rc_dp32} row={_dprow32}")
+
+    # 4) email_hunt --db：run_infer_dm 必须连传入库（且 --list 走传入库）
+    _ehdb32 = _td32 / "email32.db"
+    _eh32_conn = _sq31.connect(str(_ehdb32))
+    _eh32_conn.executescript("""
+        CREATE TABLE candidates (
+            id INTEGER PRIMARY KEY, domain TEXT, root_domain TEXT, name TEXT, company TEXT,
+            bucket TEXT, status TEXT, f_what TEXT, location TEXT, emails TEXT,
+            f_contact TEXT, hunter_name TEXT, verify_status TEXT, verify_note TEXT,
+            verified_on TEXT, sent_on TEXT, delivered_on TEXT, inferred_dm TEXT,
+            servo_hits INTEGER, company_size TEXT, employees_count INTEGER);
+        INSERT INTO candidates (id,domain,root_domain,name,company,bucket,status,f_what,location,
+            emails,f_contact,hunter_name,verify_status,verify_note,verified_on,sent_on,
+            delivered_on,inferred_dm,servo_hits,company_size,employees_count)
+        VALUES (1,'mail.example','mail.example','Mail','Mail','terminal','new','x','美国',
+            'info@mail.example','','','role_account','','','','','','0','','0');
+    """)
+    _eh32_conn.commit(); _eh32_conn.close()
+    _orig_keys32 = _eh32.load_keys
+    _eh32.load_keys = lambda: []
+    try:
+        _rc_eh32 = _eh32.run_infer_dm(limit=5, db_path=_ehdb32)
+    finally:
+        _eh32.load_keys = _orig_keys32
+    _eh32_conn = _sq31.connect(str(_ehdb32))
+    _eh_cols32 = {r[1] for r in _eh32_conn.execute("PRAGMA table_info(candidates)")}
+    _eh32_conn.close()
+    check("v4.0-P1: email_hunt --db / run_infer_dm(db_path) 连接到传入影子库",
+          _rc_eh32 == 2 and "inferred_dm" in _eh_cols32,
+          f"rc={_rc_eh32} inferred_col={'inferred_dm' in _eh_cols32}")
+
+    # 5) verify_api：--reserve-daily 底仓熔断 + --daily-only 互斥
+    check("v4.0-P1: verify_api effective_budget 底仓熔断（=底仓/低于底仓均 0 消耗）",
+          _va32.effective_budget(40, 197, False, 0, 0) == 40
+          and _va32.effective_budget(40, 197, False, 15, 0) == 25
+          and _va32.effective_budget(15, 197, False, 15, 0) == 0
+          and _va32.effective_budget(10, 197, False, 15, 0) == 0
+          and _va32.effective_budget(40, 197, False, 15, 100) == 25,
+          str([_va32.effective_budget(*x) for x in [(40,197,False,0,0),(40,197,False,15,0),(15,197,False,15,0),(10,197,False,15,0),(40,197,False,15,100)]]))
+    _r_va32 = _sp32.run([sys.executable, str(_ROOT32 / "tools" / "verify_api.py"),
+                         "--daily-only", "--allow-instant"],
+                        capture_output=True, text=True, timeout=30)
+    check("v4.0-P1: verify_api --daily-only 与 --allow-instant 互斥直接报错退出",
+          _r_va32.returncode != 0 and "互斥" in ((_r_va32.stdout or "") + (_r_va32.stderr or "")),
+          f"rc={_r_va32.returncode} out={((_r_va32.stdout or '')+(_r_va32.stderr or ''))[:160]}")
+
+    _sh32.rmtree(_td32, ignore_errors=True)
     return 1 if FAILED else 0
 
 

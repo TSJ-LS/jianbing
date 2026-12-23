@@ -207,9 +207,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--domains", default="")
     ap.add_argument("--write", action="store_true")
+    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
     a = ap.parse_args()
 
-    con = sqlite3.connect(DB, timeout=30)
+    con = sqlite3.connect(Path(a.db) if a.db else DB, timeout=30)
     con.row_factory = sqlite3.Row
     if a.domains:
         doms = [d.strip() for d in a.domains.split(",") if d.strip()]
