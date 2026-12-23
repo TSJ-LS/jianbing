@@ -4193,11 +4193,33 @@ def test_v34_prompt_and_qa_warnings():
     with tempfile.TemporaryDirectory(prefix="wb_v34_api_", ignore_cleanup_errors=True) as tmp:
         with api_env(tmp) as (dst, out, tools, envfile):
             valid = valid_response(840)
+            # 真实跨线集成（不 mock）：含 "not a drop-in" 的草稿经真实 outreach_push.qa_warnings → warnings 非空且 passed 仍 True
+            cta_old = ("Would you confirm whether this fits your fixtures, or point me to the engineering "
+                       "or sourcing colleague who selects servos?")
+            cta_new = ("Not a drop-in; would you confirm whether it fits your fixtures, or point me to the "
+                       "engineering or sourcing colleague?")
+            assert cta_old in valid["body"]
+            body_warn = valid["body"].replace(cta_old, cta_new, 1)
+            assert "not a drop-in" in body_warn.lower()
+            warn_payload = dict(valid, body=body_warn)
+            real_w = outreach_push.qa_warnings(warn_payload["subject"], warn_payload["body"])
+            check("真实 qa_warnings：含 not a drop-in → 返回非空软提醒（含 疑似型号错配）",
+                  isinstance(real_w, list) and len(real_w) >= 1
+                  and all("疑似型号错配" in str(x) for x in real_w), str(real_w))
+            with TestClient(wbapp.app) as client:
+                rw = client.post("/api/drafts/583/qa", json=warn_payload)
+                dw = rw.json()
+            check("跨线集成 /api/drafts/583/qa（不 mock）：warnings 非空且 passed=True 不阻断",
+                  rw.status_code == 200 and dw.get("passed") is True
+                  and isinstance(dw.get("warnings"), list) and len(dw["warnings"]) >= 1
+                  and any("not a drop-in" in str(x) for x in dw["warnings"]),
+                  str(dw)[:220])
+            # 缺失软兜底：用 mock 临时遮蔽 qa_warnings（不依赖外部模块是否合入）
             with patch.object(outreach_push, "qa_warnings", None, create=True), \
                     TestClient(wbapp.app) as client:
                 r0 = client.post("/api/drafts/583/qa", json=valid)
                 d0 = r0.json()
-                check("qa（qa_warnings 缺失）：返回 warnings=[]，passed 逻辑不受影响",
+                check("qa（mock 遮蔽 qa_warnings）：返回 warnings=[]，passed 逻辑不受影响",
                       r0.status_code == 200 and d0.get("warnings") == [] and d0.get("passed") is True, str(d0)[:180])
             with patch.object(outreach_push, "qa_warnings", None, create=True), \
                     patch.object(llm_client, "chat_json", return_value=valid_response(840)), \
