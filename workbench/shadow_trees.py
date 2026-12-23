@@ -1,0 +1,1311 @@
+"""v4.0-Shadow Phase 2：动态森林 / 种树与剪枝 / 影子活水三模式闭环（A 线）。
+
+边界：
+- 只操作影子库 shadow_leads.db；主库一律经 shadow_db.get_main_ro_conn() 只读；
+- 不调用 daily_card / outreach_push / 任何邮件发送接口；
+- 影子活动日志写独立 02-线索/_shadow_activity.jsonl，绝不写生产 _activity.jsonl；
+- 新词默认 pending_approval，必须人工 approve；并行活跃沙盒（new_branch/new_tree/sandbox
+  且 approved/running）上限 2。
+"""
+import json
+import re
+import sqlite3
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+for _p in (str(ROOT), str(TOOLS)):
+    while _p in sys.path:
+        sys.path.remove(_p)
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(ROOT))
+
+import llm_client  # noqa: E402
+import living_water as lw  # noqa: E402
+from workbench import activity as wb_activity  # noqa: E402
+from workbench import shadow_db as sdb  # noqa: E402
+
+SHADOW_ACTIVITY_FILE = ROOT / "02-线索" / "_shadow_activity.jsonl"
+MAX_BATCH_WORDS = 6
+MIN_BATCH_WORDS = 1
+MAX_ACTIVE_SANDBOX = 2
+MODES = ("fission", "new_branch", "new_tree")
+ACTIVE_SANDBOX_MODES = ("new_branch", "new_tree", "sandbox")
+NODE_STATUSES = ("sandbox", "active", "pruned")
+TRIGGER_TYPES = ("low_terminal_stock", "winner_fission", "manual_sandbox",
+                 "manual_new_branch", "manual_new_tree")
+QUERY_ORIGINS = {
+    "fission": "shadow_fission",
+    "new_branch": "shadow_new_branch",
+    "new_tree": "shadow_new_tree",
+    "sandbox": "shadow_sandbox",
+}
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+REPLY_KEYWORDS = lw.REPLY_KEYWORDS
+
+NEW_TREE_TEMPLATES = {
+    "competitor": {
+        "slug": "competitor",
+        "label": "竞品替代树",
+        "hypothesis": "围绕 DYNAMIXEL/KST/Savox/Hiwonder 缺货或替代方案，挖使用这些品牌但存在替代/降本/交期痛点的整机厂",
+        "branch_slug": "dynamixel-alt",
+        "branch_label": "Dynamixel 替代方案",
+        "prompt_hint": "搜索使用 DYNAMIXEL/KST/Savox/Hiwonder 的整机厂、机器人集成商与自动化设备商；关注缺货、降本、交期与 replacement/alternative 信号。",
+    },
+    "policy_expo": {
+        "slug": "policy_expo",
+        "label": "政策与展会机遇树",
+        "hypothesis": "结合关税政策、产业链转移与欧美专业展名录，定位有采购/国产替代/本地化制造需求的新客户",
+        "branch_slug": "tariff-shift",
+        "branch_label": "关税与产业链转移",
+        "prompt_hint": "围绕欧美关税变化、制造业回流、近岸外包与专业展参展商/历届展商名录找新客户。",
+    },
+    "spec": {
+        "slug": "spec",
+        "label": "特种规格需求树",
+        "hypothesis": "从 IP68 防水、75 万次高寿命无刷、离合器防扫齿等差异化规格反推有特殊工况需求的整机厂",
+        "branch_slug": "ip68-waterproof",
+        "branch_label": "IP68 防水需求",
+        "prompt_hint": "按 IP68 防水、长寿命无刷、防扫齿离合等特种规格反推水下/户外/工业/清洁等整机应用场景。",
+    },
+}
+
+
+class ShadowTreeError(ValueError):
+    """影子树/活水业务错误（带 HTTP 语义状态码与 reason）。"""
+
+    def __init__(self, message, status_code=400, reason=""):
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.reason = reason or ""
+
+
+def _now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _tables(con):
+    return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _cols(con, table):
+    return {r[1] for r in con.execute("PRAGMA table_info(%s)" % table)}
+
+
+def _dict_rows(con, sql, args=()):
+    cur = con.execute(sql, args)
+    keys = [d[0] for d in cur.description]
+    return [dict(zip(keys, r)) for r in cur.fetchall()]
+
+
+def _begin_immediate(con):
+    if con.in_transaction:
+        con.rollback()
+    con.execute("BEGIN IMMEDIATE")
+
+
+def _validate_slug(slug, label="slug"):
+    s = str(slug or "").strip()
+    if not s or len(s) > 64 or not SLUG_RE.fullmatch(s):
+        raise ShadowTreeError("%s 非法：只允许 [a-z0-9][a-z0-9_-]*（≤64 字符）" % label,
+                              400, "bad_slug")
+    return s
+
+
+def _clean_text(value, max_len=2000):
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:max_len]
+
+
+def _node_dict(row):
+    if row is None:
+        return None
+    d = dict(row)
+    try:
+        d["weight"] = float(d.get("weight") if d.get("weight") is not None else 1.0)
+    except (TypeError, ValueError):
+        d["weight"] = 1.0
+    return d
+
+
+def _get_node(con, node_id, required=True):
+    rows = _dict_rows(con, "SELECT * FROM tree_nodes WHERE id=?", (str(node_id or ""),))
+    if not rows:
+        if required:
+            raise ShadowTreeError("树节点不存在：%s" % node_id, 404, "node_not_found")
+        return None
+    return _node_dict(rows[0])
+
+
+def _log_activity(activity_path, entity_id, action, company="", detail="", actor="user"):
+    path = Path(activity_path) if activity_path else SHADOW_ACTIVITY_FILE
+    return wb_activity.log_activity("shadow", entity_id, action, company=str(company or ""),
+                                    field="", old_val="", new_val=str(detail or ""),
+                                    actor=str(actor or "user"), path=path)
+
+
+# ─────────────────────────── 树谱管理（全部事务内校验） ───────────────────────────
+def _insert_trunk_tx(con, slug, label, hypothesis="", origin="user", status="active", weight=1.0):
+    slug = _validate_slug(slug, "trunk")
+    label = _clean_text(label or slug, 200)
+    if not label:
+        raise ShadowTreeError("树干 label 不能为空", 400, "empty_label")
+    if status not in NODE_STATUSES:
+        raise ShadowTreeError("status 只允许 %s" % " / ".join(NODE_STATUSES), 400, "bad_status")
+    if con.execute("SELECT 1 FROM tree_nodes WHERE id=?", (slug,)).fetchone():
+        raise ShadowTreeError("树节点 / 树干已存在：%s" % slug, 409, "node_exists")
+    now = _now()
+    con.execute(
+        "INSERT INTO tree_nodes (id, trunk, parent_id, level, label, status, origin, hypothesis, weight, created_at, updated_at) "
+        "VALUES (?,?,?,'trunk',?,?,?,?,?,?,?)",
+        (slug, slug, None, label, status, str(origin or "user"), _clean_text(hypothesis, 2000),
+         float(weight), now, now))
+    return _get_node(con, slug)
+
+
+def _insert_branch_tx(con, trunk, branch_slug, label, parent_id=None, hypothesis="",
+                      origin="user", status="sandbox", weight=1.0):
+    trunk = _validate_slug(trunk, "trunk")
+    branch_slug = _validate_slug(branch_slug, "branch_slug")
+    trunk_row = _get_node(con, trunk, required=False)
+    if not trunk_row or trunk_row.get("level") != "trunk":
+        raise ShadowTreeError("树干不存在：%s（请先创建 level=trunk 的树干）" % trunk,
+                              404, "trunk_not_found")
+    if status not in NODE_STATUSES:
+        raise ShadowTreeError("status 只允许 %s" % " / ".join(NODE_STATUSES), 400, "bad_status")
+    parent = str(parent_id or trunk).strip() or trunk
+    if parent == trunk:
+        parent_row = trunk_row
+    else:
+        parent_row = _get_node(con, parent, required=False)
+        if not parent_row:
+            raise ShadowTreeError("父节点不存在：%s" % parent, 404, "parent_not_found")
+        if str(parent_row.get("trunk") or "") != trunk:
+            raise ShadowTreeError("父节点不属于树干 %s" % trunk, 400, "parent_trunk_mismatch")
+    node_id = "%s/%s" % (trunk, branch_slug)
+    if con.execute("SELECT 1 FROM tree_nodes WHERE id=?", (node_id,)).fetchone():
+        raise ShadowTreeError("分支节点已存在：%s" % node_id, 409, "node_exists")
+    label = _clean_text(label or branch_slug, 200)
+    if not label:
+        raise ShadowTreeError("分支 label 不能为空", 400, "empty_label")
+    now = _now()
+    con.execute(
+        "INSERT INTO tree_nodes (id, trunk, parent_id, level, label, status, origin, hypothesis, weight, created_at, updated_at) "
+        "VALUES (?,?,?,'branch',?,?,?,?,?,?,?)",
+        (node_id, trunk, parent, label, status, str(origin or "user"),
+         _clean_text(hypothesis, 2000), float(weight), now, now))
+    return _get_node(con, node_id)
+
+
+def create_trunk(con, slug, label, hypothesis="", origin="user", activity_path=None, actor="user"):
+    _begin_immediate(con)
+    try:
+        node = _insert_trunk_tx(con, slug, label, hypothesis=hypothesis, origin=origin,
+                               status="active", weight=1.0)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, node["id"], "trunk_created", node.get("label") or "",
+                  "新建树干 %s" % node["id"], actor=actor)
+    return node
+
+
+def create_branch(con, trunk, branch_slug, label, parent_id=None, hypothesis="", origin="user",
+                  status="sandbox", activity_path=None, actor="user"):
+    _begin_immediate(con)
+    try:
+        node = _insert_branch_tx(con, trunk, branch_slug, label, parent_id=parent_id,
+                                 hypothesis=hypothesis, origin=origin, status=status, weight=1.0)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, node["id"], "branch_created", node.get("label") or "",
+                  "新建分支 %s" % node["id"], actor=actor)
+    return node
+
+
+def create_tree_template(con, template, activity_path=None, actor="user"):
+    """按推荐模板一键创建「树干 + 首个语义分支」。"""
+    key = str(template or "").strip().lower()
+    tmpl = NEW_TREE_TEMPLATES.get(key)
+    if not tmpl:
+        raise ShadowTreeError("未知模板：%s（可选 %s）" % (template, " / ".join(NEW_TREE_TEMPLATES)),
+                              400, "bad_template")
+    _begin_immediate(con)
+    try:
+        trunk = _insert_trunk_tx(con, tmpl["slug"], tmpl["label"],
+                                 hypothesis=tmpl.get("hypothesis") or "", origin="user",
+                                 status="active", weight=1.0)
+        branch = _insert_branch_tx(con, tmpl["slug"], tmpl["branch_slug"], tmpl["branch_label"],
+                                   parent_id=tmpl["slug"], hypothesis=tmpl.get("hypothesis") or "",
+                                   origin="user", status="sandbox", weight=1.0)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, trunk["id"], "template_tree_created", trunk.get("label") or "",
+                  "按模板 %s 建树（%s + %s）" % (key, trunk["id"], branch["id"]), actor=actor)
+    return {"trunk": trunk, "branch": branch}
+
+
+def _promote_node_tx(con, node_id, note=""):
+    node = _get_node(con, node_id)
+    if node.get("status") == "pruned":
+        raise ShadowTreeError("已剪枝节点不可转正：%s" % node_id, 409, "node_pruned")
+    now = _now()
+    trunk_promoted = False
+    if node.get("status") != "active":
+        con.execute("UPDATE tree_nodes SET status='active', updated_at=? WHERE id=?", (now, node_id))
+        node = _get_node(con, node_id)
+    trunk_id = node.get("trunk") or (node_id if node.get("level") == "trunk" else "")
+    trunk = _get_node(con, trunk_id, required=False) if trunk_id else None
+    if trunk and trunk.get("level") == "trunk" and trunk.get("status") == "sandbox":
+        con.execute("UPDATE tree_nodes SET status='active', updated_at=? WHERE id=?",
+                    (now, trunk["id"]))
+        trunk_promoted = True
+    return _get_node(con, node_id), trunk_promoted, (_get_node(con, trunk_id, required=False) if trunk_id else None)
+
+
+def promote_node(con, node_id, note="", activity_path=None, actor="user"):
+    _begin_immediate(con)
+    try:
+        node, trunk_promoted, trunk = _promote_node_tx(con, node_id, note=note)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    node["trunk_promoted"] = bool(trunk_promoted)
+    if trunk:
+        node["trunk_status"] = trunk.get("status")
+    _log_activity(activity_path, node_id, "node_promoted", node.get("label") or "",
+                  "转正 %s%s" % (node_id, "（树干同步 active）" if trunk_promoted else ""), actor=actor)
+    return node
+
+
+def _prune_node_tx(con, node_id, reason=""):
+    node = _get_node(con, node_id)
+    hyp = str(node.get("hypothesis") or "").strip()
+    r = _clean_text(reason, 500)
+    if r and r not in hyp:
+        hyp = (hyp + " | [pruned] " + r) if hyp else ("[pruned] " + r)
+    now = _now()
+    con.execute("UPDATE tree_nodes SET status='pruned', hypothesis=?, updated_at=? WHERE id=?",
+                (hyp, now, node_id))
+    return _get_node(con, node_id)
+
+
+def prune_node(con, node_id, reason="", activity_path=None, actor="user"):
+    _begin_immediate(con)
+    try:
+        node = _prune_node_tx(con, node_id, reason=reason)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, node_id, "node_pruned", node.get("label") or "",
+                  "剪枝 %s：%s" % (node_id, _clean_text(reason, 120)), actor=actor)
+    return node
+
+
+def _validate_weight(weight):
+    try:
+        w = float(weight)
+    except (TypeError, ValueError):
+        raise ShadowTreeError("weight 必须是 0.1–3.0 的数字", 400, "bad_weight")
+    if w < 0.1 or w > 3.0:
+        raise ShadowTreeError("weight 必须在 0.1–3.0 之间", 400, "bad_weight")
+    return round(w, 2)
+
+
+def update_node_weight(con, node_id, weight, activity_path=None, actor="user"):
+    w = _validate_weight(weight)
+    _begin_immediate(con)
+    try:
+        _get_node(con, node_id)
+        con.execute("UPDATE tree_nodes SET weight=?, updated_at=? WHERE id=?",
+                    (w, _now(), node_id))
+        node = _get_node(con, node_id)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, node_id, "node_weight_updated", node.get("label") or "",
+                  "weight %.2f" % w, actor=actor)
+    return node
+
+
+def update_node(con, node_id, label=None, weight=None, hypothesis=None,
+                activity_path=None, actor="user"):
+    sets, args = [], []
+    if label is not None:
+        lab = _clean_text(label, 200)
+        if not lab:
+            raise ShadowTreeError("label 不能为空", 400, "empty_label")
+        sets.append("label=?")
+        args.append(lab)
+    if weight is not None:
+        sets.append("weight=?")
+        args.append(_validate_weight(weight))
+    if hypothesis is not None:
+        sets.append("hypothesis=?")
+        args.append(_clean_text(hypothesis, 2000))
+    if not sets:
+        raise ShadowTreeError("至少提供 label / weight / hypothesis 之一", 400, "empty_patch")
+    sets.append("updated_at=?")
+    args.append(_now())
+    _begin_immediate(con)
+    try:
+        _get_node(con, node_id)
+        con.execute("UPDATE tree_nodes SET %s WHERE id=?" % ", ".join(sets), tuple(args + [node_id]))
+        node = _get_node(con, node_id)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, node_id, "node_updated", node.get("label") or "",
+                  "更新节点字段：%s" % ",".join(sets[:-1]), actor=actor)
+    return node
+
+
+# ─────────────────────────── 只读主库 / 跨库上下文 ───────────────────────────
+def _main_ro_conn(main_db_path):
+    return sdb.get_main_ro_conn(main_db_path or sdb.MAIN_DB)
+
+
+def _main_existing_queries(main_db_path):
+    con = _main_ro_conn(main_db_path)
+    try:
+        if "query_queue" not in _tables(con):
+            return []
+        return [str(r[0] or "") for r in con.execute("SELECT query FROM query_queue ORDER BY id").fetchall()
+                if str(r[0] or "").strip()]
+    finally:
+        con.close()
+
+
+def _shadow_existing_queries(con):
+    if "query_queue" not in _tables(con):
+        return []
+    return [str(r[0] or "") for r in con.execute("SELECT query FROM query_queue ORDER BY id").fetchall()
+            if str(r[0] or "").strip()]
+
+
+def _merge_queries(*lists):
+    seen, out = set(), []
+    for items in lists:
+        for q in items or []:
+            s = str(q or "").strip()
+            if not s:
+                continue
+            k = lw._norm_query(s)
+            if k and k not in seen:
+                seen.add(k)
+                out.append(s)
+    return out
+
+
+def _main_winners(main_db_path, limit=6):
+    try:
+        rows = sdb.read_winner_candidates(main_db_path or sdb.MAIN_DB, limit=limit)
+    except Exception:  # noqa: BLE001
+        rows = []
+    out = []
+    for r in rows:
+        try:
+            v = lw._winner_view(r)
+        except Exception:  # noqa: BLE001
+            v = {"id": r.get("id"), "name": r.get("name") or r.get("company") or "",
+                 "company": r.get("company") or "", "domain": r.get("domain") or "",
+                 "root_domain": r.get("root_domain") or "", "location": r.get("location") or "",
+                 "f_what": r.get("f_what") or "", "suppliers": r.get("suppliers") or ""}
+        v["source"] = "main"
+        out.append(v)
+    return out
+
+
+def _shadow_winners(con, limit=6):
+    if "candidates" not in _tables(con):
+        return []
+    try:
+        rows = _dict_rows(
+            con,
+            "SELECT * FROM candidates WHERE COALESCE(status,'') NOT IN ('rejected','parked_qdd') "
+            "AND COALESCE(bucket,'')='terminal' AND ("
+            "(COALESCE(verified_email,'')<>'' AND LOWER(COALESCE(verify_status,'')) IN ('valid','safe','role_account')) "
+            "OR COALESCE(delivered_on,'')<>'' OR COALESCE(sent_on,'')<>'') "
+            "ORDER BY COALESCE(score,0) DESC, id DESC LIMIT ?", (int(limit),))
+    except sqlite3.Error:
+        rows = []
+    out = []
+    for r in rows:
+        try:
+            v = lw._winner_view(r)
+        except Exception:  # noqa: BLE001
+            v = {"id": r.get("id"), "name": r.get("name") or r.get("company") or "",
+                 "company": r.get("company") or "", "domain": r.get("domain") or "",
+                 "root_domain": r.get("root_domain") or "", "location": r.get("location") or "",
+                 "f_what": r.get("f_what") or "", "suppliers": r.get("suppliers") or ""}
+        v["source"] = "shadow"
+        out.append(v)
+    return out
+
+
+def _main_feedback(main_db_path):
+    try:
+        rows = sdb.read_feedback_node_attribution(main_db_path or sdb.MAIN_DB)
+    except Exception:  # noqa: BLE001
+        rows = []
+    return rows[-12:]
+
+
+def _main_zero_output_nodes(main_db_path):
+    out = set(lw.ZERO_OUTPUT_NODES)
+    con = _main_ro_conn(main_db_path)
+    try:
+        tabs = _tables(con)
+        if "query_queue" in tabs and "candidates" in tabs:
+            done = {str(r[0] or "").strip() for r in con.execute(
+                "SELECT DISTINCT COALESCE(tree_node_id,'') FROM query_queue "
+                "WHERE status='done' AND COALESCE(tree_node_id,'')<>''").fetchall()}
+            live = {str(r[0] or "").strip() for r in con.execute(
+                "SELECT DISTINCT COALESCE(tree_node_id,'') FROM candidates "
+                "WHERE COALESCE(status,'') NOT IN ('rejected','parked_qdd') "
+                "AND COALESCE(tree_node_id,'')<>''").fetchall()}
+            out |= {x for x in done if x and x not in live}
+    except sqlite3.Error:
+        pass
+    finally:
+        con.close()
+    return sorted(out)
+
+
+def _shadow_avoid(con, main_db_path):
+    pruned = []
+    stopped = []
+    tabs = _tables(con)
+    if "tree_nodes" in tabs:
+        for r in _dict_rows(con, "SELECT id, trunk, label, hypothesis, parent_id FROM tree_nodes "
+                                  "WHERE status='pruned' ORDER BY id"):
+            pruned.append({"id": r.get("id") or "", "trunk": r.get("trunk") or "",
+                           "label": r.get("label") or "", "hypothesis": r.get("hypothesis") or ""})
+    if "living_water_batches" in tabs:
+        qq_cols = _cols(con, "query_queue") if "query_queue" in tabs else set()
+        for b in _dict_rows(con, "SELECT * FROM living_water_batches WHERE status='stopped' "
+                                 "ORDER BY id DESC LIMIT 20"):
+            qs = []
+            if "batch_id" in qq_cols:
+                qs = [str(r.get("query") or "") for r in _dict_rows(
+                    con, "SELECT query FROM query_queue WHERE batch_id=? ORDER BY id", (b["id"],))]
+            stopped.append({"code": b.get("code") or "", "mode": b.get("mode") or "",
+                            "target_tree_node_id": b.get("target_tree_node_id") or "",
+                            "parent_tree_node_id": b.get("parent_tree_node_id") or "",
+                            "hypothesis": b.get("hypothesis") or "",
+                            "decision_note": b.get("decision_note") or "", "queries": qs})
+    main_zero = _main_zero_output_nodes(main_db_path)
+    return {"stopped_batches": stopped, "shadow_pruned_nodes": pruned,
+            "main_zero_output_nodes": main_zero,
+            "zero_output_nodes_must_avoid": sorted(set(main_zero) | set(lw.ZERO_OUTPUT_NODES))}
+
+
+def _active_sandbox_count(con, exclude_batch_id=None):
+    if "living_water_batches" not in _tables(con):
+        return 0
+    sql = ("SELECT COUNT(*) FROM living_water_batches WHERE mode IN ('new_branch','new_tree','sandbox') "
+           "AND status IN ('approved','running')")
+    args = []
+    if exclude_batch_id is not None:
+        sql += " AND id<>?"
+        args.append(int(exclude_batch_id))
+    return int(con.execute(sql, args).fetchone()[0] or 0)
+
+
+# ─────────────────────────── 提议上下文 / Prompt / 生成 ───────────────────────────
+def _resolve_new_tree_params(template=None, trunk=None, branch_slug=None, trunk_label=None,
+                             branch_label=None, label=None):
+    key = str(template or "").strip().lower()
+    tmpl = None
+    if key:
+        tmpl = NEW_TREE_TEMPLATES.get(key)
+        if not tmpl:
+            raise ShadowTreeError("未知模板：%s（可选 %s）" % (template, " / ".join(NEW_TREE_TEMPLATES)),
+                                  400, "bad_template")
+    tslug = _validate_slug(trunk or (tmpl or {}).get("slug"), "trunk")
+    bslug = _validate_slug(branch_slug or (tmpl or {}).get("branch_slug"), "branch_slug")
+    tlabel = _clean_text(trunk_label or (tmpl or {}).get("label") or label or tslug, 200)
+    blabel = _clean_text(branch_label or (tmpl or {}).get("branch_label") or bslug, 200)
+    return tslug, tlabel, bslug, blabel, tmpl
+
+
+def prepare_propose(con, mode, target_tree_node_id=None, parent_tree_node_id=None,
+                    trunk=None, branch_slug=None, label=None, branch_label=None,
+                    trunk_label=None, template=None, bucket_hint="terminal",
+                    trigger_type=None, hypothesis="", seed_candidate_ids=None,
+                    count=None, instruction="", today=None, main_db_path=None):
+    """校验三模式并准备跨库上下文（只读主库 + 影子库）；供 API 在调 LLM 前关闭 DB。"""
+    mode = str(mode or "").strip().lower()
+    if mode not in MODES:
+        raise ShadowTreeError("mode 只允许 fission / new_branch / new_tree", 400, "bad_mode")
+    bucket_hint = str(bucket_hint or "terminal").strip().lower()
+    if bucket_hint not in ("terminal", "channel"):
+        raise ShadowTreeError("bucket_hint 只允许 terminal / channel", 400, "bad_bucket")
+    try:
+        want = int(count) if count not in (None, "") else (6 if mode != "fission" else 4)
+    except (TypeError, ValueError):
+        raise ShadowTreeError("count 必须是 1–6 的整数", 400, "bad_count")
+    want = max(MIN_BATCH_WORDS, min(MAX_BATCH_WORDS, want))
+    trig = str(trigger_type or "").strip().lower()
+    if not trig:
+        trig = {"fission": "winner_fission", "new_branch": "manual_new_branch",
+                "new_tree": "manual_new_tree"}[mode]
+    if trig not in TRIGGER_TYPES:
+        raise ShadowTreeError("trigger_type 只允许 %s" % " / ".join(TRIGGER_TYPES), 400, "bad_trigger")
+    if mode in ACTIVE_SANDBOX_MODES and _active_sandbox_count(con) >= MAX_ACTIVE_SANDBOX:
+        raise ShadowTreeError(
+            "并行活跃沙盒已达上限（%d 个）；请先转正或止损现有沙盒" % MAX_ACTIVE_SANDBOX,
+            409, "sandbox_limit")
+
+    target = str(target_tree_node_id or "").strip()
+    parent = str(parent_tree_node_id or "").strip()
+    trunk_slug = str(trunk or "").strip()
+    bslug = str(branch_slug or "").strip()
+    tlabel, blabel = "", ""
+    tmpl = None
+    if mode == "fission":
+        if not target:
+            raise ShadowTreeError("fission 必须指定 target_tree_node_id", 400, "missing_target")
+        row = _get_node(con, target)
+        if row.get("status") == "pruned":
+            raise ShadowTreeError("目标节点已剪枝，不可裂变：%s" % target, 409, "node_pruned")
+        parent = parent or target
+        trunk_slug = row.get("trunk") or (target.split("/", 1)[0] if "/" in target else target)
+        bslug = target.split("/", 1)[1] if "/" in target else target
+        tlabel = row.get("label") or trunk_slug
+        blabel = row.get("label") or bslug
+    elif mode == "new_branch":
+        if target and "/" in target:
+            tpart, bpart = target.split("/", 1)
+            trunk_slug = trunk_slug or tpart
+            bslug = bslug or bpart
+        if not bslug and target and "/" not in target:
+            bslug = target
+        if not trunk_slug:
+            trunk_slug = parent if parent and "/" not in parent else ""
+        if not trunk_slug or not bslug:
+            raise ShadowTreeError("new_branch 必须提供已有树干 trunk 与语义 branch_slug", 400, "missing_branch")
+        trunk_slug = _validate_slug(trunk_slug, "trunk")
+        bslug = _validate_slug(bslug, "branch_slug")
+        trunk_row = _get_node(con, trunk_slug, required=False)
+        if not trunk_row or trunk_row.get("level") != "trunk":
+            raise ShadowTreeError("树干不存在：%s" % trunk_slug, 404, "trunk_not_found")
+        target = "%s/%s" % (trunk_slug, bslug)
+        if _get_node(con, target, required=False):
+            raise ShadowTreeError("分支节点已存在：%s" % target, 409, "node_exists")
+        parent = parent or trunk_slug
+        blabel = _clean_text(branch_label or label or bslug, 200)
+        tlabel = trunk_row.get("label") or trunk_slug
+    else:  # new_tree
+        trunk_slug, tlabel, bslug, blabel, tmpl = _resolve_new_tree_params(
+            template=template, trunk=trunk or trunk_slug, branch_slug=branch_slug or bslug,
+            trunk_label=trunk_label or label, branch_label=branch_label, label=label)
+        if _get_node(con, trunk_slug, required=False):
+            raise ShadowTreeError("树干已存在：%s" % trunk_slug, 409, "trunk_exists")
+        target = "%s/%s" % (trunk_slug, bslug)
+        if _get_node(con, target, required=False):
+            raise ShadowTreeError("分支节点已存在：%s" % target, 409, "node_exists")
+        parent = parent or trunk_slug
+
+    hy = _clean_text(hypothesis or (tmpl or {}).get("hypothesis") or "", 2000)
+    instruction = _clean_text(instruction, 1000)
+    seeds = lw._as_int_list(seed_candidate_ids)
+    main_winners = _main_winners(main_db_path, limit=6)
+    shadow_winners = _shadow_winners(con, limit=6)
+    feedback = _main_feedback(main_db_path)
+    avoid = _shadow_avoid(con, main_db_path)
+    existing = _merge_queries(_main_existing_queries(main_db_path), _shadow_existing_queries(con))
+    return {
+        "mode": mode,
+        "trigger_type": trig,
+        "target_tree_node_id": target,
+        "parent_tree_node_id": parent,
+        "trunk": trunk_slug,
+        "branch_slug": bslug,
+        "trunk_label": tlabel,
+        "branch_label": blabel,
+        "label": blabel,
+        "bucket_hint": bucket_hint,
+        "hypothesis": hy,
+        "instruction": instruction,
+        "seed_candidate_ids": seeds,
+        "count": want,
+        "code": lw._next_batch_code(con, today=today),
+        "winners": main_winners + shadow_winners,
+        "main_winners": main_winners,
+        "shadow_winners": shadow_winners,
+        "feedback": feedback,
+        "avoid": avoid,
+        "existing_queries": existing,
+        "template": tmpl.copy() if tmpl else None,
+    }
+
+
+def build_prompt(ctx):
+    mode = ctx["mode"]
+    want = ctx["count"]
+    system_prompt = (
+        "你是尖兵外贸获客的 v4.0-Shadow 影子轨活水词生成器。"
+        "只输出严格 JSON 对象：{\"queries\": [\"...\"]}，不要解释、不要 markdown。"
+        "每条 query 是可直接交给 Tavily 的高信噪比商业站查询词；"
+        "禁止与已有 query 重复或高度相似；禁止重走已止损方向、已剪枝节点与 0 产出节点。"
+        "搜索终端整机厂时，不要强行用引号绑死 \"servo motor\" / \"actuator\" 等内部零件词；"
+        "优先使用行业产品词 + 商业实体锚点（manufacturer / OEM / studio / Hersteller / fabricant）。"
+        "禁区红线：不碰飞特 FEETECH 欧洲存量经销商；不主动开发敏感军用无人机业务。"
+    )
+    avoid = ctx.get("avoid") or {}
+    payload = {
+        "mode": mode,
+        "target_tree_node_id": ctx.get("target_tree_node_id") or "",
+        "parent_tree_node_id": ctx.get("parent_tree_node_id") or "",
+        "trunk": ctx.get("trunk") or "",
+        "branch_slug": ctx.get("branch_slug") or "",
+        "trunk_label": ctx.get("trunk_label") or "",
+        "branch_label": ctx.get("branch_label") or "",
+        "bucket_hint": ctx.get("bucket_hint") or "terminal",
+        "hypothesis": ctx.get("hypothesis") or "",
+        "extra_instruction": ctx.get("instruction") or "",
+        "template": ctx.get("template") or None,
+        "max_queries": want,
+        "reference_winners_main": ctx.get("main_winners") or [],
+        "reference_winners_shadow": ctx.get("shadow_winners") or [],
+        "real_feedback_main": ctx.get("feedback") or [],
+        "avoid_stopped_batches": avoid.get("stopped_batches") or [],
+        "shadow_pruned_nodes_must_avoid": avoid.get("shadow_pruned_nodes") or [],
+        "main_zero_output_nodes_must_avoid": avoid.get("main_zero_output_nodes") or [],
+        "zero_output_nodes_must_avoid": avoid.get("zero_output_nodes_must_avoid") or [],
+        "existing_queries_must_not_duplicate": ctx.get("existing_queries") or [],
+        "prohibited_redlines": [
+            "不碰飞特 FEETECH 欧洲存量经销商",
+            "不主动开发敏感军用无人机业务",
+            "不生成博客/新闻/图库/电商平台聚合页",
+            "不强行用引号绑死 servo motor / actuator 等内部零件词",
+        ],
+    }
+    rules = [
+        "最多输出 %d 条 query（硬上限 6，最少 1）；只返回严格 JSON。" % want,
+        "搜索终端整机厂：优先行业产品词 + 商业实体锚点（manufacturer / OEM / studio / Hersteller / fabricant）；"
+        "不要强行用引号绑死 \"servo motor\" / \"actuator\" 等内部零件词。",
+        "禁止重复或高度仿写 existing_queries_must_not_duplicate；必须避开 avoid 列表中的 pruned/stopped/0 产出方向。",
+        "不碰飞特 FEETECH 欧洲存量经销商；不主动开发敏感军用无人机。",
+    ]
+    if mode == "fission":
+        rules += [
+            "这是「老枝/已转正枝裂变」：围绕当前节点 %s 的真实产品线、型号、多语种商业站词横向扩词；" % ctx.get("target_tree_node_id"),
+            "参考 reference_winners_main / reference_winners_shadow 与 real_feedback_main 的真实痛点。",
+        ]
+    elif mode == "new_branch":
+        rules += [
+            "这是「现有树干开语义新枝」：新分支 %s（%s），hypothesis=%s。" % (
+                ctx.get("target_tree_node_id"), ctx.get("branch_label"), ctx.get("hypothesis") or "—"),
+            "围绕该语义分支找客户，不再生成无含义的 lw-YYYYMMDD-NN 临时编号方向。",
+        ]
+    else:
+        rules += [
+            "这是「开辟全新树干 + 首个验证枝」：新树干 %s（%s），首枝 %s（%s）。" % (
+                ctx.get("trunk"), ctx.get("trunk_label"), ctx.get("target_tree_node_id"), ctx.get("branch_label")),
+            "按 template / hypothesis 生成 6 条可用于验证该新树方向的词；参考主库与影子库赢家，但不要照抄老树方向。",
+        ]
+    payload["mode_rules"] = rules
+    user_prompt = "请按下面的上下文生成影子轨候选词，只返回 JSON：\n" + json.dumps(
+        payload, ensure_ascii=False, indent=1)
+    return system_prompt, user_prompt
+
+
+def generate_propose_queries(ctx, llm_fn=None):
+    system_prompt, user_prompt = build_prompt(ctx)
+    fn = llm_fn or llm_client.chat_json
+    data = fn(system_prompt, user_prompt)
+    if not isinstance(data, dict):
+        raise ShadowTreeError("LLM 返回不是 JSON 对象", 502, "llm_bad_json")
+    raw = data.get("queries")
+    if raw is None:
+        raw = data.get("words")
+    if not isinstance(raw, list):
+        raise ShadowTreeError("LLM 返回缺少 queries 数组", 502, "llm_bad_queries")
+    existing_norm = [lw._norm_query(x) for x in (ctx.get("existing_queries") or [])
+                     if lw._norm_query(x)]
+    selected, selected_norm = [], []
+    dropped = 0
+    for item in raw:
+        if isinstance(item, dict):
+            q = item.get("query") or item.get("text") or item.get("q") or ""
+        else:
+            q = item
+        s = lw._strip_wrapping_quotes(q)
+        if not s:
+            continue
+        n = lw._norm_query(s)
+        if not n:
+            continue
+        if any(n == e or lw._queries_similar(n, e) for e in existing_norm):
+            dropped += 1
+            continue
+        if any(n == e or lw._queries_similar(n, e) for e in selected_norm):
+            dropped += 1
+            continue
+        selected.append(s)
+        selected_norm.append(n)
+        if len(selected) >= ctx["count"]:
+            break
+    if not selected:
+        raise ShadowTreeError("跨库去重后没有新的可入库查询词", 409, "no_new_queries")
+    return {"queries": selected, "dropped_duplicates": dropped, "raw_count": len(raw)}
+
+
+# ─────────────────────────── 指标 / 评估（影子库内，不调 daily_card） ───────────────────────────
+def _domain_of(r):
+    d = str(r.get("root_domain") or r.get("domain") or "").strip().lower()
+    return d[4:] if d.startswith("www.") else d
+
+
+def _is_reply_result(result):
+    s = str(result or "")
+    return any(k in s for k in REPLY_KEYWORDS)
+
+
+def _candidate_metrics(con, cand_ids):
+    ids = sorted({int(x) for x in (cand_ids or []) if x is not None})
+    base = {"new_domains": 0, "live_terminal": 0, "live_rate": 0.0, "with_email": 0,
+            "verified_ok": 0, "drafted": 0, "replied": 0, "non_anim_live_terminal": 0,
+            "candidates": 0}
+    if not ids or "candidates" not in _tables(con):
+        return base
+    ph = ",".join("?" * len(ids))
+    rows = _dict_rows(con, "SELECT * FROM candidates WHERE id IN (%s)" % ph, tuple(ids))
+    domains, live_rows = set(), []
+    for r in rows:
+        d = _domain_of(r)
+        if d:
+            domains.add(d)
+        st = str(r.get("status") or "")
+        if st not in ("rejected", "parked_qdd") and str(r.get("bucket") or "").lower() == "terminal":
+            live_rows.append(r)
+    live_domains = {_domain_of(r) for r in live_rows if _domain_of(r)}
+    with_email = sum(1 for r in live_rows
+                     if (r.get("verified_email") or "").strip() or (r.get("emails") or "").strip())
+    verified_ok = sum(1 for r in rows
+                      if (r.get("verified_email") or "").strip()
+                      and str(r.get("verify_status") or "").lower() in ("valid", "safe", "role_account"))
+    drafted_ids = set()
+    if "outreach_drafts" in _tables(con):
+        drafted_ids = {r[0] for r in con.execute(
+            "SELECT DISTINCT candidate_id FROM outreach_drafts WHERE candidate_id IN (%s)" % ph,
+            tuple(ids)).fetchall()}
+    drafted = sum(1 for r in rows
+                  if (r.get("delivered_on") or "").strip() or (r.get("sent_on") or "").strip()
+                  or int(r["id"]) in drafted_ids)
+    replied_ids = set()
+    if "feedback" in _tables(con):
+        for fr in _dict_rows(con, "SELECT candidate_id, result FROM feedback WHERE candidate_id IN (%s)" % ph,
+                             tuple(ids)):
+            if _is_reply_result(fr.get("result")):
+                replied_ids.add(int(fr["candidate_id"]))
+    nd, lt = len(domains), len(live_rows)
+    return {"new_domains": nd, "live_terminal": lt,
+            "live_rate": round(len(live_domains) / float(nd), 4) if nd else 0.0,
+            "with_email": with_email, "verified_ok": verified_ok,
+            "drafted": drafted, "replied": len(replied_ids),
+            "non_anim_live_terminal": lt, "candidates": len(rows)}
+
+
+def _batch_queries(con, batch_id):
+    return lw._batch_queries(con, batch_id)
+
+
+def _event_dicts(con, where="", args=(), limit=None):
+    return lw._event_dicts(con, where=where, args=args, limit=limit)
+
+
+def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", activity_path=None):
+    b = lw._get_batch(con, batch_id)
+    qrows = b.get("queries") or []
+    qids = [q["id"] for q in qrows]
+    cand_by_query = {}
+    if qids and "candidate_nodes" in _tables(con):
+        ph = ",".join("?" * len(qids))
+        for r in _dict_rows(con, "SELECT query_id, candidate_id FROM candidate_nodes WHERE query_id IN (%s)" % ph,
+                            tuple(qids)):
+            if r.get("query_id") is None:
+                continue
+            cand_by_query.setdefault(int(r["query_id"]), set()).add(int(r["candidate_id"]))
+    all_cids = set()
+    for s in cand_by_query.values():
+        all_cids |= s
+    bm = _candidate_metrics(con, all_cids)
+    done_total = sum(1 for q in qrows if (q.get("status") or "") == "done")
+    bm.update({"queries_total": len(qrows), "queries_done": done_total})
+    bcodes = lw._diagnostics(bm, done_total)
+    per_query = []
+    for q in qrows:
+        qm = _candidate_metrics(con, cand_by_query.get(int(q["id"]), set()))
+        qdone = 1 if (q.get("status") or "") == "done" else 0
+        qcodes = lw._diagnostics(qm, qdone)
+        per_query.append({
+            "query_id": q["id"], "query": q.get("query") or "",
+            "tree_node_id": q.get("tree_node_id") or "", "status": q.get("status") or "",
+            "approval_status": q.get("approval_status") or "", "origin": q.get("origin") or "manual",
+            "batch_id": q.get("batch_id"), "found_cnt": int(q.get("found_cnt") or 0),
+            "used_on": q.get("used_on") or "", "metrics": qm,
+            "funnel": lw._funnel_view(qm, 1, qdone), "diagnostics": lw._diag_objs(qcodes),
+            "diagnostic_codes": qcodes,
+        })
+    metrics = {k: bm[k] for k in ("queries_total", "queries_done", "new_domains", "live_terminal",
+                                  "live_rate", "with_email", "verified_ok", "drafted", "replied",
+                                  "non_anim_live_terminal", "candidates")}
+    result = {
+        "batch_id": int(batch_id), "code": b.get("code") or "", "status": b.get("status") or "",
+        "mode": b.get("mode") or "", "target_tree_node_id": b.get("target_tree_node_id") or "",
+        "metrics": metrics, "funnel": lw._funnel_view(bm, len(qrows), done_total),
+        "diagnostic_codes": bcodes, "diagnostics": lw._diag_objs(bcodes),
+        "per_query": per_query, "evaluated_at": _now(),
+    }
+    if write_event:
+        now = result["evaluated_at"]
+        eid = lw._add_event(con, batch_id, b["target_tree_node_id"], "evaluate", None,
+                            {"metrics": metrics, "diagnostic_codes": bcodes,
+                             "queries": [{"query_id": pq["query_id"], "status": pq["status"],
+                                          "metrics": pq["metrics"]} for pq in per_query]},
+                            note=note, actor=actor, created_at=now)
+        con.execute("UPDATE living_water_batches SET evaluated_at=?, updated_at=? WHERE id=?",
+                    (now, now, int(batch_id)))
+        con.commit()
+        _log_activity(activity_path, batch_id, "evaluated", b.get("code") or "",
+                      "评估 %s（diagnostics=%s）" % (b.get("code") or "", ",".join(bcodes) or "无"),
+                      actor=actor)
+        result["event_id"] = eid
+        result["written"] = True
+    else:
+        result["written"] = False
+    return result
+
+
+# ─────────────────────────── 落库 / 审批 / 止损 / 转正 / 转正入谱 ───────────────────────────
+def shadow_save_proposed_batch(con, ctx, generated, actor="system", activity_path=None):
+    queries = [str(q or "").strip()
+               for q in ((generated.get("queries") if isinstance(generated, dict) else generated) or [])
+               if str(q or "").strip()]
+    if not queries:
+        raise ShadowTreeError("没有可落库的查询词", 400, "empty_queries")
+    queries = queries[:MAX_BATCH_WORDS]
+    mode = ctx["mode"]
+    _begin_immediate(con)
+    try:
+        if mode in ACTIVE_SANDBOX_MODES and _active_sandbox_count(con) >= MAX_ACTIVE_SANDBOX:
+            raise ShadowTreeError("并行活跃沙盒已达上限（%d 个）" % MAX_ACTIVE_SANDBOX,
+                                  409, "sandbox_limit")
+        code = ctx.get("code") or lw._next_batch_code(con)
+        if con.execute("SELECT 1 FROM living_water_batches WHERE code=?", (code,)).fetchone():
+            code = lw._next_batch_code(con)
+        target = ctx.get("target_tree_node_id") or ""
+        parent = ctx.get("parent_tree_node_id") or ""
+        created_nodes = []
+        if mode == "new_tree":
+            trunk_slug = ctx.get("trunk") or target.split("/", 1)[0]
+            if _get_node(con, trunk_slug, required=False):
+                raise ShadowTreeError("树干已存在：%s" % trunk_slug, 409, "trunk_exists")
+            if _get_node(con, target, required=False):
+                raise ShadowTreeError("分支节点已存在：%s" % target, 409, "node_exists")
+            trunk = _insert_trunk_tx(con, trunk_slug, ctx.get("trunk_label") or trunk_slug,
+                                     hypothesis=ctx.get("hypothesis") or "", origin="user",
+                                     status="sandbox", weight=1.0)
+            branch = _insert_branch_tx(con, trunk_slug, ctx.get("branch_slug") or target.split("/", 1)[-1],
+                                       ctx.get("branch_label") or ctx.get("label") or target.split("/", 1)[-1],
+                                       parent_id=trunk_slug, hypothesis=ctx.get("hypothesis") or "",
+                                       origin="user", status="sandbox", weight=1.0)
+            created_nodes = [trunk["id"], branch["id"]]
+            target, parent = branch["id"], trunk_slug
+        elif mode == "new_branch":
+            trunk_slug = ctx.get("trunk") or (target.split("/", 1)[0] if "/" in target else parent)
+            if not target:
+                target = "%s/%s" % (trunk_slug, ctx.get("branch_slug") or "")
+            branch = _insert_branch_tx(con, trunk_slug, ctx.get("branch_slug") or target.split("/", 1)[-1],
+                                       ctx.get("branch_label") or ctx.get("label") or target.split("/", 1)[-1],
+                                       parent_id=ctx.get("parent_tree_node_id") or trunk_slug,
+                                       hypothesis=ctx.get("hypothesis") or "", origin="user",
+                                       status="sandbox", weight=1.0)
+            created_nodes = [branch["id"]]
+            target, parent = branch["id"], ctx.get("parent_tree_node_id") or trunk_slug
+        else:
+            if not target:
+                raise ShadowTreeError("fission 必须指定 target_tree_node_id", 400, "missing_target")
+            row = _get_node(con, target)
+            if row.get("status") == "pruned":
+                raise ShadowTreeError("目标节点已剪枝，不可裂变：%s" % target, 409, "node_pruned")
+        if not target:
+            raise ShadowTreeError("缺少 target_tree_node_id", 400, "missing_target")
+        origin = QUERY_ORIGINS.get(mode, "shadow")
+        now = _now()
+        cur = con.execute(
+            "INSERT INTO living_water_batches (code, trigger_type, mode, target_tree_node_id, "
+            "parent_tree_node_id, bucket_hint, seed_candidate_ids, hypothesis, status, decision_note, "
+            "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'proposed','',?,?)",
+            (code, ctx.get("trigger_type") or "manual_new_branch", mode, target,
+             parent or "", ctx.get("bucket_hint") or "terminal",
+             json.dumps(ctx.get("seed_candidate_ids") or [], ensure_ascii=False),
+             ctx.get("hypothesis") or "", now, now))
+        batch_id = int(cur.lastrowid)
+        ids, skipped = [], 0
+        for q in queries:
+            try:
+                c2 = con.execute(
+                    "INSERT INTO query_queue (tree_node_id, bucket_hint, query, status, batch_id, origin, approval_status) "
+                    "VALUES (?,?,?,'pending',?,?, 'pending_approval')",
+                    (target, ctx.get("bucket_hint") or "terminal", q, batch_id, origin))
+                ids.append(int(c2.lastrowid))
+            except sqlite3.IntegrityError:
+                skipped += 1
+        if not ids:
+            raise ShadowTreeError("去重后没有新的可入库查询词", 409, "no_new_queries")
+        lw._add_event(con, batch_id, target, "propose", None,
+                      {"query_ids": ids, "queries": queries, "count": len(ids),
+                       "seed_candidate_ids": ctx.get("seed_candidate_ids") or [],
+                       "mode": mode, "trigger_type": ctx.get("trigger_type") or "",
+                       "trunk": ctx.get("trunk") or "", "branch_slug": ctx.get("branch_slug") or "",
+                       "tree_nodes_created": created_nodes},
+                      note=ctx.get("hypothesis") or "", actor=actor, created_at=now)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, batch_id, "proposed", code,
+                  "提议 %s（%s · %d 词）" % (code, mode, len(ids)), actor=actor)
+    batch = lw._get_batch(con, batch_id)
+    batch["queries"] = _batch_queries(con, batch_id)
+    return {"batch": batch, "queries": batch["queries"], "skipped_duplicates": skipped,
+            "dropped_duplicates": int((generated or {}).get("dropped_duplicates", 0))
+            if isinstance(generated, dict) else 0,
+            "tree_nodes_created": created_nodes}
+
+
+def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=None):
+    _begin_immediate(con)
+    try:
+        b = lw._get_batch(con, batch_id)
+        if b["status"] != "proposed":
+            raise ShadowTreeError("仅 proposed 批次可审批（当前 %s）" % b["status"], 409, "bad_status")
+        if b["mode"] in ACTIVE_SANDBOX_MODES and _active_sandbox_count(con, exclude_batch_id=batch_id) >= MAX_ACTIVE_SANDBOX:
+            raise ShadowTreeError("并行活跃沙盒已达上限（%d 个）" % MAX_ACTIVE_SANDBOX,
+                                  409, "sandbox_limit")
+        now = _now()
+        cur = con.execute(
+            "UPDATE query_queue SET approval_status='approved' WHERE batch_id=? AND approval_status='pending_approval'",
+            (int(batch_id),))
+        n = int(cur.rowcount or 0)
+        con.execute("UPDATE living_water_batches SET status='approved', approved_at=?, decision_note=?, updated_at=? WHERE id=?",
+                    (now, str(note or ""), now, int(batch_id)))
+        lw._add_event(con, batch_id, b["target_tree_node_id"], "approve", None,
+                      {"approved_queries": n, "query_ids": [q["id"] for q in b.get("queries") or []]},
+                      note=note, actor=actor, created_at=now)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, batch_id, "approved", b.get("code") or "",
+                  "批准 %s（%d 词）" % (b.get("code") or "", n), actor=actor)
+    out = lw._get_batch(con, batch_id)
+    out["approved_queries"] = n
+    out["queries"] = _batch_queries(con, batch_id)
+    return out
+
+
+def shadow_stop_batch(con, batch_id, note="", prune_node=False, actor="user", activity_path=None):
+    _begin_immediate(con)
+    try:
+        b = lw._get_batch(con, batch_id)
+        if b["status"] == "promoted":
+            raise ShadowTreeError("已转正批次不可止损", 409, "bad_status")
+        skipped = 0
+        pruned = None
+        if b["status"] != "stopped":
+            now = _now()
+            cur = con.execute(
+                "UPDATE query_queue SET status='skipped', approval_status='rejected' "
+                "WHERE batch_id=? AND status='pending'", (int(batch_id),))
+            skipped = int(cur.rowcount or 0)
+            con.execute("UPDATE query_queue SET approval_status='rejected' "
+                        "WHERE batch_id=? AND approval_status='pending_approval'", (int(batch_id),))
+            con.execute("UPDATE living_water_batches SET status='stopped', decision_note=?, updated_at=? WHERE id=?",
+                        (str(note or ""), now, int(batch_id)))
+            lw._add_event(con, batch_id, b["target_tree_node_id"], "stop", None,
+                          {"skipped_queries": skipped, "note": str(note or ""),
+                           "prune_node": bool(prune_node)},
+                          note=note, actor=actor, created_at=now)
+            if prune_node:
+                target = b.get("target_tree_node_id") or ""
+                if target and _get_node(con, target, required=False):
+                    pruned = _prune_node_tx(con, target, reason=note or "batch stopped")
+            con.commit()
+        elif prune_node:
+            target = b.get("target_tree_node_id") or ""
+            if target and _get_node(con, target, required=False):
+                pruned = _prune_node_tx(con, target, reason=note or "batch stopped")
+                con.commit()
+        out = lw._get_batch(con, batch_id)
+        out["queries"] = _batch_queries(con, batch_id)
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, batch_id, "stopped", b.get("code") or "",
+                  "止损 %s（跳过 %d 条未跑词%s）" % (
+                      b.get("code") or "", skipped,
+                      "，剪枝 %s" % pruned.get("id") if pruned else ""), actor=actor)
+    out["skipped_queries"] = skipped
+    out["pruned_node"] = pruned
+    return out
+
+def shadow_promote_batch(con, batch_id, note="", actor="user", activity_path=None):
+    _begin_immediate(con)
+    try:
+        b = lw._get_batch(con, batch_id)
+        if b["status"] not in ("approved", "running", "evaluated"):
+            if b["status"] == "stopped":
+                raise ShadowTreeError("已止损批次不可转正", 409, "bad_status")
+            raise ShadowTreeError("仅 approved / running / evaluated 批次可转正（当前 %s）" % b["status"],
+                                  409, "bad_status")
+        ev = evaluate_batch(con, batch_id, write_event=False)
+        now = _now()
+        con.execute("UPDATE living_water_batches SET status='promoted', decision_note=?, updated_at=? WHERE id=?",
+                    (str(note or ""), now, int(batch_id)))
+        node, trunk_promoted, trunk = _promote_node_tx(con, b["target_tree_node_id"], note=note)
+        lw._add_event(con, batch_id, b["target_tree_node_id"], "promote", None,
+                      {"metrics": ev.get("metrics"), "diagnostic_codes": ev.get("diagnostic_codes"),
+                       "promoted_node": node.get("id"), "node_status": node.get("status"),
+                       "trunk_promoted": bool(trunk_promoted)},
+                      note=note, actor=actor, created_at=now)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    _log_activity(activity_path, batch_id, "promoted", b.get("code") or "",
+                  "转正 %s（节点 %s）" % (b.get("code") or "", node.get("id")), actor=actor)
+    out = lw._get_batch(con, batch_id)
+    out["queries"] = _batch_queries(con, batch_id)
+    out["evaluation"] = evaluate_batch(con, batch_id, write_event=False)
+    out["promoted_node"] = node
+    out["trunk_promoted"] = bool(trunk_promoted)
+    out["trunk"] = trunk
+    return out
+
+
+def edit_query(con, qid, new_query, note="", actor="user", activity_path=None):
+    return lw.edit_query(con, qid, new_query, note=note, actor=actor,
+                         activity_path=activity_path or SHADOW_ACTIVITY_FILE)
+
+
+def delete_query(con, qid, note="", actor="user", activity_path=None):
+    return lw.delete_query(con, qid, note=note, actor=actor,
+                           activity_path=activity_path or SHADOW_ACTIVITY_FILE)
+
+
+def list_batches(con, status=None, tree_node_id=None):
+    if "living_water_batches" not in _tables(con):
+        return []
+    where, args = [], []
+    if status:
+        where.append("status=?")
+        args.append(str(status))
+    if tree_node_id:
+        where.append("(target_tree_node_id=? OR parent_tree_node_id=?)")
+        args += [str(tree_node_id), str(tree_node_id)]
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    rows = _dict_rows(con, "SELECT * FROM living_water_batches" + clause + " ORDER BY id DESC", tuple(args))
+    out = []
+    for row in rows:
+        b = lw._batch_dict(con, row)
+        b["evaluation"] = evaluate_batch(con, b["id"], write_event=False)
+        b["queries"] = b["evaluation"]["per_query"]
+        out.append(b)
+    return out
+
+
+def get_batch_detail(con, batch_id):
+    b = lw._get_batch(con, batch_id)
+    ev = evaluate_batch(con, batch_id, write_event=False)
+    events = _event_dicts(con, "WHERE batch_id=?", (int(batch_id),))
+    return {"batch": {k: b[k] for k in b if k != "queries"},
+            "queries": ev["per_query"], "evaluation": ev, "events": events,
+            "reference_candidates": []}
+
+
+# ─────────────────────────── 动态森林视图 ───────────────────────────
+def _read_main_baseline(main_db_path):
+    con = _main_ro_conn(main_db_path)
+    out = {}
+    try:
+        tabs = _tables(con)
+        if "candidates" in tabs:
+            for r in con.execute(
+                    "SELECT COALESCE(tree_node_id,'') AS tid, COUNT(*) AS total, "
+                    "SUM(CASE WHEN COALESCE(delivered_on,'')<>'' THEN 1 ELSE 0 END) AS delivered, "
+                    "SUM(CASE WHEN COALESCE(sent_on,'')<>'' THEN 1 ELSE 0 END) AS sent "
+                    "FROM candidates WHERE COALESCE(tree_node_id,'')<>'' GROUP BY 1").fetchall():
+                d = dict(r)
+                out[d["tid"]] = {"total": int(d.get("total") or 0),
+                                 "delivered": int(d.get("delivered") or 0),
+                                 "sent": int(d.get("sent") or 0), "replied": 0}
+    except sqlite3.Error:
+        pass
+    finally:
+        con.close()
+    try:
+        for r in sdb.read_feedback_node_attribution(main_db_path or sdb.MAIN_DB):
+            tid = str(r.get("tree_node_id") or "").strip()
+            if tid and _is_reply_result(r.get("result")):
+                rec = out.setdefault(tid, {"total": 0, "delivered": 0, "sent": 0, "replied": 0})
+                rec["replied"] = int(rec.get("replied") or 0) + 1
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _health_score(node, m, q_total):
+    if node.get("status") == "pruned":
+        return 0.0, 0.1
+    if not q_total and not m.get("candidates"):
+        return 0.0, float(node.get("weight") or 1.0)
+    live = int(m.get("live_terminal") or 0)
+    live_rate = float(m.get("live_rate") or 0.0)
+    email_rate = (float(m.get("with_email") or 0) / live) if live else 0.0
+    verify_rate = (float(m.get("verified_ok") or 0) / live) if live else 0.0
+    outcome_rate = (float((m.get("drafted") or 0) + (m.get("replied") or 0)) / live) if live else 0.0
+    score = 100.0 * (0.40 * min(1.0, max(0.0, live_rate))
+                     + 0.25 * min(1.0, max(0.0, email_rate))
+                     + 0.15 * min(1.0, max(0.0, verify_rate))
+                     + 0.20 * min(1.0, max(0.0, outcome_rate)))
+    if node.get("status") == "stopped":
+        score = min(score, 20.0)
+    score = round(score, 1)
+    if score >= 75:
+        sug = 1.5
+    elif score >= 50:
+        sug = 1.2
+    elif score >= 25:
+        sug = 0.8
+    elif score > 0:
+        sug = 0.5
+    else:
+        sug = 0.4
+    if node.get("status") == "stopped":
+        sug = 0.5
+    sug = round(max(0.1, min(3.0, sug)), 2)
+    return score, sug
+
+
+def build_forest(shadow_con, main_db_path=None):
+    main_db_path = main_db_path or sdb.MAIN_DB
+    baseline = _read_main_baseline(main_db_path)
+    templates = [dict({"key": k}, **v) for k, v in NEW_TREE_TEMPLATES.items()]
+    tabs = _tables(shadow_con)
+    if "tree_nodes" not in tabs:
+        return {"generated_at": _now(), "trunk_count": 0, "trunks": [], "nodes": [],
+                "templates": templates, "template_keys": sorted(NEW_TREE_TEMPLATES),
+                "main_baseline": baseline, "propose_modes": list(MODES)}
+    nodes_raw = [_node_dict(r) for r in _dict_rows(
+        shadow_con, "SELECT * FROM tree_nodes ORDER BY CASE level WHEN 'trunk' THEN 0 ELSE 1 END, id")]
+    q_rows = _dict_rows(
+        shadow_con,
+        "SELECT id, COALESCE(tree_node_id,'') AS tid, COALESCE(batch_id,0) AS batch_id, "
+        "COALESCE(status,'') AS status, COALESCE(approval_status,'approved') AS approval_status "
+        "FROM query_queue ORDER BY id") if "query_queue" in tabs else []
+    qids_by_tid = {}
+    for q in q_rows:
+        qids_by_tid.setdefault(q.get("tid") or "", []).append(q)
+    cand_by_query = {}
+    if "candidate_nodes" in tabs:
+        for r in _dict_rows(shadow_con, "SELECT query_id, candidate_id FROM candidate_nodes"):
+            if r.get("query_id") is not None:
+                cand_by_query.setdefault(int(r["query_id"]), set()).add(int(r["candidate_id"]))
+    cand_by_tid = {}
+    if "candidates" in tabs:
+        for r in _dict_rows(shadow_con, "SELECT id, COALESCE(tree_node_id,'') AS tid FROM candidates "
+                                        "WHERE COALESCE(tree_node_id,'')<>''"):
+            cand_by_tid.setdefault(r.get("tid") or "", set()).add(int(r["id"]))
+    batches = _dict_rows(shadow_con, "SELECT id, code, mode, status, target_tree_node_id, parent_tree_node_id, "
+                                     "hypothesis, decision_note FROM living_water_batches ORDER BY id") \
+        if "living_water_batches" in tabs else []
+
+    views = {}
+    for n in nodes_raw:
+        nid = n.get("id") or ""
+        qs = qids_by_tid.get(nid, [])
+        q_total = len(qs)
+        q_done = sum(1 for q in qs if (q.get("status") or "") == "done")
+        q_pending = sum(1 for q in qs if (q.get("status") or "") == "pending")
+        cids = set(cand_by_tid.get(nid, set()))
+        for q in qs:
+            cids |= cand_by_query.get(int(q["id"]), set())
+        m = _candidate_metrics(shadow_con, cids)
+        m.update({"queries_total": q_total, "queries_done": q_done})
+        health, sug = _health_score(n, m, q_total)
+        nb = [b for b in batches if nid in (b.get("target_tree_node_id"), b.get("parent_tree_node_id"))]
+        v = dict(n)
+        v.update({
+            "node_id": nid,
+            "metrics": m,
+            "funnel": lw._funnel_view(m, q_total, q_done),
+            "queries_total": q_total, "queries_done": q_done, "pending_queries": q_pending,
+            "batch_count": len(nb),
+            "batches": [{"id": b.get("id"), "code": b.get("code") or "", "mode": b.get("mode") or "",
+                         "status": b.get("status") or ""} for b in nb],
+            "health_score": health, "suggested_weight": sug,
+            "weight_suggestion": sug,
+            "weight_delta": round(sug - float(v.get("weight") or 1.0), 2),
+            "main_baseline": baseline.get(nid) or {"total": 0, "delivered": 0, "sent": 0, "replied": 0},
+        })
+        views[nid] = v
+
+    trunk_rows = [n for n in nodes_raw if n.get("level") == "trunk"]
+    trunk_ids = {n["id"] for n in trunk_rows}
+    # 孤儿分支归到按 trunk 名动态生成的合成树干，保证不丢节点
+    groups = {}
+    for n in nodes_raw:
+        if n.get("level") == "trunk":
+            continue
+        groups.setdefault(n.get("trunk") or (n.get("parent_id") or "orphan"), []).append(n)
+    trunk_views = []
+    seen_trunks = set()
+    for t in trunk_rows:
+        tid = t["id"]
+        seen_trunks.add(tid)
+        branches = [views[x["id"]] for x in groups.get(tid, [])]
+        trunk_views.append(_forest_trunk(views[tid], branches, synthetic=False))
+    for tid, group in sorted(groups.items()):
+        if tid in seen_trunks:
+            continue
+        branches = [views[x["id"]] for x in group]
+        synth = dict(views.get(tid) or {"id": tid, "trunk": tid, "parent_id": None, "level": "trunk",
+                                        "label": tid, "status": "active", "origin": "derived",
+                                        "hypothesis": "", "weight": 1.0, "created_at": "", "updated_at": "",
+                                        "metrics": _candidate_metrics(shadow_con, [])})
+        trunk_views.append(_forest_trunk(synth, branches, synthetic=True))
+    return {"generated_at": _now(), "trunk_count": len(trunk_views), "trunks": trunk_views,
+            "nodes": list(views.values()), "templates": templates,
+            "template_keys": sorted(NEW_TREE_TEMPLATES), "main_baseline": baseline,
+            "propose_modes": list(MODES)}
+
+
+def _forest_trunk(trunk_view, branches, synthetic=False):
+    stat_keys = ("queries_total", "queries_done", "new_domains", "live_terminal",
+                 "with_email", "verified_ok", "drafted", "replied", "candidates")
+    stats = {k: sum(int((b.get("metrics") or {}).get(k) or 0) for b in branches) for k in stat_keys}
+    stats["pending_queries"] = sum(int(b.get("pending_queries") or 0) for b in branches)
+    stats["main_baseline"] = {
+        "delivered": sum(int((b.get("main_baseline") or {}).get("delivered") or 0) for b in branches),
+        "sent": sum(int((b.get("main_baseline") or {}).get("sent") or 0) for b in branches),
+        "replied": sum(int((b.get("main_baseline") or {}).get("replied") or 0) for b in branches),
+    }
+    tv = dict(trunk_view)
+    tv.update({"synthetic": bool(synthetic), "branches": branches, "leaves": branches,
+               "node_count": len(branches), "stats": stats})
+    return tv

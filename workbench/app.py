@@ -44,6 +44,8 @@ import reply_sync_cron        # noqa: E402
 import touch2                 # noqa: E402
 from workbench import activity as wb_activity   # noqa: E402
 from workbench import mailbox                   # noqa: E402
+from workbench import shadow_db                 # noqa: E402
+from workbench import shadow_trees              # noqa: E402
 from workbench.db import (                      # noqa: E402
     backup_db, feedback_attribution, file_lock, get_conn, migrate_reply_sync, migrate_touch2,
 )
@@ -57,6 +59,8 @@ SOURCES_FILE = ROOT / "tools" / "sources.json"
 REPORT_DIR = ROOT / "04-报告"
 BALANCE_CSV = OUT_DIR / "balance_log.csv"
 ACTIVITY_FILE = OUT_DIR / "_activity.jsonl"
+SHADOW_DB = OUT_DIR / "shadow_leads.db"
+SHADOW_ACTIVITY_FILE = OUT_DIR / "_shadow_activity.jsonl"
 ENV_FILE = ROOT / ".env"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_INDEX = STATIC_DIR / "index.html"
@@ -2860,6 +2864,356 @@ def api_lw_evaluate(batch_id: int, payload: dict = Body(default={})):
                                              activity_path=ACTIVITY_FILE)
         except living_water.LivingWaterError as e:
             raise _lw_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "evaluation": ev, "schedule_note": SCHEDULE_NOTE}
+
+
+# ─────────────────────────── v4.0-Shadow Phase 2（动态森林 + 影子活水） ───────────────────────────
+def _shadow_http_err(e):
+    code = int(getattr(e, "status_code", 400) or 400)
+    return HTTPException(code, detail=str(e))
+
+
+def _ensure_shadow_db():
+    """影子路由统一入口：幂等初始化独立影子库；主库只读。"""
+    try:
+        return shadow_db.init_shadow_db(db_path=SHADOW_DB, main_db_path=DB, sources_path=SOURCES_FILE)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, detail="影子库初始化失败：%s" % e)
+
+
+def _shadow_conn():
+    return get_conn(SHADOW_DB)
+
+
+def _shadow_payload_dict(payload):
+    if payload is None:
+        return {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    return payload
+
+
+@app.get("/api/shadow/forest")
+def api_shadow_forest():
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        return shadow_trees.build_forest(con, main_db_path=DB)
+    finally:
+        con.close()
+
+
+@app.post("/api/shadow/trees")
+def api_shadow_create_tree(payload: dict = Body(...)):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            tmpl = payload.get("template")
+            branch_marker = (payload.get("branch_slug") or payload.get("branch")
+                             or payload.get("new_branch") or payload.get("parent_id"))
+            level = str(payload.get("level") or payload.get("type") or "").strip().lower()
+            node_ref = str(payload.get("node_id") or payload.get("id") or "").strip()
+            if tmpl and not branch_marker and level not in ("branch", "leaf") and "/" not in node_ref:
+                res = shadow_trees.create_tree_template(
+                    con, tmpl, activity_path=SHADOW_ACTIVITY_FILE, actor="user")
+                return {"ok": True, "trunk": res["trunk"], "branch": res["branch"],
+                        "nodes": [res["trunk"], res["branch"]]}
+            is_branch = bool(branch_marker) or level in ("branch", "leaf") or "/" in node_ref
+            if is_branch:
+                trunk = str(payload.get("trunk") or payload.get("trunk_slug") or "").strip()
+                bslug = str(payload.get("branch_slug") or payload.get("branch")
+                            or payload.get("new_branch") or "").strip()
+                parent_id = payload.get("parent_id")
+                if node_ref and "/" in node_ref:
+                    tpart, bpart = node_ref.split("/", 1)
+                    trunk = trunk or tpart
+                    bslug = bslug or bpart
+                if not trunk and parent_id and "/" in str(parent_id):
+                    trunk = str(parent_id).split("/", 1)[0]
+                label = str(payload.get("label") or payload.get("name") or bslug).strip()
+                node = shadow_trees.create_branch(
+                    con, trunk, bslug, label, parent_id=parent_id,
+                    hypothesis=str(payload.get("hypothesis") or ""),
+                    origin=str(payload.get("origin") or "user"),
+                    status=str(payload.get("status") or "sandbox"),
+                    activity_path=SHADOW_ACTIVITY_FILE, actor="user")
+                return {"ok": True, "node": node, "branch": node}
+            slug = str(payload.get("slug") or payload.get("trunk_slug") or payload.get("trunk")
+                       or payload.get("id") or payload.get("name") or "").strip()
+            label = str(payload.get("label") or payload.get("name") or slug).strip()
+            node = shadow_trees.create_trunk(
+                con, slug, label, hypothesis=str(payload.get("hypothesis") or ""),
+                origin=str(payload.get("origin") or "user"),
+                activity_path=SHADOW_ACTIVITY_FILE, actor="user")
+            return {"ok": True, "node": node, "trunk": node}
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+
+
+@app.post("/api/shadow/trees/{node_id:path}/promote")
+def api_shadow_promote_node(node_id: str, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            node = shadow_trees.promote_node(
+                con, node_id, note=str(payload.get("note") or ""),
+                activity_path=SHADOW_ACTIVITY_FILE, actor="user")
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "node": node}
+
+
+@app.post("/api/shadow/trees/{node_id:path}/prune")
+def api_shadow_prune_node(node_id: str, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            node = shadow_trees.prune_node(
+                con, node_id, reason=str(payload.get("reason") or payload.get("note") or ""),
+                activity_path=SHADOW_ACTIVITY_FILE, actor="user")
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "node": node}
+
+
+@app.patch("/api/shadow/trees/{node_id:path}")
+def api_shadow_patch_node(node_id: str, payload: dict = Body(...)):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    label = payload.get("label") if "label" in payload else payload.get("name")
+    weight = payload.get("weight") if "weight" in payload else None
+    hypothesis = payload.get("hypothesis") if "hypothesis" in payload else None
+    if label is None and weight is None and hypothesis is None:
+        raise HTTPException(400, detail="至少提供 label / weight / hypothesis 之一")
+    con = _shadow_conn()
+    try:
+        try:
+            node = shadow_trees.update_node(
+                con, node_id, label=label, weight=weight, hypothesis=hypothesis,
+                activity_path=SHADOW_ACTIVITY_FILE, actor="user")
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "node": node}
+
+
+@app.get("/api/shadow/batches")
+def api_shadow_batches(status: Optional[str] = None, tree_node_id: Optional[str] = None):
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            rows = shadow_trees.list_batches(con, status=status, tree_node_id=tree_node_id)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"total": len(rows), "items": rows}
+
+
+@app.get("/api/shadow/batches/{batch_id}")
+def api_shadow_batch_detail(batch_id: int):
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            return shadow_trees.get_batch_detail(con, batch_id)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+
+
+@app.post("/api/shadow/propose")
+def api_shadow_propose(payload: dict = Body(...)):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    mode = str(payload.get("mode") or "").strip().lower()
+    trunk = (payload.get("trunk") or payload.get("trunk_slug") or payload.get("slug")
+             or payload.get("new_trunk"))
+    branch_slug = (payload.get("branch_slug") or payload.get("branch")
+                   or payload.get("new_branch"))
+    label = payload.get("label") or payload.get("name")
+    branch_label = payload.get("branch_label") or payload.get("branch_name")
+    trunk_label = payload.get("trunk_label") or payload.get("trunk_name")
+    con = _shadow_conn()
+    try:
+        try:
+            ctx = shadow_trees.prepare_propose(
+                con, mode=mode,
+                target_tree_node_id=payload.get("target_tree_node_id"),
+                parent_tree_node_id=payload.get("parent_tree_node_id"),
+                trunk=trunk, branch_slug=branch_slug, label=label,
+                branch_label=branch_label, trunk_label=trunk_label,
+                template=payload.get("template"),
+                bucket_hint=payload.get("bucket_hint") or "terminal",
+                trigger_type=payload.get("trigger_type"),
+                hypothesis=payload.get("hypothesis") or "",
+                seed_candidate_ids=payload.get("seed_candidate_ids"),
+                count=payload.get("count"), instruction=payload.get("instruction") or "",
+                today=payload.get("today"), main_db_path=DB)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    try:
+        generated = shadow_trees.generate_propose_queries(ctx)
+    except shadow_trees.ShadowTreeError as e:
+        raise _shadow_http_err(e)
+    except llm_client.LLMError as e:
+        raise HTTPException(502, detail="影子活水生成失败：%s" % e)
+    con = _shadow_conn()
+    try:
+        try:
+            res = shadow_trees.shadow_save_proposed_batch(
+                con, ctx, generated, actor="user", activity_path=SHADOW_ACTIVITY_FILE)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "batch": res["batch"], "queries": res["queries"],
+            "skipped_duplicates": res.get("skipped_duplicates", 0),
+            "dropped_duplicates": res.get("dropped_duplicates", 0),
+            "tree_nodes_created": res.get("tree_nodes_created", []),
+            "schedule_note": SCHEDULE_NOTE}
+
+
+@app.patch("/api/shadow/queries/{qid}")
+def api_shadow_edit_query(qid: int, payload: dict = Body(...)):
+    payload = _shadow_payload_dict(payload)
+    if "query" not in payload:
+        raise HTTPException(400, detail="必须提供 query")
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            res = shadow_trees.edit_query(
+                con, qid, payload.get("query"), note=str(payload.get("note") or ""),
+                actor="user", activity_path=SHADOW_ACTIVITY_FILE)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "query": res["query"], "unchanged": res.get("unchanged", False)}
+
+
+@app.delete("/api/shadow/queries/{qid}")
+def api_shadow_delete_query(qid: int, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            res = shadow_trees.delete_query(
+                con, qid, note=str(payload.get("note") or ""), actor="user",
+                activity_path=SHADOW_ACTIVITY_FILE)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "deleted": True, "query_id": res["query_id"], "query": res["query"]}
+
+
+@app.post("/api/shadow/batches/{batch_id}/approve")
+def api_shadow_approve(batch_id: int, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            out = shadow_trees.shadow_approve_batch(
+                con, batch_id, note=str(payload.get("note") or ""), actor="user",
+                activity_path=SHADOW_ACTIVITY_FILE)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "batch": out}
+
+
+@app.post("/api/shadow/batches/{batch_id}/stop")
+def api_shadow_stop(batch_id: int, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            out = shadow_trees.shadow_stop_batch(
+                con, batch_id, note=str(payload.get("note") or ""),
+                prune_node=bool(payload.get("prune_node") is True or payload.get("prune_node") in (1, "1", "true", "True")),
+                actor="user", activity_path=SHADOW_ACTIVITY_FILE)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "batch": out, "pruned_node": out.get("pruned_node")}
+
+
+@app.post("/api/shadow/batches/{batch_id}/promote")
+def api_shadow_promote(batch_id: int, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            out = shadow_trees.shadow_promote_batch(
+                con, batch_id, note=str(payload.get("note") or ""), actor="user",
+                activity_path=SHADOW_ACTIVITY_FILE)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "batch": out, "promoted_node": out.get("promoted_node"),
+            "trunk_promoted": out.get("trunk_promoted", False)}
+
+
+@app.post("/api/shadow/batches/{batch_id}/evaluate")
+def api_shadow_evaluate(batch_id: int, payload: dict = Body(default={})):
+    payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            ev = shadow_trees.evaluate_batch(
+                con, batch_id, write_event=True, actor="user",
+                note=str(payload.get("note") or ""), activity_path=SHADOW_ACTIVITY_FILE)
+        except shadow_trees.ShadowTreeError as e:
+            raise _shadow_http_err(e)
+        except living_water.LivingWaterError as e:
+            raise _shadow_http_err(e)
     finally:
         con.close()
     return {"ok": True, "evaluation": ev, "schedule_note": SCHEDULE_NOTE}

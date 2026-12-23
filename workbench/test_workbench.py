@@ -705,6 +705,8 @@ def api_env(tmp, edit_batch=None):
         patch.object(wbapp, "BALANCE_CSV", out / "balance_log.csv"),
         patch.object(wbapp, "ACTIVITY_FILE", out / "_activity.jsonl"),
         patch.object(wbapp, "ENV_FILE", envfile),
+        patch.object(wbapp, "SHADOW_DB", Path(tmp) / "shadow_leads.db"),
+        patch.object(wbapp, "SHADOW_ACTIVITY_FILE", out / "_shadow_activity.jsonl"),
         patch.object(ai_draft, "OUT_DIR", out),
         patch.dict(os.environ, {"PRODUCTS_JSON": str(PROD_PRODUCTS)}),
     ]
@@ -4940,6 +4942,252 @@ def test_v341_final_patch():
           and "reply\\s+to\\s+this\\s+email\\s+rather\\s+than\\s+starting\\s+a\\s+new\\s+one" in src_rs)
 
 
+def test_shadow_phase2_forest_and_living_water():
+    print("\n[M22] v4.0-Shadow Phase 2：动态森林 / 种树与剪枝 / 影子活水三模式")
+    import hashlib
+    from workbench import shadow_trees as st  # noqa: F401
+
+    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl"]
+
+    def _fp(path):
+        pth = Path(path)
+        stt = pth.stat()
+        return (stt.st_size, stt.st_mtime_ns, hashlib.sha256(pth.read_bytes()).hexdigest())
+
+    before = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
+    with tempfile.TemporaryDirectory(prefix="wb_shadow2_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(tmp) / "shadow_leads.db"
+            shadow_activity = out / "_shadow_activity.jsonl"
+
+            def sdb_rows(sql, args=()):
+                con = sqlite3.connect(str(shadow_path))
+                con.row_factory = sqlite3.Row
+                try:
+                    return [dict(r) for r in con.execute(sql, args).fetchall()]
+                finally:
+                    con.close()
+
+            con_main = sqlite3.connect(str(dst))
+            con_main.row_factory = sqlite3.Row
+            main_q = str(con_main.execute(
+                "SELECT query FROM query_queue WHERE COALESCE(query,'')<>'' ORDER BY id LIMIT 1"
+            ).fetchone()[0])
+            existing_norm = {str(r[0] or "").strip().lower()
+                             for r in con_main.execute("SELECT query FROM query_queue").fetchall()}
+            con_main.close()
+            unique_q = "zzshadowphase2unique manufacturer OEM"
+            n = 1
+            while unique_q.lower() in existing_norm:
+                unique_q = "zzshadowphase2unique%d manufacturer OEM" % n
+                n += 1
+
+            prompts = []
+            llm_results = [
+                {"queries": ["medical simulation manikin OEM manufacturer",
+                             "patient simulator studio"]},
+                {"queries": ["ip68 waterproof actuator manufacturer OEM",
+                             "waterproof brushless servo studio"]},
+                {"queries": ["dead end branch manufacturer"]},
+                {"queries": [main_q, unique_q]},
+            ]
+
+            def fake_llm(system, user):
+                prompts.append((system, user))
+                if not llm_results:
+                    raise AssertionError("unexpected extra LLM call")
+                return llm_results.pop(0)
+
+            with patch.object(wbapp.llm_client, "chat_json", side_effect=fake_llm):
+                with TestClient(wbapp.app) as client:
+                    # ① 动态建第 4 棵树 + 语义新枝；forest 不依赖硬编码三棵树
+                    r_trunk = client.post("/api/shadow/trees", json={
+                        "slug": "competitor", "label": "竞品替代树",
+                        "hypothesis": "围绕 DYNAMIXEL/KST/Savox/Hiwonder 缺货或替代方案"})
+                    r_branch = client.post("/api/shadow/trees", json={
+                        "trunk": "competitor", "branch_slug": "dynamixel-alt",
+                        "label": "Dynamixel 替代方案", "hypothesis": "替代方案整机厂"})
+                    r_dup = client.post("/api/shadow/trees", json={
+                        "trunk": "competitor", "branch_slug": "dynamixel-alt", "label": "重复"})
+                    r_bad = client.post("/api/shadow/trees", json={
+                        "slug": "Bad Slug!", "label": "非法"})
+                    check("M22 动态建第 4 棵树 competitor（trunk, active）与语义新枝 competitor/dynamixel-alt（branch, sandbox）；重名 409 / 非法 slug 400",
+                          r_trunk.status_code == 200 and r_trunk.json().get("node", {}).get("id") == "competitor"
+                          and r_trunk.json()["node"].get("level") == "trunk"
+                          and r_branch.status_code == 200
+                          and r_branch.json().get("node", {}).get("id") == "competitor/dynamixel-alt"
+                          and r_branch.json()["node"].get("level") == "branch"
+                          and r_branch.json()["node"].get("parent_id") == "competitor"
+                          and r_branch.json()["node"].get("status") == "sandbox"
+                          and r_dup.status_code == 409 and r_bad.status_code == 400,
+                          "trunk=%s branch=%s dup=%s bad=%s" % (
+                              r_trunk.status_code, r_branch.status_code, r_dup.status_code, r_bad.status_code))
+
+                    r_forest = client.get("/api/shadow/forest")
+                    fd = r_forest.json()
+                    trunk_ids = [t["id"] for t in fd.get("trunks", [])]
+                    comp = next((t for t in fd.get("trunks", []) if t["id"] == "competitor"), {})
+                    branch_ids = [b["id"] for b in comp.get("branches", [])]
+                    check("M22 GET /api/shadow/forest：动态渲染第 4 棵树 + 分支、健康分/权重建议、主库只读基线与推荐模板",
+                          r_forest.status_code == 200 and "competitor" in trunk_ids
+                          and {"industry", "ecosystem", "geo"} <= set(trunk_ids)
+                          and "competitor/dynamixel-alt" in branch_ids
+                          and {"competitor", "policy_expo", "spec"} <= set(fd.get("template_keys") or [])
+                          and len(fd.get("templates") or []) == 3
+                          and isinstance(fd.get("main_baseline"), dict)
+                          and isinstance(fd.get("propose_modes"), list)
+                          and all("health_score" in x and "suggested_weight" in x and "funnel" in x
+                                  for x in fd.get("nodes", [])),
+                          "trunks=%s branches=%s templates=%s" % (trunk_ids, branch_ids, fd.get("template_keys")))
+
+                    # ② new_branch 提议 → 改词 → 批准 → 转正（sandbox → active）
+                    rp1 = client.post("/api/shadow/propose", json={
+                        "mode": "new_branch", "trunk": "industry", "branch_slug": "medical-sim",
+                        "label": "医学仿真假人", "hypothesis": "医学仿真整机厂",
+                        "bucket_hint": "terminal", "count": 2})
+                    jp1 = rp1.json()
+                    b1 = jp1.get("batch") or {}
+                    bid1 = b1.get("id")
+                    node1 = sdb_rows("SELECT * FROM tree_nodes WHERE id='industry/medical-sim'")
+                    q1 = sdb_rows("SELECT * FROM query_queue WHERE batch_id=?", (bid1,)) if bid1 else []
+                    check("M22 new_branch 提议：批次 proposed + 自动注册 sandbox 分支 + 新词 pending_approval + 独立影子活动日志",
+                          rp1.status_code == 200 and b1.get("status") == "proposed"
+                          and b1.get("mode") == "new_branch"
+                          and bool(node1) and node1[0]["status"] == "sandbox"
+                          and len(q1) == 2 and all(x["approval_status"] == "pending_approval" for x in q1)
+                          and shadow_activity.is_file()
+                          and len([x for x in shadow_activity.read_text(encoding="utf-8").splitlines() if x.strip()]) >= 1,
+                          "rc=%s batch=%s node=%s q=%s" % (rp1.status_code, b1.get("status"),
+                                                           node1[0]["status"] if node1 else None,
+                                                           len(q1)))
+                    qid1 = (jp1.get("queries") or [{}])[0].get("id")
+                    r_edit = client.patch("/api/shadow/queries/%s" % qid1, json={
+                        "query": "medical simulation manikin OEM supplier", "note": "mock edit"})
+                    check("M22 影子改词 PATCH /api/shadow/queries/{qid}",
+                          r_edit.status_code == 200
+                          and r_edit.json().get("query", {}).get("query") == "medical simulation manikin OEM supplier",
+                          r_edit.text[:180])
+                    r_ap1 = client.post("/api/shadow/batches/%s/approve" % bid1, json={"note": "批准"})
+                    check("M22 new_branch 批准：批次 approved、词 approval_status=approved",
+                          r_ap1.status_code == 200 and r_ap1.json().get("batch", {}).get("status") == "approved"
+                          and all(x["approval_status"] == "approved"
+                                  for x in sdb_rows("SELECT approval_status FROM query_queue WHERE batch_id=?", (bid1,))),
+                          r_ap1.text[:180])
+                    r_pr1 = client.post("/api/shadow/batches/%s/promote" % bid1, json={"note": "达标转正"})
+                    node1_after = sdb_rows("SELECT * FROM tree_nodes WHERE id='industry/medical-sim'")
+                    check("M22 new_branch 转正：批次 promoted，分支 tree_nodes.status 自动 sandbox → active",
+                          r_pr1.status_code == 200 and r_pr1.json().get("batch", {}).get("status") == "promoted"
+                          and node1_after and node1_after[0]["status"] == "active",
+                          "rc=%s node=%s" % (r_pr1.status_code,
+                                             node1_after[0]["status"] if node1_after else None))
+
+                    # ③ new_tree 提议（模板 + 显式新树）→ 改词 → 批准 → 转正（树干+首枝同步 active）
+                    rt = client.post("/api/shadow/propose", json={
+                        "mode": "new_tree", "template": "spec",
+                        "trunk": "spec-tier", "trunk_label": "特种规格树",
+                        "branch_slug": "ip68-waterproof", "branch_label": "IP68 防水",
+                        "hypothesis": "IP68 防水整机厂", "count": 2})
+                    jt = rt.json()
+                    bt = jt.get("batch") or {}
+                    bid2 = bt.get("id")
+                    n2 = {x["id"]: x for x in sdb_rows(
+                        "SELECT * FROM tree_nodes WHERE id IN ('spec-tier','spec-tier/ip68-waterproof')")}
+                    check("M22 new_tree 提议：自动创建新树干+首枝（均 sandbox），批次 proposed / 新词 pending_approval",
+                          rt.status_code == 200 and bt.get("status") == "proposed" and bt.get("mode") == "new_tree"
+                          and n2.get("spec-tier", {}).get("status") == "sandbox"
+                          and n2.get("spec-tier/ip68-waterproof", {}).get("status") == "sandbox"
+                          and len(jt.get("queries") or []) == 2,
+                          "rc=%s batch=%s nodes=%s" % (rt.status_code, bt.get("status"),
+                                                       {k: v["status"] for k, v in n2.items()}))
+                    qid2 = (jt.get("queries") or [{}])[0].get("id")
+                    r_edit2 = client.patch("/api/shadow/queries/%s" % qid2, json={
+                        "query": "IP68 waterproof rotary actuator manufacturer OEM"})
+                    r_ap2 = client.post("/api/shadow/batches/%s/approve" % bid2, json={})
+                    r_pr2 = client.post("/api/shadow/batches/%s/promote" % bid2, json={"note": "新树验证达标"})
+                    n2_after = {x["id"]: x for x in sdb_rows(
+                        "SELECT * FROM tree_nodes WHERE id IN ('spec-tier','spec-tier/ip68-waterproof')")}
+                    check("M22 new_tree 改词→批准→转正：首枝与所属树干均从 sandbox 同步升为 active",
+                          r_edit2.status_code == 200 and r_ap2.status_code == 200
+                          and r_pr2.status_code == 200 and r_pr2.json().get("batch", {}).get("status") == "promoted"
+                          and n2_after.get("spec-tier/ip68-waterproof", {}).get("status") == "active"
+                          and n2_after.get("spec-tier", {}).get("status") == "active"
+                          and r_pr2.json().get("trunk_promoted") is True,
+                          "edit=%s ap=%s pr=%s nodes=%s trunk_promoted=%s" % (
+                              r_edit2.status_code, r_ap2.status_code, r_pr2.status_code,
+                              {k: v["status"] for k, v in n2_after.items()},
+                              r_pr2.json().get("trunk_promoted")))
+
+                    # ④ stop(prune_node=True) → pruned；下次提议 Prompt 自动带剪枝节点
+                    rd = client.post("/api/shadow/propose", json={
+                        "mode": "new_branch", "trunk": "industry", "branch_slug": "dead-end",
+                        "label": "死胡同分支", "hypothesis": "测试止损", "count": 1})
+                    jd = rd.json()
+                    bidd = (jd.get("batch") or {}).get("id")
+                    r_apd = client.post("/api/shadow/batches/%s/approve" % bidd, json={})
+                    r_stop = client.post("/api/shadow/batches/%s/stop" % bidd,
+                                         json={"note": "0 产出止损", "prune_node": True})
+                    n_dead = sdb_rows("SELECT * FROM tree_nodes WHERE id='industry/dead-end'")
+                    check("M22 stop(prune_node=True)：批次 stopped、剩余 pending 词作废、节点自动标 pruned 且 reason 写入 hypothesis",
+                          rd.status_code == 200 and r_apd.status_code == 200 and r_stop.status_code == 200
+                          and r_stop.json().get("batch", {}).get("status") == "stopped"
+                          and n_dead and n_dead[0]["status"] == "pruned"
+                          and "0 产出止损" in (n_dead[0].get("hypothesis") or "")
+                          and all(x["status"] == "skipped" and x["approval_status"] == "rejected"
+                                  for x in sdb_rows("SELECT status, approval_status FROM query_queue WHERE batch_id=?", (bidd,))),
+                          "stop=%s node=%s" % (r_stop.status_code,
+                                               n_dead[0]["status"] if n_dead else None))
+
+                    # ⑤ 跨库去重 + 避坑 Prompt + 批次详情/评估/PATCH
+                    rf2 = client.post("/api/shadow/propose", json={
+                        "mode": "fission", "target_tree_node_id": "industry/animatronics",
+                        "bucket_hint": "terminal", "count": 2})
+                    jf2 = rf2.json()
+                    prompt_text = prompts[-1][1] if prompts else ""
+                    check("M22 跨库去重：主库 query_queue 已有词在影子 fission 提议中被自动剔除，仅新词入库",
+                          rf2.status_code == 200
+                          and all(q.get("query") != main_q for q in (jf2.get("queries") or []))
+                          and any(q.get("query") == unique_q for q in (jf2.get("queries") or []))
+                          and int(jf2.get("dropped_duplicates") or 0) >= 1,
+                          "rc=%s queries=%s dropped=%s" % (
+                              rf2.status_code, [q.get("query") for q in (jf2.get("queries") or [])],
+                              jf2.get("dropped_duplicates")))
+                    check("M22 避坑上下文：下一次提议 Prompt 自动包含剪枝节点 industry/dead-end",
+                          "industry/dead-end" in prompt_text and "shadow_pruned_nodes_must_avoid" in prompt_text,
+                          prompt_text[:160])
+
+                    r_patch = client.patch("/api/shadow/trees/competitor/dynamixel-alt",
+                                           json={"label": "Dynamixel 替代方案 V2", "weight": 1.6})
+                    r_badw = client.patch("/api/shadow/trees/competitor/dynamixel-alt",
+                                          json={"weight": 9.9})
+                    r_detail = client.get("/api/shadow/batches/%s" % bid1)
+                    r_eval = client.post("/api/shadow/batches/%s/evaluate" % bid1, json={"note": "eval"})
+                    check("M22 PATCH 树节点改名/权重（越界 400）、GET 批次详情、POST 批次评估",
+                          r_patch.status_code == 200
+                          and r_patch.json().get("node", {}).get("label") == "Dynamixel 替代方案 V2"
+                          and float(r_patch.json()["node"].get("weight") or 0) == 1.6
+                          and r_badw.status_code == 400
+                          and r_detail.status_code == 200
+                          and r_detail.json().get("batch", {}).get("id") == bid1
+                          and r_eval.status_code == 200
+                          and r_eval.json().get("evaluation", {}).get("written") is True,
+                          "patch=%s badw=%s detail=%s eval=%s" % (
+                              r_patch.status_code, r_badw.status_code,
+                              r_detail.status_code, r_eval.status_code))
+
+                    # 影子活动只写独立文件，主库/生产 _activity 不动
+                    shadow_lines = [x for x in shadow_activity.read_text(encoding="utf-8").splitlines() if x.strip()]
+                    act_lines = [x for x in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()] \
+                        if (out / "_activity.jsonl").is_file() else []
+                    check("M22 日志彻底隔离：影子操作只写 _shadow_activity.jsonl，不写工作台 _activity.jsonl",
+                          len(shadow_lines) >= 6 and "shadow" in shadow_activity.read_text(encoding="utf-8")
+                          and not any("shadow" in x for x in act_lines),
+                          "shadow=%d main_act=%d" % (len(shadow_lines), len(act_lines)))
+
+        after = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
+        check("M22 全程生产 leads.db 与 _activity.jsonl 零改动（size/mtime/sha256 指纹一致）",
+              before == after, "changed=%s" % [k for k in before if before.get(k) != after.get(k)])
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -5103,6 +5351,7 @@ def main():
                test_v34_prompt_and_qa_warnings,
                test_living_water_review_fixes, test_v341_reply_migration,
                test_v341_final_patch, test_living_water_quote_cleaning,
+               test_shadow_phase2_forest_and_living_water,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
