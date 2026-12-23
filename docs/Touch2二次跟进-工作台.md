@@ -17,12 +17,12 @@
 
 **5 个工作日硬口径**：按 `outreach_drafts.sent_at` 转本地日期算到今天的工作日天数（周一至周五，`min_biz_days=5`，`max_cal_days=30` 超窗排除）；**不回落** `candidates.sent_on` 或 `card_date`。
 
-**6 重硬锁**（命中任一即进 `blocked_summary` 并返回 `blocked_reason`）：
+**6 重硬锁**（命中任一即进 `blocked_summary` 并返回 `blocked_reason`；v3.4.1 起 `reply_events` 硬锁含未忽略 `mailbox_moved`，`auto_ack` 不锁）：
 
 | # | 锁 | 判定 |
 |---|---|---|
-| 1 | 回信 / 退信 | `reply_events` 同 `candidate_id` 或 `draft_id` 有 `replied / referral / bounced`（无论是否 confirm）；`ooo` 则距 `received_at` 额外顺延 +7 自然日并带 `had_ooo=True` |
-| 2 | 销售反馈 | `feedback` 存在该 `candidate_id` 或邮箱的非空有效记录 |
+| 1 | 回信 / 退信 / 邮箱迁移 | `reply_events` 同 `candidate_id` 或 `draft_id` 有未忽略（`COALESCE(ignored,0)=0`）的 `replied / referral / bounced / mailbox_moved`（无论是否 confirm）；`ooo` 则距 `received_at` 额外顺延 +7 自然日并带 `had_ooo=True`；`auto_ack` 不进此锁 |
+| 2 | 销售反馈 | `feedback` 存在该 `candidate_id` 或邮箱的非空有效记录（含 `FB_RESULTS` 新增「旧箱迁移」：不写「回复」不计有效回信率，但仍触发本硬锁） |
 | 3 | 退订 | `unsubscribe_blacklist` 命中邮箱或 `root_domain` |
 | 4 | 候选死亡 / 硬剔 | `candidates.verify_status in ('invalid','spamtrap')` 或 `status in ('rejected','parked_qdd')` 或 **`LOWER(COALESCE(bucket,''))='hard_reject'`**（B 线 27bc524：已发单保留 `status='delivered'` 只改 bucket，如 #888 → 返回 `candidate_bucket:hard_reject`，绝不进 Touch 2） |
 | 5 | 已有跟进 | 已存在 `followup_drafts` 且 `status in ('pushed','sent','skipped')` |
@@ -99,8 +99,8 @@ Touch 2 子视图操作步骤：
 
 ## 8. 回归与验收
 
-- `python workbench/test_workbench.py` → **515 通过 / 0 失败**（v3.2 阶段 2：tree-graph 三层 / 状态 / 漏斗 / 查询词 / 活水预留 / sandbox·pending_approval 注入、overview 5 计数、Touch 2 前端静态 DOM、qa 覆盖态 `persisted=false`、API 路由 31 条；审查修复 `[M9]` 18 条：首封无 Re: 不命中 followup、父子同 Message-ID 拒写、多 parent 按 `imap_pushed_on <= sent_day` 消歧、`bucket='hard_reject'` 仍被拦、小写新 SKU 拦且 `low-cost` 不误伤、`precheck_push` 拦 OOO 顺延与 30 天超窗、`ensure_touch2_migration` 缺列补修、前端 4 项静态）
-- `node --check`（内联 JS）0 报错；`python tools/test_invariants.py` 363 ✅；`python tools/health_check.py` ✅
+- `python workbench/test_workbench.py` → **665 通过 / 0 失败**（v3.4.1 + v4.0-Shadow P1/P2 后；v3.2 阶段 2：tree-graph 三层 / 状态 / 漏斗 / 查询词 / 活水预留 / sandbox·pending_approval 注入、overview 5 计数、Touch 2 前端静态 DOM、qa 覆盖态 `persisted=false`、API 路由 31 条；审查修复 `[M9]` 18 条：首封无 Re: 不命中 followup、父子同 Message-ID 拒写、多 parent 按 `imap_pushed_on <= sent_day` 消歧、`bucket='hard_reject'` 仍被拦、小写新 SKU 拦且 `low-cost` 不误伤、`precheck_push` 拦 OOO 顺延与 30 天超窗、`ensure_touch2_migration` 缺列补修、前端 4 项静态）
+- `node --check`（内联 JS）0 报错；`python tools/test_invariants.py` 411 ✅；`python tools/health_check.py` ✅
 - 8788 端到端冒烟（临时库快照 + 真实前后端）：5 页 console 0 报错；首封审稿列表 / 编辑区 / QA 灯零回归；Touch 2 冷却中 32 + 拦截 1 + 首封摘要；图谱 33 叶 + ptz 溯源抽屉（漏斗 / 11 条查询词 / 活水空态）；线索池 6 列 + 25 行详情；反馈 112 行 + 归因统计。
 
 ## 9. 红线
@@ -110,4 +110,5 @@ Touch 2 子视图操作步骤：
 - 绝不误删首封草稿（只删同收件人 + 同 `Re:` 主题旧草稿）。
 - 不修改 `candidates.status` / `verify_status`（除人工在反馈页确认退信时显式 `mark_invalid`）。
 - 首封 Sent 绝不误命中 followup：无回复前缀直接忽略，待写 mid == parent `sent_message_id` 拒写；`bucket='hard_reject'` 候选一律不进 Touch 2；推箱二次复查必须含 OOO 顺延与 30 天超窗。
+- v3.4.1：未忽略 `mailbox_moved` 永久锁（同 bounced），`auto_ack` 不锁；`mark_auto_ack` 不写 feedback。
 - 所有新增迁移先 `backup_db(...)`；测试只用临时库 + Mock IMAP / LLM。

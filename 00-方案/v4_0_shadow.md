@@ -1,6 +1,6 @@
 # v4.0-Shadow 双轨实时获客与动态种树执行计划
 
-> **文档状态**：实施中（Phase 1 已完成，待启动 Phase 2）  
+> **文档状态**：实施中（Phase 1 / Phase 2 已完成，待启动 Phase 3）
 > **制定日期**：2026-12-23  
 > **核心目标**：在不影响现有 Hermes 定时任务稳定产出的前提下，通过物理隔离的「影子轨（Shadow Mode）」跑通**动态种新树 + 外部情报雷达 + 本地实时 Worker**，达标后再平滑切出卡并解耦 Hermes 定时。
 
@@ -34,17 +34,25 @@
   - `tools/enrich_candidates.py`、`classify.py`、`deep_probe.py`、`email_hunt.py`：统一新增 `--db` 支持，所有内部辅助连接接通传入库。
   - `tools/verify_api.py`：新增 `--db`、`--reserve-daily N`（底仓熔断）、`--daily-only`（与 `--allow-instant` 互斥）。
   - 同步更新 `README.md`、`docs/变更记录-2026-12-15.md`、`00-方案/14-日更管线.md`。
-- **A 线（commit `dc74feb`，651 条断言 ✅）**
+- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后累计 665）**
   - `tools/living_water.py`：修复引号单边截断 Bug，改为成对包裹且内部平衡时才剥离外层引号。
   - `workbench/shadow_db.py`：实现 `init_shadow_db()` 幂等建表（7 张兼容基础表 + `tree_nodes` / `intel_signals` / `shadow_jobs` 3 张核心表），已初始化 `02-线索/shadow_leads.db`（同步 3 树干 + 33 叶子 = 36 个基线节点）；封装 `get_main_ro_conn()` 与 4 个只读汲取函数。
 
 ---
 
-### Phase 2：动态树谱 + 真正「种新树 / 开新枝 / 剪枝」（待启动 ⏳ · A 线）
+### Phase 2：动态树谱 + 真正「种新树 / 开新枝 / 剪枝」（已完成 ✅ · A 线，commit `526c764`）
 
-**目标**：打破原有 3 棵树硬编码限制，让系统能在影子库中长出第 4、第 5 棵新树干，并把「转正入谱 / 止损剪枝」做成真实数据闭环。
+**落地结果（2026-12-23，commit `526c764`，workbench 665/0，invariants 411 ✅）**：
 
-1. **动态树谱读写层（`workbench/shadow_tree.py` 或扩展 `shadow_db.py`）**
+- 新建 `workbench/shadow_trees.py`：`build_forest()` 动态读取影子库全部树干/分支（移除硬编码 3 棵树），含 6 段漏斗、`health_score` / `suggested_weight` 与主库只读 `delivered/sent/replied` 参考基线；预置 `competitor / policy_expo / spec` 模板与 `create_tree_template()`；树谱管理 `create_trunk / create_branch / promote_node / prune_node / update_node_weight / update_node`（全部 `BEGIN IMMEDIATE` + slug 校验，重名 409）。
+- 影子活水三模式 `fission / new_branch / new_tree`：活跃沙盒（`new_branch/new_tree/sandbox` 且 `approved/running`）≤2；跨库合并主库赢家 + feedback + 影子赢家、主库+影子 `query_queue` 去重、主库 0 产出 + 影子 `pruned/stopped` 避坑；Prompt 禁止强行用引号绑死 `servo motor`/`actuator`，优先行业产品词 + 商业实体锚点（manufacturer/OEM/studio/Hersteller/fabricant），内置 FEETECH 欧洲存量经销商与敏感军用无人机红线。
+- 原子联动：`shadow_save_proposed_batch` 单事务写 `tree_nodes`（新树/新枝 sandbox）+ 批次 + `query_queue` + 事件；`shadow_promote_batch` 仅 `approved/running/evaluated` 并同步升级目标节点/树干 `sandbox→active`；`shadow_stop_batch(prune_node=True)` 止损剪枝；日志独立 `02-线索/_shadow_activity.jsonl`。
+- 工作台新增 14 条 `/api/shadow/*` 路由（forest / trees / batches / propose / queries / approve / stop / promote / evaluate），全部自动 `shadow_db.init_shadow_db()`，绝不调用 `daily_card` / `outreach_push` / 邮件；现有 `/api/tree-graph`、`/api/living-water/*` 契约不变。
+- `[M22]` 14 条覆盖：动态第 4 棵树 + 语义新枝 forest 渲染；`new_branch/new_tree` 提议→改词→批准→转正；`stop(prune_node=True)` 剪枝 + Prompt 避坑；主库 `query_queue` 跨库去重；生产 `leads.db` / `_activity.jsonl` 零改动。
+
+**原目标**：打破原有 3 棵树硬编码限制，让系统能在影子库中长出第 4、第 5 棵新树干，并把「转正入谱 / 止损剪枝」做成真实数据闭环。
+
+1. **动态树谱读写层（已落地 `workbench/shadow_trees.py`）**
    - 图谱与节点下拉框全部读 `shadow_leads.db` 的 `tree_nodes` 表渲染，移除 `TRUNK_ORDER` / `TRUNK_LABELS` 硬编码限制。
    - 支持 3 类预置新树模板：`competitor`（竞品替代树）、`policy_expo`（政策与展会机遇树）、`spec`（特种规格需求树），并允许自定义任意新树干。
 2. **影子活水引擎升级（支持 3 种模式）**
