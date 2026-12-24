@@ -49,6 +49,15 @@ def api(path, **params):
             with urllib.request.urlopen(req, timeout=40) as r:
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read()[:400].decode("utf-8", "ignore")
+            except Exception:
+                pass
+            if e.code == 429 and "restricted_account" in body:
+                print("⛔ Hunter 账号受限（restricted_account），已中止本轮；"
+                      "请登录 Hunter 解除限制后再跑", file=sys.stderr)
+                raise SystemExit(2)
             if e.code == 429 and attempt < 3:
                 time.sleep(20 * (attempt + 1))   # 2026-12-17：限流退避，别当成「无数据」
                 continue

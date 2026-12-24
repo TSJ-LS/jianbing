@@ -82,6 +82,10 @@ def api(path, key=None, **params):
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             body = e.read()[:300].decode("utf-8", "ignore")
+            if e.code == 429 and "restricted_account" in body:
+                print("⛔ Hunter 账号受限（restricted_account），已中止本轮；"
+                      "请登录 Hunter 解除限制后再跑", file=sys.stderr)
+                raise SystemExit(2)
             if e.code == 429:
                 if path in FREE_ENDPOINTS:
                     # 免费端点 429 = 限流（≠额度尽）：直接返回错误，别清零/别 sys.exit 杀整轮；

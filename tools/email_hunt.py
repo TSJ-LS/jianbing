@@ -40,6 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "02-线索" / "leads.db"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harvest_tavily as ht          # noqa: E402  （keys() 三把 key 轮换）
+import web_search_client as wsc       # noqa: E402  （Tavily → DeepSeek Search 兜底）
 from country_norm import is_banned_location  # noqa: E402
 from doms import BRAND_SUBDOMAIN_PREFIXES, root_domain as _root_domain  # noqa: E402
 
@@ -84,16 +85,19 @@ def tv(q, key, n=6):
 
 
 def tv_rot(q, keys, n=6):
-    """多把 key 依次尝试，前一把抛错就换下一把"""
-    last = None
-    for k in keys or []:
-        try:
-            return tv(q, k, n)
-        except Exception as e:          # noqa: BLE001
-            last = e
-            time.sleep(0.5)
-            continue
-    raise last if last else RuntimeError("no tavily key")
+    """Tavily 多 key 轮询，全部受限/异常时由 web_search_client 降级 DeepSeek Search。"""
+    items, _backend = wsc.search_with_fallback(
+        q,
+        tavily_keys=(None if keys is None else list(keys)),
+        limit=n,
+        allow_fallback=True,
+    )
+    chunks = []
+    for x in items or []:
+        chunks.append(x.get("content", "") or "")
+        chunks.append(x.get("title", "") or "")
+        chunks.append(x.get("url", "") or "")
+    return "\n".join(chunks)
 
 
 def fetch(url, timeout=15):
@@ -167,7 +171,7 @@ def extract_registry_emails(text, dom):
 def hunt_registry_emails(dom, keys):
     """聚合查 app store / GitHub / PyPI 公开页；命中同域非通用邮返回带 source_proof 的 dict。"""
     base = _registry_base(dom)
-    if not base or not keys:
+    if not base:
         return None
     q = '("@{base}" OR "{base}") {sites}'.format(base=base, sites=REGISTRY_SITE_FILTER)
     try:
@@ -195,6 +199,7 @@ def hunt(dom, name, keys):
         f'"@{base}" email contact',
         f'"{name}" contact email {base}',
         f'"@{base}" (purchasing OR procurement OR engineering OR hardware OR founder)',
+        f'"{name}" (exhibitor OR "press release" OR media) "@{base}"',
     ]
     found, fmt = set(), ""
     for q in queries:
@@ -546,7 +551,8 @@ def infer_dm_one(row, keys):
     best = None
     for path in ("/about", "/about-us", "/team", "/leadership", "/impressum",
                  "/company", "/ueber-uns", "/kontakt", "/mentions-legales",
-                 "/qui-sommes-nous", "/chi-siamo", "/o-nas"):
+                 "/qui-sommes-nous", "/chi-siamo", "/o-nas",
+                 "/staff", "/contact", "/contact-us", "/people"):
         try:
             html = fetch("https://" + dom.rstrip("/") + path, timeout=12)
         except Exception:               # noqa: BLE001
@@ -841,8 +847,8 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
         rows = [r for r in rows if _dom_ok(r)]
         _reg_rows = [r for r in _reg_rows if _dom_ok(r)]
     rows = merge_infer_targets(rows, _reg_rows, limit if limit else 0)
-    if not keys and not upgrade:
-        print("❌ 没有 Tavily key")
+    if not keys and not upgrade and not wsc.has_deepseek_key():
+        print("❌ 没有 Tavily key，也没有 DeepSeek Search 配置")
         con.close()
         return 2
     print(f"【--{'upgrade-role' if upgrade else 'infer-dm'}】目标 {len(rows)} 家（dry-run={dry_run}）\n")
@@ -852,9 +858,6 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
         if upgrade:
             dm = direct_upgrade_dm(r, extra_domains=extra_domains)
         if dm is None:
-            if not keys:
-                print(f"  · {r['name'][:24]:<26}{(r['domain'] or '')[:26]:<28}无 Tavily key，且无可用 f_contact，跳过")
-                continue
             dm = infer_dm_one(r, keys)
         if not dm:
             print(f"  · {r['name'][:24]:<26}{(r['domain'] or '')[:26]:<28}未找到决策人")
@@ -934,8 +937,8 @@ def main():
         con.commit()
 
     keys = load_keys()
-    if not keys:
-        print("❌ 没有 Tavily key")
+    if not keys and not wsc.has_deepseek_key():
+        print("❌ 没有 Tavily key，也没有 DeepSeek Search 配置")
         con.close()
         return 2
 

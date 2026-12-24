@@ -31,6 +31,7 @@ from pathlib import Path
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 from doms import root_domain
+import web_search_client as wsc
 
 ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "02-线索" / "leads.db"
@@ -146,12 +147,15 @@ def pdf_text(url, max_pages=4):
 
 def run(test_only=False, only_set=None):
     backend, key = load_key()
-    if not key:
-        print("❌ 没有可用的搜索 key")
+    if not key and not wsc.has_deepseek_key():
+        print("❌ 没有可用的搜索 key（Tavily 与 DeepSeek Search 均未配置）")
         print("   优先在 .env 写 TAVILY_API_KEY=<key>（Hermes 已配的那个也能用）")
-        print("   备选 SERPER_API_KEY=<key>")
+        print("   或配置 DEEPSEEK_API_KEY 走 DeepSeek Search")
         return 2
-    print("搜索后端：" + backend)
+    if key:
+        print("搜索后端：" + backend + "（Tavily 失败自动降级 DeepSeek Search）")
+    else:
+        print("搜索后端：deepseek_search（未配置 Tavily key）")
 
     con = sqlite3.connect(DB, timeout=30)
     con.row_factory = sqlite3.Row
@@ -173,7 +177,12 @@ def run(test_only=False, only_set=None):
     for sn in sets:
         for q in QUERY_SETS[sn]:
             try:
-                urls = tavily(q, key) if backend == "tavily" else serper(q, key)
+                if backend == "serper":
+                    urls = serper(q, key)
+                else:
+                    items, _used = wsc.search_with_fallback(
+                        q, tavily_keys=([key] if key else []), limit=10, allow_fallback=True)
+                    urls = [x.get("url", "") for x in items or []]
             except Exception as e:
                 print(f"  ✗ {sn}: {type(e).__name__} {str(e)[:60]}")
                 continue

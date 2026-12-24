@@ -24,6 +24,7 @@ from datetime import date
 from pathlib import Path
 
 from doms import clean_brand_name
+import web_search_client as wsc
 
 ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "02-线索" / "leads.db"
@@ -199,6 +200,8 @@ def main():
                     help="只读参考库：其 candidates/leads 的 root_domain 并入 known 去重集")
     ap.add_argument("--batch-id", type=int, default=None,
                     help="只消费该 batch_id 的 pending 且已审批查询词")
+    ap.add_argument("--no-fallback", action="store_true",
+                    help="Tavily 失败时不降级 DeepSeek Search（保持原 rc=3 外部 relay 链路）")
     a = ap.parse_args()
 
     cfg = json.loads(CFG.read_text(encoding="utf-8"))
@@ -219,7 +222,7 @@ def main():
         return 0
 
     ks = keys()
-    if not ks:
+    if not ks and a.no_fallback:
         print("❌ 缺 Tavily key")
         return 2
     ki = 0
@@ -283,37 +286,68 @@ def main():
     cross = 0            # 跨树双命中（补打标签）计数
     consecutive_fail = 0
     aborted = False
+    using_fallback = False
+    if not ks:
+        using_fallback = True
+        print("  ⚠ 未配置 Tavily key，直接使用 DeepSeek Search 兜底")
     for t in tasks:
         blocked = make_blocker(cfg["global_exclude"], t.get("exclude_extra") or [])
         tag = f"[{t['bucket_hint'][:4]}]{t['tree_node_id']}"
         res = None
         last_code = None
-        for _try in range(len(ks)):
-            k = ks[(ki + _try) % len(ks)]
-            for attempt in range(4):
-                try:
-                    res = tv(t["query"], k)
-                    break
-                except Exception as e:
-                    code = getattr(e, "code", None)
-                    last_code = code
-                    if code in (401, 403, 429, 432, 433):
-                        print(f"  ⚠ key 受限（HTTP {code}），换下一把重试")
-                        break
-                    if attempt < 3:
-                        time.sleep((5, 15, 30)[attempt])
-                        continue
-                    print(f"  ✗ {tag} {t['query'][:44]} → {type(e).__name__}")
-            if res is not None:
-                ki = (ki + _try) % len(ks)
-                break
-        if res is None:
-            consecutive_fail += 1
-            if last_code == 432 or consecutive_fail >= 2:
+        source_val = "tavily"
+        if using_fallback:
+            try:
+                res, _backend = wsc.search_with_fallback(
+                    t["query"], tavily_keys=[], limit=15, allow_fallback=True)
+                source_val = "websearch"
+            except Exception as e:
                 print("⚠ Tavily 连续失败/432，停止本次采集；请切 Agent web_search 兜底补采")
+                print(f"  （DeepSeek Search 兜底失败：{type(e).__name__}: {e}）")
                 aborted = True
                 break
-            continue
+        else:
+            for _try in range(len(ks)):
+                k = ks[(ki + _try) % len(ks)]
+                for attempt in range(4):
+                    try:
+                        res = tv(t["query"], k)
+                        break
+                    except Exception as e:
+                        code = getattr(e, "code", None)
+                        last_code = code
+                        if code in (401, 403, 429, 432, 433):
+                            print(f"  ⚠ key 受限（HTTP {code}），换下一把重试")
+                            break
+                        if attempt < 3:
+                            time.sleep((5, 15, 30)[attempt])
+                            continue
+                        print(f"  ✗ {tag} {t['query'][:44]} → {type(e).__name__}")
+                if res is not None:
+                    ki = (ki + _try) % len(ks)
+                    break
+            if res is None:
+                consecutive_fail += 1
+                hard_fail = (last_code == 432 or consecutive_fail >= 2)
+                auth_fail = last_code in (401, 403, 429, 433)
+                if hard_fail or (not a.no_fallback and auth_fail):
+                    if a.no_fallback:
+                        print("⚠ Tavily 连续失败/432，停止本次采集；请切 Agent web_search 兜底补采")
+                        aborted = True
+                        break
+                    try:
+                        res, _backend = wsc.search_with_fallback(
+                            t["query"], tavily_keys=[], limit=15, allow_fallback=True)
+                        using_fallback = True
+                        source_val = "websearch"
+                        print(f"  ↪ Tavily 不可用，已切 DeepSeek Search 兜底（{t['query'][:34]}）")
+                    except Exception as e:
+                        print("⚠ Tavily 连续失败/432，停止本次采集；请切 Agent web_search 兜底补采")
+                        print(f"  （DeepSeek Search 兜底失败：{type(e).__name__}: {e}）")
+                        aborted = True
+                        break
+                else:
+                    continue
         consecutive_fail = 0
         found = {}
         hit = blk = kn = 0
@@ -354,8 +388,8 @@ def main():
                     (source,handle,repo,name,domain,website,company,location,gh_email,
                      bio,stars,status,found_on,fetched,emails,servo_hits,
                      contact_url,tree_node_id,bucket,root_domain)
-                    VALUES ('tavily',?,'',?,?,?,'','','',?,0,'new',?,0,'',0,?,?, 'unknown',?)""",
-                            (d, clean_brand_name(d, root_domain(d)), d, "https://" + d,
+                    VALUES (?,?,'',?,?,?,'','','',?,0,'new',?,0,'',0,?,?, 'unknown',?)""",
+                            (source_val, d, clean_brand_name(d, root_domain(d)), d, "https://" + d,
                              f"queue:{t['tree_node_id']}", date.today().isoformat(),
                              v["urls"][0], t["tree_node_id"], root_domain(d)))
                 if cur.rowcount and cur.lastrowid:

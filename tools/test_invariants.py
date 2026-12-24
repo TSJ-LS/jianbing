@@ -2015,9 +2015,14 @@ def main():
     _orig_keys32 = _eh32.load_keys
     _orig_deep32 = _eh32.wsc.has_deepseek_key
     _eh32.load_keys = lambda: []
-    _eh32.wsc.has_deepseek_key = lambda: False     # 本断言只测 --db 隔离；无 key 直接退出
+    _eh32.wsc.has_deepseek_key = lambda: False     # 隔离本地 .env 的 DEEPSEEK_API_KEY；无 key 必走早退分支
+    _out32 = ""
     try:
-        _rc_eh32 = _eh32.run_infer_dm(limit=5, db_path=_ehdb32)
+        import io as _io32, contextlib as _ctx32
+        _buf32 = _io32.StringIO()
+        with _ctx32.redirect_stdout(_buf32):
+            _rc_eh32 = _eh32.run_infer_dm(limit=5, db_path=_ehdb32)
+        _out32 = _buf32.getvalue()
     finally:
         _eh32.load_keys = _orig_keys32
         _eh32.wsc.has_deepseek_key = _orig_deep32
@@ -2025,8 +2030,8 @@ def main():
     _eh_cols32 = {r[1] for r in _eh32_conn.execute("PRAGMA table_info(candidates)")}
     _eh32_conn.close()
     check("v4.0-P1: email_hunt --db / run_infer_dm(db_path) 连接到传入影子库",
-          _rc_eh32 == 2 and "inferred_dm" in _eh_cols32,
-          f"rc={_rc_eh32} inferred_col={'inferred_dm' in _eh_cols32}")
+          _rc_eh32 == 2 and "inferred_dm" in _eh_cols32 and "没有 Tavily key" in _out32,
+          f"rc={_rc_eh32} inferred_col={'inferred_dm' in _eh_cols32} no_key_msg={'没有 Tavily key' in _out32}")
 
     # 5) verify_api：--reserve-daily 底仓熔断 + --daily-only 互斥
     check("v4.0-P1: verify_api effective_budget 底仓熔断（=底仓/低于底仓均 0 消耗）",

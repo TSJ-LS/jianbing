@@ -25,6 +25,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import web_search_client as wsc  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "02-线索" / "leads.db"
 ENV = ROOT / ".env"
@@ -125,9 +128,13 @@ def hunter_key():
     return None
 
 
+_HUNTER_RESTRICTED = False
+
+
 def hunter_company(dom, hk):
-    """Hunter Company Enrichment，实测 0 额度消耗"""
-    if not hk or not dom:
+    """Hunter Company Enrichment；遇 restricted_account 后本轮直接静默跳过。"""
+    global _HUNTER_RESTRICTED
+    if not hk or not dom or _HUNTER_RESTRICTED:
         return {}
     url = ("https://api.hunter.io/v2/companies/find?"
            + urllib.parse.urlencode({"domain": dom, "api_key": hk}))
@@ -136,6 +143,17 @@ def hunter_company(dom, hk):
         try:
             with urllib.request.urlopen(req, timeout=40) as r:
                 return (json.loads(r.read()).get("data") or {})
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                try:
+                    body = e.read()[:400].decode("utf-8", "ignore")
+                except Exception:
+                    body = ""
+                if "restricted_account" in body:
+                    _HUNTER_RESTRICTED = True
+                    return {}
+            if attempt == 2:
+                return {}
         except Exception:
             if attempt == 2:
                 return {}
@@ -155,17 +173,14 @@ def tavily_key():
 
 
 def tavily(q, key, n=6):
-    body = json.dumps({"api_key": key, "query": q, "max_results": n,
-                       "search_depth": "basic"}).encode()
-    req = urllib.request.Request("https://api.tavily.com/search", data=body,
-                                 headers={"Content-Type": "application/json"})
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=45) as r:
-                return json.loads(r.read())
-        except Exception:
-            if attempt == 2:
-                return {}
+    """统一走 Tavily → DeepSeek Search 兜底；返回 {'results': [...]} 兼容旧调用。"""
+    try:
+        items, _backend = wsc.search_with_fallback(
+            q, tavily_keys=([key] if key else None), limit=n, allow_fallback=True)
+    except Exception:
+        return {}
+    return {"results": [{"title": x.get("title", ""), "content": x.get("content", ""),
+                         "url": x.get("url", "")} for x in items]}
 
 
 def ensure_cols(con):
@@ -225,8 +240,8 @@ def main():
 
     key = tavily_key()
     hk = hunter_key()
-    if not key:
-        sys.exit("❌ 没有 Tavily key（.env 的 TAVILY_API_KEY 或 Hermes config.yaml）")
+    if not key and not wsc.has_deepseek_key():
+        sys.exit("❌ 没有 Tavily key，也未配置 DeepSeek Search（DEEPSEEK_API_KEY）")
 
     con = sqlite3.connect(DB, timeout=30)
     con.row_factory = sqlite3.Row
