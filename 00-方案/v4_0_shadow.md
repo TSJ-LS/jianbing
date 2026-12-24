@@ -1,6 +1,6 @@
 # v4.0-Shadow 双轨实时获客与动态种树执行计划
 
-> **文档状态**：实施中（Phase 1 / Phase 2 / Phase 3 / Phase 4 已完成并通过审查修复；Phase 4 UI 可视化/英文（中文）/节点拖拽已提交 1e5cdb5）
+> **文档状态**：实施中（Phase 1 / Phase 2 / Phase 3 / Phase 4 已完成并通过审查修复；Phase 4 UI 可视化/英文（中文）/节点拖拽 1e5cdb5；Phase 4.1 DeepSeek Search 兜底 + 总控驾驶舱改版 4c902e8；晚间审查修复 13 条已提交 c82832f）
 > **制定日期**：2026-12-23  
 > **核心目标**：在不影响现有 Hermes 定时任务稳定产出的前提下，通过物理隔离的「影子轨（Shadow Mode）」跑通**动态种新树 + 外部情报雷达 + 本地实时 Worker**，达标后再平滑切出卡并解耦 Hermes 定时。
 
@@ -34,7 +34,7 @@
   - `tools/enrich_candidates.py`、`classify.py`、`deep_probe.py`、`email_hunt.py`：统一新增 `--db` 支持，所有内部辅助连接接通传入库。
   - `tools/verify_api.py`：新增 `--db`、`--reserve-daily N`（底仓熔断）、`--daily-only`（与 `--allow-instant` 互斥）。
   - 同步更新 `README.md`、`docs/变更记录-2026-12-15.md`、`00-方案/14-日更管线.md`。
-- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化后累计 723）**
+- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化 723，Phase 4.1 DeepSeek 兜底 + 总控改版 + 晚间审查修复后累计 743）**
   - `tools/living_water.py`：修复引号单边截断 Bug，改为成对包裹且内部平衡时才剥离外层引号。
   - `workbench/shadow_db.py`：实现 `init_shadow_db()` 幂等建表（7 张兼容基础表 + `tree_nodes` / `intel_signals` / `shadow_jobs` 3 张核心表），已初始化 `02-线索/shadow_leads.db`（同步 3 树干 + 33 叶子 = 36 个基线节点）；封装 `get_main_ro_conn()` 与 4 个只读汲取函数。
 
@@ -92,18 +92,18 @@
 
 ---
 
-### Phase 4：工作台「影子实验室」视图 + 虚拟模拟卡 + 人工晋升通道（已完成 ✅ · A 线，commit `37bbd51`；审查修复 `dbd4f79`；UI 可视化/拖拽 `1e5cdb5`）
+### Phase 4：工作台「影子实验室」视图 + 虚拟模拟卡 + 人工晋升通道（已完成 ✅ · A 线，commit `37bbd51`；审查修复 `dbd4f79`；UI 可视化/拖拽 `1e5cdb5`；Phase 4.1 联网兜底/总控改版 `4c902e8`）
 
 **目标**：可视化双循环全貌，支持人工验收虚拟模拟卡并将优质线索单向反哺主库。
 
-**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5`；workbench 723/0，invariants 411 ✅）**：
+**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5` + Phase 4.1 `4c902e8`；workbench 743/0，invariants 411 ✅）**：
 
 - **虚拟模拟卡池与人工晋升（新建 `workbench/shadow_cards.py` + `workbench/shadow_db.py` 补表）**：`shadow_promotions` 晋升追踪表（幂等）；`list_shadow_cards()` 纯只读（影子库 `fetched=1` + 非 rejected/parked_qdd + `f_what` 非空；`verified_only` / `promoted` / `tree_node_id` / `bucket` / `limit`；主库 `get_main_ro_conn()` 只读比对 candidates+leads 打 `already_in_main / promoted / main_candidate_id / promoted_at`；完整客户卡字段）；`promote_shadow_card_to_main()` 唯一受控回流（API 层 `confirm===true`、硬门禁：非拒绝/搁置、`root_domain` 非空、`f_what/f_hook/f_pain` 齐全、禁区地区、飞特欧洲存量经销商/敏感军用无人机红线且扫描全部内容字段并处理否定句；`file_lock + BEGIN IMMEDIATE` 二次查重主域 409；白名单固定 `source='shadow_promoted'` / `handle='shadow:'+root_domain` / `status='enriched'` / `delivered_on=sent_on=NULL`，note 带 `[shadow_promoted sid=... node=...]`；同步 `candidate_nodes`；主库提交成功后写 `shadow_promotions` + 独立 `_shadow_activity.jsonl`）。
 - **API（`workbench/app.py`）**：`GET /api/shadow/cards`、`POST /api/shadow/cards/{id}/promote`（400/404/409 透传）、`GET /api/shadow/activity`（最近 50 条，缺失返回 `[]`）；既有 `/api/shadow/*` 全保留。
 - **前端「影子实验室（Shadow）」独立视图**：隔离横幅；实时状态栏（Worker/队列/Reoon 3 Key 日额 vs 底仓线/15:00–23:30 窗口/warnings/手动抽验/刷新）；动态森林与活水控制台；外部情报雷达（安全 http(s) 外链 + rel=noopener noreferrer）；虚拟模拟卡池（筛选、正式客户卡字段、晋升二次确认「唯一写主库动作」、已晋升/已在主库置灰）。
 - **2026-12-24 UI 优化（commit `1e5cdb5`）**：动态森林改 SVG 左→右递归树谱（root→trunk→branch/sub_branch/leaf，滚轮缩放/拖空白平移/点击节点右侧精简详情与操作）；节点支持**拖拽**（关联连线实时重绘、「重置节点布局」恢复、拖空白仍平移）；提议表单/批次详情/卡池完整字段收进折叠区，默认只展示 4–5 个关键指标；状态/模式/层级/桶位/验活/任务/信号/剪枝类型与字段标签统一展示「英文（中文）」。
 - **Phase 4 审查修复（`dbd4f79`）**：OCR 3 组 4 文件 11 条（无 P0）→ P1 2 条（红线扫描覆盖 f_pain 等全内容字段；按钮失败恢复可重试）+ P2 8 条（否定句窗口/子句边界/不代理·do not 等词；删 `_is_verified`；`list_shadow_cards` SQL 下推 LIMIT/排序/promoted EXISTS + 只查返回行关联；递归深度防护 2 处；`diagnostic_codes` 数组防护；`batch-approve/batch-promote` 二次确认；activity 双形状兼容）；`promote_shadow_card_to_main` 不增 `confirm` 参数（API 层强制，按 Phase4 规格保留）。
-- **验收**：`[M24]` 22 条 + 审查修复 2 条 + M24-UI 断言 → workbench **723 通过 / 0 失败**；`test_invariants 411 ✅`、`health_check ✅`、`py_compile` / `node --check` OK；生产 `leads.db`/`_activity.jsonl`/`_shadow_activity.jsonl` 指纹零改动；8787 于 12-24 11:39 重启（监听 PID `38288`），线上 `/api/shadow/status|forest|cards|radar/signals|activity`、`/api/overview`、`/api/replies` 全 200；12-24 09:12 雷达巡检生成首条 `proposed（待审批）` 提案 `LW-20261224-01`（new_tree 竞品替代树 · 4 词，未人工批准未消耗采集额度）；浏览器实测 38 节点渲染、节点拖拽/连线更新/重置布局；提交 `37bbd51` + `dbd4f79` + `1e5cdb5`（Shadow UI 可视化/拖拽）；未 push。
+- **验收**：`[M24]` 22 条 + 审查修复 2 条 + M24-UI 断言 → workbench **723 通过 / 0 失败**；`test_invariants 411 ✅`、`health_check ✅`、`py_compile` / `node --check` OK；生产 `leads.db`/`_activity.jsonl`/`_shadow_activity.jsonl` 指纹零改动；8787 于 12-24 11:39 重启（监听 PID `38288`），线上 `/api/shadow/status|forest|cards|radar/signals|activity`、`/api/overview`、`/api/replies` 全 200；12-24 09:12 雷达巡检生成首条 `proposed（待审批）` 提案 `LW-20261224-01`（new_tree 竞品替代树 · 4 词，未人工批准未消耗采集额度）；浏览器实测 38 节点渲染、节点拖拽/连线更新/重置布局；提交 `37bbd51` + `dbd4f79` + `1e5cdb5`（Shadow UI 可视化/拖拽）+ `4c902e8`（Phase 4.1 联网兜底/总控改版）+ `c82832f`（晚间审查修复 13 条）；未 push。
 
 - **独立顶部入口「影子实验室（Shadow）」**：顶部醒目标注「影子试跑态 · 仅验证不出卡 · 主轨零影响」。
 - **4 个核心面板**：
@@ -111,6 +111,12 @@
   2. **动态森林图谱**：统一展示「老 3 棵树 + 新种的第 4/5 棵树」，支持发起 `new_tree / new_branch / fission`、转正入谱、止损剪枝。
   3. **外部情报雷达区**：展示政策/实事/竞品断货卡片与来源链接，支持一键「基于此情报生成种树提案」。
   4. **虚拟模拟卡池**：按正式客户卡排版展示影子库高优客户（不写 xlsx、不推草稿箱），每张卡提供 **「晋升入主库」** 按钮（人工确认后，单事务安全复制到 `leads.db`，标记 `source='shadow_promoted'`，交由主轨正常出卡）。
+### Phase 4.1：Shadow DeepSeek Search 兜底 + 总控驾驶舱改版 + 晚间审查修复（2026-12-24 晚 · A 线，commit `4c902e8` + `c82832f`）
+
+- **Shadow WebSearch 兜底（新增 `workbench/shadow_websearch.py`）**：Tavily 432 时 `harvest_tavily` 退出 rc=3，Worker 自动调 `shadow_websearch.py --db shadow --exclude-db main --batch-id N`；搜索改走工作台同源 **DeepSeek API Search** `POST /v1/tools/search`（`llm_client.get_config()`，DEEPSEEK_API_KEY，`served_by=deepseek_search`；首版误接 Hermes `web_search_tool`，已按用户指正替换）；复用 harvest 取词/主域/过滤/写库字段，只写影子库；失败 query 保持 pending；兜底成功继续 enrich/classify/deep_probe/email_hunt；失败回写批次 `failed`（不再卡 running）；`failed` 批次可重审批重试；pending=0 重试跳过 harvest；enrich 超时 1800s；M25 9 条回归。
+- **总控驾驶舱 UI 改版**：动态懒加载（`/api/activity` offset 分页，首屏不加载，进入视口/点按钮加载 20 条，加载更多/滚动自动）；3 日报告修复 `\r\r\n` 导致的 105 单行表 → 8 张完整表 + separator 数字右对齐 + `##` 章节 `details.md-sec` 默认折叠 8 章节；余额跳过 NA、今日实时 quota 覆盖今日柱、刷新按钮 loading/摘要；撤回误做的总控 6 栏折叠恢复原布局；M26 10 条。
+- **晚间 OCR 审查修复（13 条：0 P0 / 4 P1 / 9 P2，commit `c82832f`）**：P1 `_read_balance` 缺 key3 旧 5 列兼容；动态翻页失败保留列表+重试；滚动 `activityCardInView()` 防隐藏页触发；`state.activity.failed` 防重试风暴；P2 `shadow_websearch` 清理/优先级、worker sqlite 异常日志、app 删死代码、额度 q.ok=false 文案、报告相邻表不合并。
+- **验收**：workbench **743 通过 / 0 失败**（M25 9 + M26 10）、invariants 411 ✅、health ✅、py_compile/node --check 0；实测 `_deepseek_search` 0.58s/5 条；批次 1/2 重跑 evaluated（影子候选 91、模拟卡 27）；8787 监听 PID 38812；`4c902e8` + `c82832f` 已提交；未 push。
 
 ---
 
