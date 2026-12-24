@@ -6437,6 +6437,101 @@ def test_shadow_websearch_fallback():
                   "")
             con.close()
 
+def test_intel_radar_deepseek_fallback():
+    print("\n[M27] 情报雷达 DeepSeek Search 降级兜底（Tavily 432/失败自动切换）")
+    import intel_radar
+    import harvest_tavily as ht
+
+    src = (ROOT / "tools" / "intel_radar.py").read_text(encoding="utf-8")
+    check("M27 MAX_TAVILY_CALLS 保留 4 且降级复用 workbench.shadow_websearch._deepseek_search",
+          intel_radar.MAX_TAVILY_CALLS == 4
+          and "from workbench import shadow_websearch as sws" in src
+          and "sws._deepseek_search(query, limit=limit)" in src
+          and "search_fallback_calls" in src,
+          str(intel_radar.MAX_TAVILY_CALLS))
+
+    # ① 全部 Key 报 432 → 自动降级 _deepseek_search 并保留 _backend 标记 + warning
+    fb_calls = []
+    warnings = []
+    fallback_calls = [0]
+
+    def fake_ds(query, limit=6):
+        fb_calls.append((query, limit))
+        return {"results": [{"title": "Fallback %d" % len(fb_calls),
+                             "url": "https://fallback.example/%d" % len(fb_calls),
+                             "description": "policy tariff robotics", "snippet": "policy tariff"}],
+                "meta": {"served_by": "deepseek_search"}}
+
+    with patch.object(ht, "keys", return_value=["k1", "k2"]), \
+            patch.object(ht, "tv", side_effect=RuntimeError("HTTP Error 432: Plan Limit Exceeded")), \
+            patch.object(intel_radar, "_deepseek_search", side_effect=fake_ds):
+        out = intel_radar._default_tavily("q-policy", max_results=5, warnings=warnings,
+                                          fallback_calls=fallback_calls)
+    check("M27 Tavily 全 Key 432 自动降级 DeepSeek Search（返回结果 + 降级 warning + 调用计数）",
+          len(out) == 1 and out[0].get("_backend") == "deepseek_search"
+          and len(fb_calls) == 1 and fb_calls[0][1] == 5 and fallback_calls[0] == 1
+          and len(warnings) == 1 and "已降级 DeepSeek Search" in warnings[0]
+          and "432" in warnings[0],
+          "out=%s warnings=%s" % (len(out), warnings))
+
+    # ② Tavily 正常命中 → 不降级
+    w2, fc2 = [], [0]
+    with patch.object(ht, "keys", return_value=["k1"]), \
+            patch.object(ht, "tv", return_value=[{"title": "Tavily OK", "url": "https://tav.example/a",
+                                                  "content": "normal"}]), \
+            patch.object(intel_radar, "_deepseek_search", side_effect=AssertionError("不应降级")):
+        out2 = intel_radar._default_tavily("q-normal", warnings=w2, fallback_calls=fc2)
+    check("M27 Tavily 正常时不触发 DeepSeek 降级",
+          len(out2) == 1 and out2[0].get("title") == "Tavily OK"
+          and fc2[0] == 0 and w2 == [],
+          "out=%s warnings=%s" % (len(out2), w2))
+
+    # ③ dry_run 集成：Tavily 432 → 自动降级抓回 policy / expo 信号，4 次上限，不创建/写影子库
+    with tempfile.TemporaryDirectory(prefix="wb_radar_fb_", ignore_cleanup_errors=True) as tmp:
+        shadow_path = Path(tmp) / "shadow_radar_fb.db"
+        main_path = Path(tmp) / "main_radar_fb.db"
+        seq = []
+
+        def fake_ds_lanes(query, limit=6):
+            seq.append(query)
+            lane = "policy" if ("tariff" in query or "subsidy" in query) else "expo"
+            return {"results": [{
+                "title": "%s fallback result %d" % (lane, len(seq)),
+                "url": "https://%s-fb.example/%d" % (lane, len(seq)),
+                "snippet": "%s fallback summary" % lane,
+                "description": "%s fallback summary" % lane,
+            }], "meta": {"served_by": "deepseek_search"}}
+
+        with patch.object(intel_radar.sdb, "read_stock_out_signals", return_value=[]), \
+                patch.object(intel_radar.sdb, "read_winner_candidates", return_value=[]), \
+                patch.object(intel_radar.sdb, "read_feedback_node_attribution", return_value=[]), \
+                patch.object(ht, "keys", return_value=["k1", "k2", "k3"]), \
+                patch.object(ht, "tv", side_effect=RuntimeError("HTTP Error 432")), \
+                patch.object(intel_radar, "_deepseek_search", side_effect=fake_ds_lanes):
+            scan = intel_radar.run_radar_scan(shadow_db=shadow_path, main_db=main_path,
+                                              dry_run=True)
+        by_type = scan.get("by_source_type") or {}
+        check("M27 dry_run 遇 Tavily 432 自动切换：policy/expo 信号非 0 · 4 次上限 · 只读不写影子库",
+              scan.get("dry_run") is True and scan.get("tavily_calls") == 4
+              and scan.get("search_fallback_calls") == 4
+              and by_type.get("policy", 0) > 0 and by_type.get("expo", 0) > 0
+              and scan.get("inserted") == 0 and not shadow_path.exists()
+              and any("已降级 DeepSeek Search" in w for w in (scan.get("warnings") or [])),
+              "by_type=%s warnings=%s shadow_exists=%s" % (
+                  by_type, scan.get("warnings"), shadow_path.exists()))
+
+    # ④ 缺 Key / DeepSeek 也失败：返回空 + warning，不抛异常
+    w3, fc3 = [], [0]
+    with patch.object(ht, "keys", return_value=[]), \
+            patch.object(intel_radar, "_deepseek_search",
+                         side_effect=RuntimeError("deepseek-down")):
+        out3 = intel_radar._default_tavily("q-fail", warnings=w3, fallback_calls=fc3)
+    check("M27 无 Tavily Key 或 DeepSeek 也失败：返回空并记录 warning，不崩溃",
+          out3 == [] and fc3[0] == 1 and len(w3) == 1
+          and "DeepSeek Search 降级也失败" in w3[0],
+          "warnings=%s" % w3)
+
+
 def test_overview_lazy_fold_report_quota():
     print("\n[M26] 总控驾驶舱：动态懒加载分页 / 3 日报告章节折叠与对齐 / 今日实时额度")
     with tempfile.TemporaryDirectory(prefix="wb_ov26_", ignore_cleanup_errors=True) as tmp:
@@ -6691,6 +6786,7 @@ def main():
                test_shadow_phase3_tree_radar_worker,
                test_shadow_phase4_cards_and_promote,
                test_shadow_websearch_fallback,
+               test_intel_radar_deepseek_fallback,
                test_overview_lazy_fold_report_quota,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:

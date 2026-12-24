@@ -65,35 +65,77 @@ def _parse_json(text, fallback=None):
         return fallback
 
 
-def _default_tavily(query, max_results=6, warnings=None):
+def _deepseek_search(query, limit=6):
+    """调用工作台同源 DeepSeek Search API（复用 shadow_websearch 实现，不复制请求逻辑）。
+
+    只读网络；由 shadow_websearch._deepseek_search 使用 llm_client.get_config()
+    的 DEEPSEEK_API_KEY / LLM_BASE_URL 访问 POST {LLM_BASE_URL}/v1/tools/search。
+    """
+    from workbench import shadow_websearch as sws
+    return sws._deepseek_search(query, limit=limit)
+
+
+def _default_tavily(query, max_results=6, warnings=None, fallback_calls=None):
     """默认 Tavily 实现：复用 harvest_tavily 的 key 池与 tv()，只读网络、不写库。
 
-    失败/缺 key 不静默：写入 warnings 数组（Phase 4 前端状态栏透出），不掩盖降级。
+    全部 Key 报 432/失败或未配置 Key 时自动降级到同源 DeepSeek Search API；失败/降级
+    不静默：写入 warnings 数组（Phase 4 前端状态栏透出），不掩盖降级。
     """
     reasons = []
+    keys = []
+    ht = None
     try:
         import harvest_tavily as ht
         keys = list(ht.keys() or [])
     except Exception as e:  # noqa: BLE001
-        msg = "tavily: 无法加载 harvest_tavily/key 池（%s: %s）" % (type(e).__name__, e)
-        if warnings is not None:
-            warnings.append(msg)
-        return []
-    if not keys:
-        if warnings is not None:
-            warnings.append("tavily: 未配置可用 Key（query=%s）" % _clean(query, 80))
-        return []
-    for key in keys:
-        try:
-            res = ht.tv(query, key, n=max_results) or []
-            if res:
-                return res
-            reasons.append("empty_result")
-        except Exception as e:  # noqa: BLE001
-            reasons.append("%s: %s" % (type(e).__name__, e))
-    msg = "tavily 调用失败（query=%s）：%s" % (_clean(query, 80), "; ".join(reasons[:3]))
+        reasons.append("无法加载 harvest_tavily/key 池（%s: %s）" % (type(e).__name__, e))
+        keys = []
+    if keys:
+        for key in keys:
+            try:
+                res = ht.tv(query, key, n=max_results) or []
+                if res:
+                    return res
+                reasons.append("empty_result")
+            except Exception as e:  # noqa: BLE001
+                reasons.append("%s: %s" % (type(e).__name__, e))
+        base_msg = "tavily 调用失败（query=%s）：%s" % (
+            _clean(query, 80), "; ".join(reasons[:3]))
+    elif reasons:
+        base_msg = "tavily: %s（query=%s）" % (reasons[0], _clean(query, 80))
+    else:
+        base_msg = "tavily: 未配置可用 Key（query=%s）" % _clean(query, 80)
+
+    # 降级：Tavily 全失败后走工作台同源 DeepSeek Search（每次计划查询最多一次）
+    if fallback_calls is not None:
+        fallback_calls[0] += 1
+    try:
+        raw = _deepseek_search(query, limit=max_results)
+        if isinstance(raw, dict):
+            items = raw.get("results") or []
+            meta = raw.get("meta") or {}
+        elif isinstance(raw, list):
+            items, meta = raw, {}
+        else:
+            items, meta = [], {}
+        mapped = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if "_backend" not in item:
+                item = dict(item)
+                item["_backend"] = "deepseek_search"
+            mapped.append(item)
+        if mapped:
+            if warnings is not None:
+                warnings.append("%s；已降级 DeepSeek Search（%s，%d 条）" % (
+                    base_msg, meta.get("served_by") or "deepseek_search", len(mapped)))
+            return mapped
+        fail_detail = "返回 0 条"
+    except Exception as e:  # noqa: BLE001
+        fail_detail = "%s: %s" % (type(e).__name__, e)
     if warnings is not None:
-        warnings.append(msg)
+        warnings.append("%s；DeepSeek Search 降级也失败：%s" % (base_msg, fail_detail))
     return []
 
 
@@ -127,7 +169,7 @@ def _mk_signal(source_type, title, summary="", url="", country="", suggested_tru
     }
 
 
-def _collect_signals(main_db, tavily_fn, calls, warnings):
+def _collect_signals(main_db, tavily_fn, calls, warnings, fallback_calls=None):
     """汇聚 4 路信号，返回 signal dict 列表（未去重）；只读异常/Tavily 失败写 warnings。"""
     out = []
     warnings = warnings if warnings is not None else []
@@ -158,7 +200,8 @@ def _collect_signals(main_db, tavily_fn, calls, warnings):
             if tavily_fn is not None:
                 results = fn(query) or []
             else:
-                results = _default_tavily(query, warnings=warnings) or []
+                results = _default_tavily(query, warnings=warnings,
+                                          fallback_calls=fallback_calls) or []
         except Exception as e:  # noqa: BLE001
             results = []
             warnings.append("tavily_fn 调用异常（query=%s）：%s: %s" % (
@@ -225,7 +268,8 @@ def _collect_signals(main_db, tavily_fn, calls, warnings):
 def run_radar_scan(shadow_db=SHADOW_DB, main_db=MAIN_DB, tavily_fn=None, llm_fn=None, dry_run=False):
     """汇聚 4 路外部信号并落影子库 intel_signals（按 url 或 source_type+title 去重）。
 
-    dry_run=True 只读、不新建/不写入影子库；Tavily 调用硬上限 4 次（policy/expo 各 2 次）。
+    dry_run=True 只读、不新建/不写入影子库；Tavily 调用硬上限 4 次（policy/expo 各 2 次），
+    全部 Key 报 432/失败时自动降级同源 DeepSeek Search（同样受此上限约束）。
     llm_fn 为 Phase 3 指令要求的保留参数：当前 scan 阶段为确定性规则汇聚、不调用 LLM，
     提案阶段由 propose_from_signal(..., llm_fn=...) 使用。
     """
@@ -234,8 +278,9 @@ def run_radar_scan(shadow_db=SHADOW_DB, main_db=MAIN_DB, tavily_fn=None, llm_fn=
     shadow_path = Path(shadow_db)
     main_path = Path(main_db)
     calls = [0]
+    fallback_calls = [0]
     warnings = []
-    signals = _collect_signals(main_path, tavily_fn, calls, warnings)
+    signals = _collect_signals(main_path, tavily_fn, calls, warnings, fallback_calls)
 
     con = None
     inserted_ids = []
@@ -279,7 +324,8 @@ def run_radar_scan(shadow_db=SHADOW_DB, main_db=MAIN_DB, tavily_fn=None, llm_fn=
             by_type[sig["source_type"]] = by_type.get(sig["source_type"], 0) + 1
         return {
             "ok": True, "scanned_at": _now(), "dry_run": bool(dry_run),
-            "tavily_calls": calls[0], "generated": len(fresh),
+            "tavily_calls": calls[0], "search_fallback_calls": fallback_calls[0],
+            "generated": len(fresh),
             "inserted": len(inserted_ids), "skipped_duplicates": skipped,
             "signal_ids": inserted_ids, "by_source_type": by_type,
             "signals": fresh, "warnings": warnings, "degraded": bool(warnings),
