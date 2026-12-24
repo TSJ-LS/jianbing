@@ -1,0 +1,330 @@
+"""v4.0-Shadow A 线：WebSearch 兜底采集（Tavily 432/key 受限时接 Handoff）。
+
+B 线 `tools/harvest_tavily.py` 遇到 432 会干净退出 rc=3，只打印“请切 Agent
+web_search 兜底补采”，它自己不能调用 web_search。影子 Worker 是固定 CLI 子进程
+链，因此这里新增 A 线兜底脚本：
+
+- 复用 B 线 harvest_tavily 的队列取词 / 主域归一 / 过滤 / 写库字段口径（只 import，不改 B 线）；
+- 搜索能力改走工作台同一套 DeepSeek API：`POST {LLM_BASE_URL}/v1/tools/search`
+  （`llm_client.get_config()` 读取 DEEPSEEK_API_KEY / LLM_BASE_URL；DeepSeek 官方
+  Web Search API，按成功请求计费，单次 count≤50；不依赖 Hermes web_search 工具）；
+- 只写 `--db` 指定的影子库；`--exclude-db` 只读并入 known 主域集合，绝不写主库。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+
+
+class WebSearchError(RuntimeError):
+    pass
+
+
+def _load_harvest():
+    """延迟加载 B 线 harvest_tavily，仅复用其 helper，不改其文件。"""
+    tools_dir = str(TOOLS)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import harvest_tavily as ht  # noqa: PLC0415
+
+    return ht
+
+
+def _deepseek_search(query, limit=15):
+    """调用工程工作台同一 DeepSeek API 的 Search 接口（/v1/tools/search）。
+
+    文档：https://api-docs.deepseek.com/zh-cn/guides/search/
+    返回 {"results": [{title,url,description,...}], "meta": {"served_by": "deepseek_search", ...}}。
+    """
+    tools_dir = str(TOOLS)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import llm_client  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        raise WebSearchError("加载 llm_client 失败：%s: %s" % (type(exc).__name__, exc))
+    try:
+        cfg = llm_client.get_config()
+    except Exception as exc:  # noqa: BLE001
+        raise WebSearchError("DeepSeek 配置不可用：%s: %s" % (type(exc).__name__, exc))
+    base = str(cfg.get("base_url") or "https://api.deepseek.com").rstrip("/")
+    url = (base + "/tools/search") if base.endswith("/v1") else (base + "/v1/tools/search")
+    try:
+        count = int(limit)
+    except (TypeError, ValueError):
+        count = 15
+    count = max(1, min(50, count))
+    body = json.dumps({
+        "query": str(query),
+        "count": count,
+        "need_content": False,
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + str(cfg.get("api_key") or "")},
+    )
+    timeout = 45
+    try:
+        timeout = max(10, int(cfg.get("timeout") or 45))
+    except (TypeError, ValueError):
+        pass
+    last_err = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_body = resp.read().decode("utf-8", "replace")
+            data = json.loads(raw_body)
+            results = data.get("results") if isinstance(data, dict) else None
+            if not isinstance(results, list):
+                raise WebSearchError("DeepSeek Search 响应缺少 results")
+            mapped = []
+            for r in results:
+                if not isinstance(r, dict):
+                    continue
+                mapped.append({
+                    "title": str(r.get("title") or ""),
+                    "url": str(r.get("url") or ""),
+                    "description": str(r.get("snippet") or r.get("summary") or ""),
+                    "snippet": str(r.get("snippet") or ""),
+                    "summary": str(r.get("summary") or ""),
+                    "date": r.get("date"),
+                    "site_name": r.get("site_name"),
+                    "rerank_score": r.get("rerank_score"),
+                    "authority": r.get("authority"),
+                })
+            meta = {"served_by": "deepseek_search", "endpoint": url, "count": len(mapped)}
+            return {"results": mapped, "meta": meta}
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:  # noqa: BLE001
+                detail = ""
+            last_err = "DeepSeek Search HTTP %s：%s" % (exc.code, detail or getattr(exc, "reason", ""))
+            if exc.code in (408, 429) or 500 <= int(exc.code) < 600:
+                if attempt < 2:
+                    time.sleep((1, 3)[attempt])
+                    continue
+            raise WebSearchError(last_err)
+        except WebSearchError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_err = "DeepSeek Search 请求失败：%s: %s" % (type(exc).__name__, exc)
+            if attempt < 2:
+                time.sleep((1, 3)[attempt])
+                continue
+            raise WebSearchError(last_err)
+    raise WebSearchError(last_err or "DeepSeek Search 请求失败")
+
+
+def _normalize_search_result(raw):
+    """兼容 fake 返回 list / {"results":[...]} / {"web":[...]} 与 Hermes dict。"""
+    if isinstance(raw, dict) and isinstance(raw.get("results"), list):
+        return raw.get("results") or [], (raw.get("meta") or {})
+    if isinstance(raw, dict) and isinstance(raw.get("web"), list):
+        return raw.get("web") or [], (raw.get("meta") or {})
+    if isinstance(raw, list):
+        return raw, {}
+    raise WebSearchError("web_search 返回格式不可识别")
+
+
+def _take_batch_queries(con, ht, batch_id):
+    if batch_id is not None:
+        rows = ht.take(con, 0, 0, batch_id=batch_id)
+    else:
+        rows = ht.take(con, 3, 3)
+    out = []
+    for r in rows:
+        out.append({
+            "id": r["id"], "query": r["query"],
+            "tree_node_id": r["tree_node_id"],
+            "bucket_hint": r["bucket_hint"],
+            "exclude_extra": [],
+        })
+    return out
+
+
+def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
+                        limit=15, dry_run=False, delay=0.0, today=None, log_fn=print):
+    """消费 batch 的 pending 查询词并用 web_search 采集；只写 db_path 指定影子库。
+
+    search_fn(query, limit) 可注入用于单测；默认调用 DeepSeek API Search 接口。
+    返回 summary dict；失败查询保持 pending（不标记 done），便于后续重试。
+    """
+    ht = _load_harvest()
+    db_path = Path(db_path)
+    cfg = json.loads((ROOT / "tools" / "sources.json").read_text(encoding="utf-8"))
+    global_ex = cfg.get("global_exclude", [])
+    today_s = str(today or date.today().isoformat())
+    summary = {
+        "ok": True, "batch_id": batch_id, "queries": 0, "processed": 0,
+        "failed": 0, "new_domains": 0, "cross": 0, "errors": [],
+    }
+
+    con = sqlite3.connect(str(db_path), timeout=30)
+    con.row_factory = sqlite3.Row
+    try:
+        try:
+            tasks = _take_batch_queries(con, ht, batch_id)
+        except sqlite3.Error as exc:
+            summary.update(ok=False, error="query_queue: %s: %s" % (type(exc).__name__, exc))
+            log_fn("❌ websearch fallback 读取 query_queue 失败：%s: %s" % (type(exc).__name__, exc))
+            return summary
+        summary["queries"] = len(tasks)
+        if not tasks:
+            log_fn("⛔ websearch fallback：没有待采集的 pending 查询词")
+            return summary
+
+        known = set()
+        root2id = {}
+        for cid, rd, dom in con.execute(
+                "SELECT id, COALESCE(root_domain,''), COALESCE(domain,'') FROM candidates"):
+            r = str(rd or "").strip().lower() or ht.root_domain(dom)
+            if r:
+                known.add(r)
+                root2id.setdefault(r, cid)
+        try:
+            for (d,) in con.execute("SELECT LOWER(COALESCE(domain,'')) FROM leads"):
+                if d:
+                    known.add(ht.root_domain(d))
+        except sqlite3.OperationalError:
+            pass
+        if exclude_db:
+            try:
+                known |= ht.load_exclude_known(exclude_db)
+            except Exception as exc:  # noqa: BLE001
+                summary.update(ok=False, error="exclude_db: %s: %s" % (type(exc).__name__, exc))
+                log_fn("❌ websearch fallback 读取 --exclude-db 失败：%s: %s" % (type(exc).__name__, exc))
+                return summary
+
+        if search_fn is None:
+            search_fn = _deepseek_search
+
+        log_fn("websearch fallback (DeepSeek Search API): batch=%s pending=%d count=%d" % (
+            batch_id, len(tasks), int(limit)))
+        for t in tasks:
+            blocked = ht.make_blocker(global_ex, t.get("exclude_extra") or [])
+            tag = "[%s]%s" % (str(t["bucket_hint"])[:4], t["tree_node_id"])
+            try:
+                raw = search_fn(t["query"], int(limit))
+                results, meta = _normalize_search_result(raw)
+            except Exception as exc:  # noqa: BLE001
+                summary["failed"] += 1
+                msg = "%s: %s" % (type(exc).__name__, exc)
+                summary["errors"].append("query #%s: %s" % (t["id"], msg))
+                log_fn("  ✗ %s q#%s %s → %s（保留 pending）" % (tag, t["id"], str(t["query"])[:50], msg[:200]))
+                continue
+
+            found = {}
+            hit = blk = kn = 0
+            for r in results:
+                if not isinstance(r, dict):
+                    continue
+                url = str(r.get("url") or "").strip()
+                if not url:
+                    continue
+                d = ht.dom_of(url)
+                if not d:
+                    continue
+                hit += 1
+                if blocked(d):
+                    blk += 1
+                    continue
+                rd = ht.root_domain(d)
+                if rd in known:
+                    kn += 1
+                    cid = root2id.get(rd)
+                    if cid and not dry_run:
+                        con.execute(
+                            "INSERT OR IGNORE INTO candidate_nodes "
+                            "(candidate_id, tree_node_id, query_id, hit_on) VALUES (?,?,?,?)",
+                            (cid, t["tree_node_id"], t["id"], today_s))
+                        summary["cross"] += 1
+                    continue
+                rec = found.setdefault(d, {"urls": [], "title": ""})
+                rec["urls"].append(url)
+                if not rec["title"]:
+                    rec["title"] = str(r.get("title") or "")[:70]
+
+            if not dry_run:
+                for d, v in found.items():
+                    cur = con.execute(
+                        """INSERT OR IGNORE INTO candidates
+                           (source,handle,repo,name,domain,website,company,location,gh_email,
+                            bio,stars,status,found_on,fetched,emails,servo_hits,
+                            contact_url,tree_node_id,bucket,root_domain)
+                           VALUES ('websearch',?,'',?,?,?,'','','',?,0,'new',?,0,'',0,?,?, 'unknown',?)""",
+                        (d, ht.clean_brand_name(d, ht.root_domain(d)), d, "https://" + d,
+                         "queue:%s" % t["tree_node_id"], today_s, v["urls"][0],
+                         t["tree_node_id"], ht.root_domain(d)))
+                    if cur.rowcount and cur.lastrowid:
+                        root2id[ht.root_domain(d)] = cur.lastrowid
+                        con.execute(
+                            "INSERT OR IGNORE INTO candidate_nodes "
+                            "(candidate_id, tree_node_id, query_id, hit_on) VALUES (?,?,?,?)",
+                            (cur.lastrowid, t["tree_node_id"], t["id"], today_s))
+                if t["id"]:
+                    con.execute(
+                        "UPDATE query_queue SET status='done', used_on=?, found_cnt=? WHERE id=?",
+                        (today_s, len(found), t["id"]))
+                con.commit()
+                known |= {ht.root_domain(d) for d in found}
+
+            summary["processed"] += 1
+            summary["new_domains"] += len(found)
+            meta_s = ""
+            if meta.get("served_by") or meta.get("rescued_from"):
+                meta_s = " served_by=%s" % (meta.get("served_by") or "-")
+                if meta.get("rescued_from"):
+                    meta_s += " rescued_from=%s" % meta.get("rescued_from")
+            log_fn("  %s命中%d 拦%d 旧%d → 新域名%d%s   q#%s %s" % (
+                tag, hit, blk, kn, len(found), meta_s, t["id"], str(t["query"])[:42]))
+            if delay:
+                time.sleep(float(delay))
+    finally:
+        con.close()
+
+    if summary["failed"]:
+        summary["ok"] = False
+        summary["error"] = "websearch_failed_queries"
+    log_fn("websearch fallback 合计：processed=%s/%s failed=%s 新域名=%s 跨树补标=%s" % (
+        summary["processed"], summary["queries"], summary["failed"],
+        summary["new_domains"], summary["cross"]))
+    return summary
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="v4.0-Shadow A 线 WebSearch 兜底采集")
+    ap.add_argument("--db", required=True, help="影子 SQLite 库路径")
+    ap.add_argument("--exclude-db", default="", help="只读参考库（主库）")
+    ap.add_argument("--batch-id", type=int, default=None, help="只消费该 batch_id 的 pending 查询词")
+    ap.add_argument("--limit", type=int, default=15, help="每条查询取结果数")
+    ap.add_argument("--delay", type=float, default=1.0, help="查询间隔秒（默认 1.0）")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    try:
+        summary = run_websearch_batch(
+            a.db, exclude_db=(a.exclude_db or None), batch_id=a.batch_id,
+            limit=a.limit, dry_run=a.dry_run, delay=a.delay)
+    except Exception as exc:  # noqa: BLE001
+        print("❌ websearch fallback 异常：%s: %s" % (type(exc).__name__, exc))
+        return 2
+    if summary.get("ok") is False:
+        print("⚠ websearch fallback 未全部完成：%s" % summary.get("error") or summary.get("errors"))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

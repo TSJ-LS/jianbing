@@ -446,16 +446,30 @@ def _read_balance(days=7):
         header = ["ts", "daily_key1", "instant_key1", "daily_key2", "instant_key2",
                   "daily_key3", "instant_key3"]
         data_lines = lines
+    def _opt_float(v):
+        s = str(v or "").strip()
+        if not s or s.upper() in ("NA", "N/A", "NULL", "-"):
+            return None
+        try:
+            return float(s)
+        except (TypeError, ValueError):
+            return None
+
     for ln in data_lines:
         vals = [c.strip() for c in ln.rstrip("\r\n").split(",")]
         r = dict(zip(header, vals))
         ts = (r.get("ts") or "").strip()
         if not ts or ts[:10] < cutoff:
             continue
+        daily_parts = [_opt_float(r.get("daily_key%d" % i)) for i in (1, 2, 3)]
+        instant_parts = [_opt_float(r.get("instant_key%d" % i)) for i in (1, 2, 3)]
+        # 任意 key 行为 NA 的采样点跳过，别把 NA 当 0 拉低当日最低值
+        if any(x is None for x in daily_parts) or any(x is None for x in instant_parts):
+            continue
         rows.append({
             "ts": ts,
-            "daily": _to_float(r.get("daily_key1")) + _to_float(r.get("daily_key2")) + _to_float(r.get("daily_key3")),
-            "instant": _to_float(r.get("instant_key1")) + _to_float(r.get("instant_key2")) + _to_float(r.get("instant_key3")),
+            "daily": sum(daily_parts),
+            "instant": sum(instant_parts),
         })
     return rows
 
@@ -466,7 +480,10 @@ def _latest_report():
         return None
     p = files[-1]
     try:
-        return {"name": p.name, "content": p.read_text(encoding="utf-8", errors="replace")}
+        raw = p.read_bytes().decode("utf-8", errors="replace")
+        # 报告文件可能被写成 \r\r\n（CRLF 二次转换）：统一成 LF，避免前端 Markdown 表格被空行打断
+        raw = raw.replace("\r\r\n", "\n").replace("\r\n", "\n").replace("\r", "\n")
+        return {"name": p.name, "content": raw}
     except OSError:
         return None
 
@@ -582,19 +599,21 @@ def api_overview(refresh: int = 0):
 
 
 @app.get("/api/activity")
-def api_activity(since: Optional[str] = None, limit: int = Query(100), type: Optional[str] = None):
+def api_activity(since: Optional[str] = None, limit: int = Query(100), type: Optional[str] = None,
+                 offset: int = 0):
     if since is None:
         since = (date.today() - timedelta(days=6)).isoformat()
     else:
         since = _validate_date_str(since, "since")
     limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
     con = get_conn(DB)
     try:
-        items = wb_activity.build_timeline(con, since=since, limit=limit, type_filter=type,
-                                           activity_path=ACTIVITY_FILE)
+        items = wb_activity.build_timeline(con, since=since, limit=min(5000, limit + offset),
+                                           type_filter=type, activity_path=ACTIVITY_FILE)
     finally:
         con.close()
-    return items
+    return items[offset: offset + limit]
 
 
 # ─────────────────────────── 出卡预览（严格只读） ───────────────────────────

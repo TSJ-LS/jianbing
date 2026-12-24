@@ -147,7 +147,7 @@ select.input { padding-right: 6px; }
 .light-dot.err { background: #DC2626; }
 .light-dot.muted { background: #94A3B8; }
 
-.report-md { font-size: 12px; color: var(--text-secondary); max-height: 360px; overflow: auto; line-height: 1.65; word-break: break-word; }
+.report-md { font-size: 12px; color: var(--text-secondary); max-height: none; overflow: visible; line-height: 1.65; word-break: break-word; }
 .report-md h4 { margin: 0 0 6px; font-size: 13px; color: var(--text-primary); }
 .report-md h5 { margin: 10px 0 4px; font-size: 12.5px; color: var(--text-primary); }
 .report-md blockquote { margin: 2px 0 6px; padding: 4px 8px; border-left: 3px solid var(--border-strong); background: var(--bg-subtle); border-radius: 4px; }
@@ -155,9 +155,19 @@ select.input { padding-right: 6px; }
 .report-md .md-li { margin: 2px 0; padding-left: 4px; }
 .report-md .md-gap { height: 4px; }
 .report-md code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-subtle); border-radius: 4px; padding: 1px 4px; }
-.report-md .md-table { border-collapse: collapse; width: 100%; margin: 6px 0 8px; font-size: 11.5px; }
-.report-md .md-table th { text-align: left; background: var(--bg-subtle); color: var(--text-primary); padding: 4px 6px; border-bottom: 1px solid var(--border-strong); }
-.report-md .md-table td { padding: 3px 6px; border-bottom: 1px solid var(--border-default); }
+.report-md .md-table { border-collapse: collapse; width: 100%; margin: 6px 0 10px; font-size: 11.5px; }
+.report-md .md-table th { text-align: left; background: var(--bg-subtle); color: var(--text-primary); padding: 5px 7px; border-bottom: 1px solid var(--border-strong); white-space: nowrap; }
+.report-md .md-table td { padding: 4px 7px; border-bottom: 1px solid var(--border-default); vertical-align: top; }
+.report-md .md-table .md-right { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.report-md .md-table .md-center { text-align: center; }
+/* 最新 3 日报告：章节折叠（默认收起，点章节展开） */
+.report-md .md-sec { border: 1px solid var(--border-default); border-radius: 8px; margin: 8px 0; background: var(--bg-subtle); overflow: hidden; }
+.report-md .md-sec > summary { cursor: pointer; list-style: none; padding: 8px 10px; font-size: 12.5px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 6px; }
+.report-md .md-sec > summary::-webkit-details-marker { display: none; }
+.report-md .md-sec > summary::before { content: "▸"; color: var(--text-muted); transition: transform .15s; display: inline-block; }
+.report-md .md-sec[open] > summary::before { transform: rotate(90deg); }
+.report-md .md-sec > summary:hover { background: var(--accent-soft); }
+.report-md .md-sec-body { padding: 2px 10px 10px; background: var(--bg-surface); border-top: 1px solid var(--border-default); }
 
 /* ── 最近动态 ── */
 .tl { display: flex; flex-direction: column; }
@@ -467,8 +477,8 @@ select.input { padding-right: 6px; }
         </div>
         <ol class="plan-list" id="plan-lines"></ol>
       </div>
-      <div class="card mt12">
-        <div class="card-title"><span>最近动态 <span class="sub">_activity.jsonl + 库内事件 · 按时间倒序</span></span>
+      <div class="card mt12" id="activity-card">
+        <div class="card-title"><span>最近动态 <span class="sub">_activity.jsonl + 库内事件 · 按时间倒序 · 每次加载 20 条</span></span>
           <span class="pill-group" id="activity-filters">
             <button class="pill active" data-afilter="all">全部</button>
             <button class="pill" data-afilter="candidate">线索变更</button>
@@ -480,7 +490,7 @@ select.input { padding-right: 6px; }
             <button class="pill" data-afilter="living_water">活水补词</button>
           </span>
         </div>
-        <div class="tl" id="activity-timeline"></div>
+        <div class="tl" id="activity-timeline"><div class="empty"><button class="btn sm" id="activity-load-btn">加载最近动态（20 条）</button><div class="sub mt6">滚动到此处也会自动加载 · 翻页每次 20 条</div></div></div>
       </div>
     </div>
     <div id="ov-pane-quota" class="hidden">
@@ -1096,6 +1106,7 @@ select.input { padding-right: 6px; }
   const state = {
     tab: 'overview',
     overview: null,
+    activity: { items: [], offset: 0, limit: 20, hasMore: false, loading: false, loaded: false, seq: 0 },
     tree: null,
     tg: null,
     tgFilter: 'all',
@@ -1285,9 +1296,24 @@ select.input { padding-right: 6px; }
   // ═════════════════════════ 1. 总控驾驶舱 ═════════════════════════
   async function loadOverviewTab() {
     await loadOverview(false);
+    maybeLoadActivityOnViewport();
+  }
+
+  function activityCardInView() {
+    const card = $('#activity-card');
+    if (!card || card.offsetParent === null) return false;
+    const r = card.getBoundingClientRect();
+    return r.bottom > 0 && r.top <= window.innerHeight + 80;
+  }
+
+  function maybeLoadActivityOnViewport() {
+    if (state.tab !== 'overview' || state.activity.loaded || state.activity.loading) return;
+    if (activityCardInView()) loadActivity(true);
   }
 
   async function loadOverview(forceRefresh) {
+    const btn = $('#btn-refresh-quota');
+    if (forceRefresh && btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
     try {
       const data = await api('/api/overview' + (forceRefresh ? '?refresh=1' : ''));
       state.overview = data;
@@ -1295,8 +1321,9 @@ select.input { padding-right: 6px; }
       if (forceRefresh) toast('实时额度已刷新');
     } catch (e) {
       toast('总览加载失败：' + e.message, 'err');
+    } finally {
+      if (forceRefresh && btn) { btn.disabled = false; btn.textContent = '刷新实时额度'; }
     }
-    loadActivity();
   }
 
   function renderOverview() {
@@ -1314,12 +1341,23 @@ select.input { padding-right: 6px; }
         '<div class="kpi-value">' + num(d.replies_pending_count) + '</div><div class="kpi-sub">回信 / 转介 / OOO / 退信 · 人工确认才入账</div></div>' +
       '<div class="kpi kpi-click" data-go="leads-terminal" title="点击看非鬼屋终端现货"><div class="kpi-label">非鬼屋终端现货 <span class="kpi-arrow">→</span></div>' +
         '<div class="kpi-value">' + num(d.non_anim_terminal_stock) + '</div><div class="kpi-sub">已深背调可出卡 · 全部终端现货 ' + num(pools.inv_terminal) + ' 家</div></div>';
-
     $('#plan-lines').innerHTML = (d.plan || []).map(line => '<li>' + esc(line) + '</li>').join('');
 
     const balanceRows = (d.balance && d.balance.days) || [];
-    const daySeries = aggregateBalanceByDay(balanceRows);
-    $('#balance-sub').textContent = daySeries.length ? ('按日聚合 · 当日最低余额 · 来源 ' + ((d.balance && d.balance.source) || '')) : '';
+    let daySeries = aggregateBalanceByDay(balanceRows);
+    const liveDay = String(d.server_time || '').slice(0, 10);
+    if (q.ok && liveDay) {
+      const livePoint = { day: liveDay, daily: num(q.daily), instant: num(q.instant), live: true };
+      const idx = daySeries.findIndex(x => x.day === liveDay);
+      if (idx >= 0) daySeries[idx] = Object.assign({}, daySeries[idx], livePoint);
+      else daySeries.push(livePoint);
+      daySeries.sort((a, b) => String(a.day).localeCompare(String(b.day)));
+      daySeries = daySeries.slice(-7);
+    }
+    const liveTxt = q.ok ? ('今日实时 daily=' + num(q.daily) + ' / instant=' + num(q.instant) +
+      (q.fetched_at ? ' · 刷新于 ' + String(q.fetched_at).slice(11, 19) : '')) : '实时额度查询失败';
+    $('#balance-sub').textContent = (daySeries.length ? ('按日聚合 · 历史当日最低余额 · 今日用实时值 · 来源 ' + ((d.balance && d.balance.source) || '')) : '') +
+      (q.ok ? ' · ' + liveTxt : '');
     $('#balance-chart').innerHTML = chartSvg(daySeries);
 
     const keys = d.api_keys || [];
@@ -1335,6 +1373,7 @@ select.input { padding-right: 6px; }
     $('#report-name').textContent = rep ? rep.name : '暂无报告';
     if (rep) { $('#report-content').innerHTML = renderReportMd(rep.content); }
     else { $('#report-content').textContent = '04-报告/ 下暂无《报告-*-近3天.md》'; }
+    maybeLoadActivityOnViewport();
     $('#topbar-note').textContent = '服务时间 ' + (d.server_time || '') + ' · ' + (d.schedule_note || '');
   }
 
@@ -1376,39 +1415,96 @@ select.input { padding-right: 6px; }
   }
 
   function inlineMd(t) {
-    return t.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/`([^`]+)`/g, '<code>$1</code>');
+    return String(t).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/`([^`]+)`/g, '<code>$1</code>');
   }
 
   function renderReportMd(text) {
-    const lines = String(text || '').split(/\r?\n/);
+    const rawLines = String(text || '').replace(/\r\r\n/g, '\n').replace(/\r\n?/g, '\n').split('\n');
     const isRow = (ln) => /^\s*\|.*\|\s*$/.test(ln);
-    let html = '';
-    let i = 0;
-    while (i < lines.length) {
-      if (isRow(lines[i])) {
-        const block = [];
-        while (i < lines.length && isRow(lines[i])) { block.push(lines[i]); i++; }
-        const split = (ln) => ln.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
-        const rows = block.map(split).filter(r => !r.every(c => /^:?-{2,}:?$/.test(c) || c === ''));
-        if (rows.length) {
-          html += '<table class="md-table"><thead><tr>' + rows[0].map(c => '<th>' + inlineMd(esc(c)) + '</th>').join('') + '</tr></thead><tbody>';
-          rows.slice(1).forEach(r => {
-            html += '<tr>' + r.map(c => '<td>' + inlineMd(esc(c)) + '</td>').join('') + '</tr>';
-          });
-          html += '</tbody></table>';
-        }
-        continue;
+    const split = (ln) => ln.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+    const isSep = (cells) => cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c.trim()));
+    // 兼容历史报告中的空行（\r\r\n 转换后的双换行）：表格行之间的空行直接忽略，普通段落空行保留
+    const lines = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const ln = rawLines[i];
+      if (ln.trim() === '' && lines.length && isRow(lines[lines.length - 1])) {
+        let j = i + 1;
+        while (j < rawLines.length && rawLines[j].trim() === '') j++;
+        if (j < rawLines.length && isRow(rawLines[j])) continue;
       }
-      const rawLine = lines[i];
-      const t = inlineMd(esc(rawLine));
-      if (/^#{1,3}\s+/.test(rawLine)) html += '<h5>' + inlineMd(esc(rawLine.replace(/^#{1,3}\s+/, ''))) + '</h5>';
-      else if (/^>\s?/.test(rawLine)) html += '<blockquote>' + inlineMd(esc(rawLine.replace(/^>\s?/, ''))) + '</blockquote>';
-      else if (/^\s*[-*]\s+/.test(rawLine)) html += '<div class="md-li">• ' + inlineMd(esc(rawLine.replace(/^\s*[-*]\s+/, ''))) + '</div>';
-      else if (/^\s*\d+\.\s+/.test(rawLine)) html += '<div class="md-li">' + t + '</div>';
-      else if (rawLine.trim() === '') html += '<div class="md-gap"></div>';
-      else html += '<p>' + t + '</p>';
-      i++;
+      lines.push(ln);
     }
+
+    function renderLines(arr) {
+      let html = '';
+      let i = 0;
+      while (i < arr.length) {
+        if (isRow(arr[i])) {
+          const block = [];
+          while (i < arr.length && isRow(arr[i])) { block.push(arr[i]); i++; }
+          const rawRows = block.map(split).filter(cells => cells.some(c => c !== ''));
+          let aligns = [];
+          let rows = rawRows;
+          if (rawRows.length >= 2 && isSep(rawRows[1])) {
+            aligns = rawRows[1].map(c => {
+              const s = c.trim();
+              if (s.startsWith(':') && s.endsWith(':')) return 'center';
+              if (s.endsWith(':')) return 'right';
+              return 'left';
+            });
+            rows = [rawRows[0]].concat(rawRows.slice(2));
+          }
+          const cellClass = (idx) => {
+            const a = aligns[idx] || 'left';
+            if (a === 'right') return ' class="md-right"';
+            if (a === 'center') return ' class="md-center"';
+            return '';
+          };
+          if (rows.length) {
+            const ncols = Math.max(...rows.map(r => r.length));
+            const pad = (r) => { const out = r.slice(); while (out.length < ncols) out.push(''); return out.slice(0, ncols); };
+            html += '<table class="md-table"><thead><tr>' + pad(rows[0]).map((c, idx) => '<th' + cellClass(idx) + '>' + inlineMd(esc(c)) + '</th>').join('') + '</tr></thead><tbody>';
+            rows.slice(1).forEach(r => {
+              html += '<tr>' + pad(r).map((c, idx) => '<td' + cellClass(idx) + '>' + inlineMd(esc(c)) + '</td>').join('') + '</tr>';
+            });
+            html += '</tbody></table>';
+          }
+          continue;
+        }
+        const rawLine = arr[i];
+        const t = inlineMd(esc(rawLine));
+        if (/^#{1,3}\s+/.test(rawLine)) html += '<h5>' + inlineMd(esc(rawLine.replace(/^#{1,3}\s+/, ''))) + '</h5>';
+        else if (/^>\s?/.test(rawLine)) html += '<blockquote>' + inlineMd(esc(rawLine.replace(/^>\s?/, ''))) + '</blockquote>';
+        else if (/^\s*[-*]\s+/.test(rawLine)) html += '<div class="md-li">• ' + inlineMd(esc(rawLine.replace(/^\s*[-*]\s+/, ''))) + '</div>';
+        else if (/^\s*\d+\.\s+/.test(rawLine)) html += '<div class="md-li">' + t + '</div>';
+        else if (rawLine.trim() === '') html += '<div class="md-gap"></div>';
+        else html += '<p>' + t + '</p>';
+        i++;
+      }
+      return html;
+    }
+
+    // 按 "## " 章节拆成折叠模块（默认收起，点章节标题展开）
+    const preamble = [];
+    const sections = [];
+    let cur = null;
+    lines.forEach(ln => {
+      const m = /^##\s+(.+?)\s*$/.exec(ln);
+      if (m) {
+        cur = { title: m[1], lines: [] };
+        sections.push(cur);
+      } else if (cur) {
+        cur.lines.push(ln);
+      } else {
+        preamble.push(ln);
+      }
+    });
+    let html = preamble.length ? renderLines(preamble) : '';
+    if (!sections.length) return html || renderLines(lines);
+    html += sections.map(sec =>
+      '<details class="md-sec"><summary>' + inlineMd(esc(sec.title)) + '</summary>' +
+      '<div class="md-sec-body">' + renderLines(sec.lines) + '</div></details>'
+    ).join('');
     return html;
   }
 
@@ -1427,24 +1523,67 @@ select.input { padding-right: 6px; }
   };
   const GROUP_BADGE = { candidate: 'info', draft: 'ok', config: 'warn', feedback: 'muted', reply: 'info', followup: 'warn', living_water: 'warn' };
 
-  async function loadActivity() {
+  function renderActivity() {
+    const box = $('#activity-timeline');
+    const st = state.activity;
+    if (!box) return;
+    if (!st.items.length) {
+      box.innerHTML = st.loading ? '<div class="empty">正在加载最近动态…</div>' : '<div class="empty">近 7 天暂无动态</div>';
+      return;
+    }
+    box.innerHTML = st.items.map(it => {
+      const day = it.precision === 'day';
+      const time = day ? ('当日 ' + esc(String(it.time || '').slice(0, 10))) : esc(String(it.time || '').replace('T', ' ').slice(0, 16));
+      const label = TYPE_LABELS[it.type] || it.type;
+      return '<div class="tl-item"><div class="tl-time">' + time + '</div><div class="tl-body">' +
+        '<div class="tl-head"><span class="badge ' + (GROUP_BADGE[it.group] || 'muted') + '">' + esc(label) + '</span>' +
+        '<strong>' + esc(it.company || '—') + '</strong><span class="muted">#' + esc(it.entity_id == null ? '' : it.entity_id) + '</span>' +
+        '<span class="muted">' + esc(it.actor || '') + '</span></div>' +
+        '<div class="tl-detail">' + esc(it.detail || '') + '</div></div></div>';
+    }).join('') +
+      '<div class="row" style="justify-content:center;padding:10px 0">' +
+      (st.hasMore
+        ? '<button class="btn sm" id="activity-more">' + (st.loading ? '加载中…' : '加载更多（已加载 ' + st.items.length + ' 条）') + '</button>'
+        : '<span class="muted" style="font-size:11px">已全部加载（' + st.items.length + ' 条）</span>') +
+      '</div>';
+  }
+
+  async function loadActivity(reset) {
+    const box = $('#activity-timeline');
+    const wantReset = reset === true || !state.activity.loaded;
+    if (wantReset) {
+      const seq = state.activity.seq + 1;
+      state.activity = { items: [], offset: 0, limit: 20, hasMore: false, loading: false, loaded: false, seq: seq };
+      if (box) box.innerHTML = '<div class="empty">正在加载最近动态…</div>';
+    }
+    const st = state.activity;
+    if (st.loading) return;
+    if (!wantReset && st.loaded && !st.hasMore) return;
+    st.loading = true;
+    if (box) {
+      const more = $('#activity-more');
+      if (more) { more.disabled = true; more.textContent = '加载中…'; }
+    }
+    const seq = st.seq;
+    const offset = wantReset ? 0 : st.offset;
     try {
-      const qs = '?limit=100' + (state.activityFilter !== 'all' ? '&type=' + encodeURIComponent(state.activityFilter) : '');
+      const qs = '?limit=' + (st.limit + 1) + '&offset=' + offset +
+        (state.activityFilter !== 'all' ? '&type=' + encodeURIComponent(state.activityFilter) : '');
       const items = await api('/api/activity' + qs);
-      const box = $('#activity-timeline');
-      if (!items.length) { box.innerHTML = '<div class="empty">近 7 天暂无动态</div>'; return; }
-      box.innerHTML = items.map(it => {
-        const day = it.precision === 'day';
-        const time = day ? ('当日 ' + esc(String(it.time || '').slice(0, 10))) : esc(String(it.time || '').replace('T', ' ').slice(0, 16));
-        const label = TYPE_LABELS[it.type] || it.type;
-        return '<div class="tl-item"><div class="tl-time">' + time + '</div><div class="tl-body">' +
-          '<div class="tl-head"><span class="badge ' + (GROUP_BADGE[it.group] || 'muted') + '">' + esc(label) + '</span>' +
-          '<strong>' + esc(it.company || '—') + '</strong><span class="muted">#' + esc(it.entity_id == null ? '' : it.entity_id) + '</span>' +
-          '<span class="muted">' + esc(it.actor || '') + '</span></div>' +
-          '<div class="tl-detail">' + esc(it.detail || '') + '</div></div></div>';
-      }).join('');
+      if (seq !== state.activity.seq) return;
+      const arr = Array.isArray(items) ? items : [];
+      const hasMore = arr.length > st.limit;
+      const page = hasMore ? arr.slice(0, st.limit) : arr;
+      st.items = wantReset ? page : st.items.concat(page);
+      st.offset = st.items.length;
+      st.hasMore = hasMore;
+      st.loaded = true;
+      st.loading = false;
+      renderActivity();
     } catch (e) {
-      $('#activity-timeline').innerHTML = '<div class="empty">动态加载失败：' + esc(e.message) + '</div>';
+      if (seq !== state.activity.seq) return;
+      st.loading = false;
+      if (box) box.innerHTML = '<div class="empty">动态加载失败：' + esc(e.message) + '</div>';
     }
   }
 
@@ -3655,8 +3794,9 @@ select.input { padding-right: 6px; }
       const keyChips = [['live_terminal', '存活终端'], ['with_email', '有邮箱'], ['verified_ok', '验活通过'], ['drafted', '已出卡']]
         .map(p => '<span class="shadow-chip">' + esc(p[0] + '（' + p[1] + '）') + ' <b>' + esc(num(bm[p[0]])) + '</b></span>').join('');
       const acts = [];
-      if (status === 'proposed') {
-        acts.push('<button class="btn sm primary" data-shadow-action="batch-approve" data-batch-id="' + esc(bid) + '">批准并立即执行（run_now）</button>');
+      if (status === 'proposed' || status === 'failed') {
+        acts.push('<button class="btn sm primary" data-shadow-action="batch-approve" data-batch-id="' + esc(bid) + '">' +
+          (status === 'failed' ? '重试并执行（DeepSeek 搜索兜底）' : '批准并立即执行（run_now）') + '</button>');
       }
       if (['approved', 'running', 'evaluated'].includes(status)) {
         acts.push('<button class="btn sm" data-shadow-action="batch-evaluate" data-batch-id="' + esc(bid) + '">刷新评估</button>');
@@ -3688,7 +3828,7 @@ select.input { padding-right: 6px; }
       const diag = Array.isArray(ev.diagnostic_codes) ? ev.diagnostic_codes.map(x => shadowZh(x)).join(', ') : String(ev.diagnostic_codes || '');
       return '<div class="shadow-batch" data-batch-id="' + esc(bid) + '">' +
         '<div class="shadow-card-title"><b>' + esc(b.code || ('#' + bid)) + '</b>' +
-          ' <span class="badge ' + (status === 'proposed' ? 'warn' : (status === 'promoted' ? 'ok' : 'muted')) + '">' + esc(shadowZh(status)) + '</span>' +
+          ' <span class="badge ' + (status === 'proposed' ? 'warn' : (status === 'failed' ? 'err' : (status === 'promoted' ? 'ok' : 'muted'))) + '">' + esc(shadowZh(status)) + '</span>' +
           ' <span class="badge info">' + esc(shadowZh(b.mode || '')) + '</span>' +
           ' <span class="mono muted">target_tree_node_id（目标树节点）' + esc(b.target_tree_node_id || '—') + '</span></div>' +
         '<div class="row mt8">' + acts.join(' ') + '</div>' +
@@ -3869,7 +4009,7 @@ select.input { padding-right: 6px; }
     if (action === 'batch-approve') {
       return confirmDialog({
         title: '确认批准并立即执行',
-        html: '将批准批次 #' + esc(id) + ' 并立即入队 <b>run_batch</b>（run_now=true），会消耗采集/背调额度并写入影子库，<b>不会写主库</b>。',
+        html: '将批准/重试批次 #' + esc(id) + ' 并立即入队 <b>run_batch</b>（run_now=true）；Tavily 432 时自动走 <b>DeepSeek Search API</b> 兜底，会消耗采集/背调额度并写入影子库，<b>不会写主库</b>。',
         confirmText: '确认批准并执行', danger: true
       });
     }
@@ -4107,14 +4247,27 @@ select.input { padding-right: 6px; }
       $$('#overview-subtabs .seg-btn').forEach(x => x.classList.toggle('active', x === b));
       $('#ov-pane-today').classList.toggle('hidden', sub !== 'today');
       $('#ov-pane-quota').classList.toggle('hidden', sub !== 'quota');
+      if (sub === 'today') maybeLoadActivityOnViewport();
     });
     $('#activity-filters').addEventListener('click', (ev) => {
       const b = ev.target.closest('[data-afilter]');
       if (!b) return;
       state.activityFilter = b.getAttribute('data-afilter');
       $$('#activity-filters .pill').forEach(x => x.classList.toggle('active', x === b));
-      loadActivity();
+      loadActivity(true);
     });
+    $('#activity-timeline').addEventListener('click', (ev) => {
+      if (ev.target.closest('#activity-load-btn')) { loadActivity(true); return; }
+      if (ev.target.closest('#activity-more')) loadActivity(false);
+    });
+    window.addEventListener('scroll', () => {
+      if (state.tab !== 'overview') return;
+      if (!state.activity.loaded) { maybeLoadActivityOnViewport(); return; }
+      const more = $('#activity-more');
+      if (!more || state.activity.loading || !state.activity.hasMore) return;
+      const r = more.getBoundingClientRect();
+      if (r.top <= window.innerHeight + 120 && r.bottom >= 0) loadActivity(false);
+    }, { passive: true });
 
     // 线索
     $('#lead-stages').addEventListener('click', (ev) => {

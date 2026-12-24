@@ -6217,6 +6217,297 @@ def test_shadow_phase4_cards_and_promote():
               "changed=%s" % [k for k in set(before) | set(after) if before.get(k) != after.get(k)])
 
 
+def test_shadow_websearch_fallback():
+    print("\n[M25] Shadow websearch 兜底（Tavily 432 自动切 DeepSeek Search API）")
+    from workbench import shadow_websearch as sws
+    from workbench import shadow_worker as sw
+    from workbench import shadow_trees as st
+
+    with tempfile.TemporaryDirectory(prefix="wb_shadow_ws_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(tmp) / "shadow_ws.db"
+            shadow_activity = out / "_shadow_activity.jsonl"
+            wbapp.shadow_db.init_shadow_db(db_path=shadow_path, main_db_path=dst,
+                                           sources_path=tools / "sources.json")
+            con = sqlite3.connect(str(shadow_path))
+            con.row_factory = sqlite3.Row
+
+            def new_batch(code, mode="fission"):
+                cur = con.execute(
+                    "INSERT INTO living_water_batches(code,trigger_type,mode,target_tree_node_id,"
+                    "parent_tree_node_id,bucket_hint,seed_candidate_ids,hypothesis,status,decision_note,"
+                    "created_at,updated_at) VALUES (?, 'manual_new_branch',?,"
+                    "'industry/animatronics','industry','terminal','[]','h','approved','',?,?)",
+                    (code, mode, sw._now_iso(), sw._now_iso()))
+                con.commit()
+                return int(cur.lastrowid)
+
+            def add_query(bid, q, bucket="terminal"):
+                cur = con.execute(
+                    "INSERT INTO query_queue(tree_node_id,bucket_hint,query,status,batch_id,origin,"
+                    "approval_status) VALUES ('industry/animatronics',?,?, 'pending',?,'shadow_test','approved')",
+                    (bucket, q, bid))
+                con.commit()
+                return int(cur.lastrowid)
+
+            # 主库已有主域（只读引用，用于验证 --exclude-db 跨库去重）
+            mcon = sqlite3.connect(str(dst))
+            main_row = mcon.execute(
+                "SELECT COALESCE(root_domain, domain) FROM candidates "
+                "WHERE COALESCE(root_domain, domain)<>'' LIMIT 1").fetchone()
+            main_root = str(main_row[0]).strip().lower() if main_row else "main-known.example"
+            mcon.close()
+
+            # ① 采集 + 过滤 + 主域去重 + 只写影子库 + query 标 done
+            con.execute(
+                "INSERT INTO candidates(source,handle,name,domain,root_domain,bucket,status,"
+                "tree_node_id) VALUES ('tavily','h-known','Known','known-shadow.example',"
+                "'known-shadow.example','terminal','new','industry/animatronics')")
+            con.commit()
+            b1 = new_batch("LW-WS-01")
+            q1 = add_query(b1, "robot kit new fallback query one")
+            q2 = add_query(b1, "robot kit new fallback query two")
+
+            calls = []
+
+            def fake_search(q, limit):
+                calls.append((q, limit))
+                if "one" in q:
+                    return {"results": [
+                        {"url": "https://www.new-fallback-a.example/kit", "title": "New A"},
+                        {"url": "https://new-fallback-a.example/other", "title": "New A dup"},
+                        {"url": "https://known-shadow.example/x", "title": "Known shadow"},
+                        {"url": "https://%s/x" % main_root, "title": "Known main"},
+                        {"url": "https://en.wikipedia.org/wiki/Foo", "title": "Blocked wiki"},
+                    ], "meta": {"served_by": "deepseek_search", "endpoint": "https://api.deepseek.com/v1/tools/search"}}
+                return [{"url": "https://new-fallback-b.example/y", "title": "New B"}]
+
+            logs = []
+            res = sws.run_websearch_batch(
+                shadow_path, exclude_db=str(dst), batch_id=b1, search_fn=fake_search,
+                limit=10, today="2026-12-24", log_fn=logs.append)
+            new_rows = [dict(r) for r in con.execute(
+                "SELECT domain, root_domain, source, tree_node_id FROM candidates "
+                "WHERE domain IN ('new-fallback-a.example','new-fallback-b.example') ORDER BY domain")]
+            qrows = [dict(r) for r in con.execute(
+                "SELECT id,status,found_cnt,used_on FROM query_queue WHERE id IN (?,?) ORDER BY id", (q1, q2))]
+            cn_rows = [dict(r) for r in con.execute(
+                "SELECT candidate_id,tree_node_id,query_id FROM candidate_nodes WHERE query_id IN (?,?)", (q1, q2))]
+            blocked_rows = con.execute(
+                "SELECT COUNT(*) FROM candidates WHERE domain IN ('known-shadow.example','%s','en.wikipedia.org')"
+                % main_root).fetchone()[0]
+            check("M25 websearch 兜底采集：过滤拦截/跨库主域去重/同主域去重，只写影子库新域名 2 家（source=websearch）",
+                  res.get("ok") is True and res.get("processed") == 2 and res.get("failed") == 0
+                  and res.get("new_domains") == 2 and len(new_rows) == 2
+                  and all(r["source"] == "websearch" for r in new_rows)
+                  and blocked_rows == 1,  # 只有原先插入的 known-shadow 那一行；主库/拦截域名未写入
+                  "res=%s rows=%s blocked_rows=%s" % (res, new_rows, blocked_rows))
+            check("M25 websearch 兜底：query_queue 两条都标 done + found_cnt + used_on，candidate_nodes 建血缘（含跨树补标）",
+                  all(r["status"] == "done" and r["found_cnt"] == 1 and r["used_on"] == "2026-12-24" for r in qrows)
+                  and len(cn_rows) == 3 and res.get("cross") == 1,
+                  "qrows=%s cn=%s" % (qrows, cn_rows))
+            check("M25 websearch 兜底：日志透出 served_by=deepseek_search",
+                  any("served_by=deepseek_search" in x for x in logs), str(logs[:2]))
+
+            # ② 失败查询保持 pending、不标 done，返回 ok=False
+            b2 = new_batch("LW-WS-02")
+            q_fail = add_query(b2, "websearch failing query")
+
+            def fail_search(q, limit):
+                raise RuntimeError("web_search 失败：HTTP 500")
+
+            res_fail = sws.run_websearch_batch(
+                shadow_path, exclude_db=str(dst), batch_id=b2, search_fn=fail_search,
+                limit=5, today="2026-12-24", log_fn=lambda *_: None)
+            q_fail_row = dict(con.execute("SELECT status FROM query_queue WHERE id=?", (q_fail,)).fetchone())
+            check("M25 websearch 兜底失败：保留 pending 可重试 + ok=False/failed=1，不写候选",
+                  res_fail.get("ok") is False and res_fail.get("failed") == 1
+                  and res_fail.get("processed") == 0 and q_fail_row["status"] == "pending",
+                  "res=%s q=%s" % (res_fail, q_fail_row))
+
+            # ③ Worker：harvest_tavily rc=3 → 自动调用 shadow_websearch.py，成功继续后续 4 步
+            b3 = new_batch("LW-WS-03", "new_branch")
+            add_query(b3, "worker fallback success query")
+            cmds = []
+
+            class _R:
+                def __init__(self, returncode, stdout="ok", stderr=""):
+                    self.returncode = returncode
+                    self.stdout = stdout
+                    self.stderr = stderr
+
+            def runner_ok(cmd, cwd=None, timeout=None):
+                cmd_s = [str(x) for x in cmd]
+                cmds.append(cmd_s)
+                if Path(cmd_s[1]).name == "harvest_tavily.py":
+                    return _R(3, "本次消费 1 条查询\n⚠ key 受限（HTTP 432）")
+                return _R(0, "ok")
+
+            res_b3 = sw.run_batch_job(
+                con, {"batch_id": b3}, runner=runner_ok,
+                llm_fn=lambda *a, **k: {"f_what": "做什么", "f_hook": "切入点", "f_pain": "痛点"},
+                db_path=shadow_path, main_db_path=dst, activity_path=shadow_activity)
+            con.commit()
+            b3_row = dict(con.execute("SELECT status FROM living_water_batches WHERE id=?", (b3,)).fetchone())
+            step_names = [Path(c[1]).name for c in cmds if len(c) > 1]
+            fb_cmd = cmds[1] if len(cmds) > 1 else []
+            fb_flags = (fb_cmd[fb_cmd.index("--db") + 1] == str(shadow_path)
+                        if "--db" in fb_cmd and fb_cmd.index("--db") + 1 < len(fb_cmd) else False)
+            excl_ok = (fb_cmd[fb_cmd.index("--exclude-db") + 1] == str(dst)
+                       if "--exclude-db" in fb_cmd and fb_cmd.index("--exclude-db") + 1 < len(fb_cmd) else False)
+            bid_ok = (fb_cmd[fb_cmd.index("--batch-id") + 1] == str(b3)
+                      if "--batch-id" in fb_cmd and fb_cmd.index("--batch-id") + 1 < len(fb_cmd) else False)
+            check("M25 Worker：harvest_tavily rc=3 自动切 shadow_websearch.py（带 --db/--exclude-db/--batch-id），成功后继续 4 步",
+                  (res_b3.get("result") or {}).get("ok") is True
+                  and (res_b3.get("result") or {}).get("websearch_fallback", {}).get("used") is True
+                  and step_names == ["harvest_tavily.py", "shadow_websearch.py", "enrich_candidates.py",
+                                     "classify.py", "deep_probe.py", "email_hunt.py"]
+                  and fb_flags and excl_ok and bid_ok and b3_row["status"] == "evaluated",
+                  "res_ok=%s steps=%s fb=%s batch=%s" % (
+                      (res_b3.get("result") or {}).get("ok"), step_names, fb_cmd, b3_row))
+
+            # ④ Worker：兜底也失败 → 批次回写 failed（不再卡 running），失败步骤明确
+            b4 = new_batch("LW-WS-04", "new_branch")
+            add_query(b4, "worker fallback failure query")
+
+            def runner_fail(cmd, cwd=None, timeout=None):
+                cmd_s = [str(x) for x in cmd]
+                if Path(cmd_s[1]).name == "harvest_tavily.py":
+                    return _R(3, "⚠ key 受限（HTTP 432）")
+                if Path(cmd_s[1]).name == "shadow_websearch.py":
+                    return _R(2, "❌ websearch failed")
+                return _R(0, "ok")
+
+            res_b4 = sw.run_batch_job(
+                con, {"batch_id": b4}, runner=runner_fail, llm_fn=lambda *a, **k: {},
+                db_path=shadow_path, main_db_path=dst, activity_path=shadow_activity)
+            con.commit()
+            b4_row = dict(con.execute("SELECT status FROM living_water_batches WHERE id=?", (b4,)).fetchone())
+            check("M25 Worker：websearch 兜底失败 → 批次回写 failed（不再卡 running）且 failed_step=websearch_fallback",
+                  (res_b4.get("result") or {}).get("ok") is False
+                  and (res_b4.get("result") or {}).get("failed_step") == "websearch_fallback"
+                  and (res_b4.get("result") or {}).get("websearch_fallback", {}).get("used") is True
+                  and b4_row["status"] == "failed",
+                  "res=%s batch=%s" % ((res_b4.get("result") or {}).get("failed_step"), b4_row))
+
+            # ④b 重试已消费完查询词的失败批次：跳过 harvest_tavily，从 enrich 继续
+            b5 = new_batch("LW-WS-05", "fission")
+            q5 = add_query(b5, "already harvested query")
+            con.execute("UPDATE query_queue SET status='done', used_on='2026-12-23', found_cnt=2 WHERE id=?", (q5,))
+            con.execute("INSERT INTO candidates(source,handle,name,domain,root_domain,bucket,status,"
+                        "tree_node_id) VALUES ('websearch','h-life','Life Co','life-cycle.example',"
+                        "'life-cycle.example','terminal','new','industry/animatronics')")
+            con.commit()
+            cmds5 = []
+
+            def runner_retry(cmd, cwd=None, timeout=None):
+                cmd_s = [str(x) for x in cmd]
+                cmds5.append(cmd_s)
+                return _R(0, "ok")
+
+            res_b5 = sw.run_batch_job(
+                con, {"batch_id": b5}, runner=runner_retry, llm_fn=lambda *a, **k: {},
+                db_path=shadow_path, main_db_path=dst, activity_path=shadow_activity)
+            con.commit()
+            b5_row = dict(con.execute("SELECT status FROM living_water_batches WHERE id=?", (b5,)).fetchone())
+            names5 = [Path(c[1]).name for c in cmds5 if len(c) > 1]
+            check("M25 重试已消费查询词的批次：跳过 harvest_tavily 从 enrich 继续并评估，不卡 rc=1",
+                  (res_b5.get("result") or {}).get("ok") is True
+                  and names5 == ["enrich_candidates.py", "classify.py", "deep_probe.py", "email_hunt.py"]
+                  and "harvest_tavily skipped" in (res_b5.get("log_text") or "")
+                  and b5_row["status"] == "evaluated",
+                  "names=%s batch=%s" % (names5, b5_row))
+
+            # ⑤ failed 批次允许重新审批（重试入口），不再只能新建
+            retry_out = st.shadow_approve_batch(con, b4, note="retry via websearch", actor="user",
+                                                activity_path=shadow_activity)
+            b4_after = dict(con.execute("SELECT status,approved_at FROM living_water_batches WHERE id=?", (b4,)).fetchone())
+            check("M25 failed 批次可重新审批重试（proposed/failed 均允许，状态回 approved）",
+                  b4_after["status"] == "approved" and retry_out.get("approved_queries") == 0,
+                  "after=%s out=%s" % (b4_after, {k: retry_out.get(k) for k in ("status", "approved_queries")}))
+
+            sws_src = (ROOT / "workbench" / "shadow_websearch.py").read_text(encoding="utf-8")
+            check("M25 兜底实现走工作台同源 DeepSeek API Search（/v1/tools/search），不依赖 Hermes web_search 工具",
+                  "/v1/tools/search" in sws_src and "tools.web_tools" not in sws_src
+                  and "web_search_tool" not in sws_src and "_deepseek_search" in sws_src,
+                  "deepseek_search=%s hermes_ref=%s" % ("_deepseek_search" in sws_src, "web_search_tool" in sws_src))
+            html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+            check("M25 前端：failed 批次展示「重试并执行（DeepSeek 搜索兜底）」，确认框说明自动 DeepSeek Search API 兜底",
+                  "重试并执行（DeepSeek 搜索兜底）" in html and "自动走 <b>DeepSeek Search API</b> 兜底" in html,
+                  "")
+            con.close()
+
+def test_overview_lazy_fold_report_quota():
+    print("\n[M26] 总控驾驶舱：动态懒加载分页 / 3 日报告章节折叠与对齐 / 今日实时额度")
+    with tempfile.TemporaryDirectory(prefix="wb_ov26_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            rdir = Path(tmp) / "rep"
+            rdir.mkdir(parents=True, exist_ok=True)
+            today = date.today().isoformat()
+            (rdir / ("报告-%s-近3天.md" % today)).write_bytes((
+                "# 测试报告\n\n> 口径\n\n## 一、采集\n\n| 树节点 | 新增 | 占比 |\n"
+                "|---|---:|---:|\n"
+                "| ecosystem/kit-shop | 132 | 24% |\n"
+                "| industry/ptz | 68 | 12% |\n\n## 二、分流\n\n| 桶 | 数量 |\n|---|---:|\n| terminal | 55 |\n"
+            ).replace("\n", "\r\r\n").encode("utf-8"))
+            bal = out / "balance_log.csv"
+            bal.write_text(
+                "ts,daily_key1,instant_key1,daily_key2,instant_key2,daily_key3,instant_key3\n"
+                "%s 10:00,10,50,10,50,10,50\n"
+                "%s 11:00,NA,NA,NA,NA,NA,NA\n"
+                "%s 12:00,0,2,0,95,NA,NA\n" % (today, today, today), encoding="utf-8")
+            with patch.object(wbapp, "REPORT_DIR", rdir), \
+                    patch.object(wbapp, "BALANCE_CSV", bal), \
+                    patch.object(wbapp, "_fetch_quota", return_value=(60, 197, True, 3)), \
+                    TestClient(wbapp.app) as client:
+                d = client.get("/api/overview", params={"refresh": 1}).json()
+                rep = (d.get("report") or {}).get("content", "")
+                check("M26 报告 CRLF 归一化：\\r\\r\\n 不再造成表格行间空行",
+                      "\r" not in rep
+                      and "| 树节点 | 新增 | 占比 |\n|---|---:|---:|\n| ecosystem/kit-shop | 132 | 24% |" in rep,
+                      repr(rep[:160]))
+                days = (d.get("balance") or {}).get("days") or []
+                check("M26 _read_balance 跳过含 NA 的采样点，不把 NA 当 0 拉低当日最低余额",
+                      len(days) == 1 and days[0]["daily"] == 30.0 and days[0]["instant"] == 150.0,
+                      str(days))
+                r_all = client.get("/api/activity", params={"limit": 10, "offset": 0}).json()
+                r_p1 = client.get("/api/activity", params={"limit": 5, "offset": 0}).json()
+                r_p2 = client.get("/api/activity", params={"limit": 5, "offset": 5}).json()
+                check("M26 /api/activity 支持 offset 分页（第一页 + 偏移 5 不重叠，与全量切片一致）",
+                      len(r_all) >= 10 and len(r_p1) == 5 and len(r_p2) == 5
+                      and r_p1 == r_all[:5] and r_p2 == r_all[5:10],
+                      "all=%d p1=%d p2=%d" % (len(r_all), len(r_p1), len(r_p2)))
+
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("M26 总控恢复原布局（不再有误加的 ov-mod 折叠）：4 行动卡 + 2 二级页签 + 今日/额度原结构齐全",
+          "data-ovmod" not in html and "data-ovtoggle" not in html and "ov-mod" not in html
+          and all(x in html for x in ('id="overview-actions"', 'id="overview-subtabs"', 'id="ov-pane-today"',
+                                      'id="ov-pane-quota"', 'id="activity-card"', 'id="activity-filters"',
+                                      'id="btn-refresh-quota"', 'id="btn-preview-card"',
+                                      'id="balance-chart"', 'id="report-content"')),
+          "")
+    check("M26 最近动态懒加载：卡片进入视口才加载首屏 · 每页 20 · offset 分页 + 加载更多",
+          "function activityCardInView" in html and "maybeLoadActivityOnViewport" in html
+          and "activityCardInView()) loadActivity(true)" in html
+          and "&offset=" in html and "limit: 20" in html and "limit + 1" in html
+          and "id=\"activity-more\"" in html and "id=\"activity-load-btn\"" in html
+          and "function loadActivity(reset)" in html
+          and "function loadActivity() {" not in html,
+          "")
+    check("M26 3 日报告章节折叠：## 章节 → details.md-sec 默认收起（无 open），点 summary 展开",
+          '<details class="md-sec">' in html and '<summary>' in html
+          and '<div class="md-sec-body">' in html and "sections.map(sec" in html
+          and 'md-sec\" open' not in html and '.report-md .md-sec[open]' in html,
+          "")
+    check("M26 报告表格解析：保留 separator 对齐（:---:/---:→ md-right）· 表格不再被空行拆成单行表",
+          "const isSep" in html and "md-right" in html and "aligns" in html
+          and "isSep(rawRows" in html and "max-height: none" in html,
+          "")
+    check("M26 今日额度实时值覆盖图表 + 刷新摘要同步（daily/instant/刷新时间）",
+          "if (q.ok && liveDay)" in html and "live: true" in html
+          and "今日实时 daily=" in html and "balance-sub" in html,
+          "")
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -6383,6 +6674,8 @@ def main():
                test_shadow_phase2_forest_and_living_water,
                test_shadow_phase3_tree_radar_worker,
                test_shadow_phase4_cards_and_promote,
+               test_shadow_websearch_fallback,
+               test_overview_lazy_fold_report_quota,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()

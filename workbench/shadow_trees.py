@@ -1131,8 +1131,9 @@ def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=Non
     _begin_immediate(con)
     try:
         b = lw._get_batch(con, batch_id)
-        if b["status"] != "proposed":
-            raise ShadowTreeError("仅 proposed 批次可审批（当前 %s）" % b["status"], 409, "bad_status")
+        retry_failed = b["status"] == "failed"
+        if b["status"] not in ("proposed", "failed"):
+            raise ShadowTreeError("仅 proposed / failed 批次可审批（当前 %s）" % b["status"], 409, "bad_status")
         if b["mode"] in ACTIVE_SANDBOX_MODES and _active_sandbox_count(con, exclude_batch_id=batch_id) >= MAX_ACTIVE_SANDBOX:
             raise ShadowTreeError("并行活跃沙盒已达上限（%d 个）" % MAX_ACTIVE_SANDBOX,
                                   409, "sandbox_limit")
@@ -1141,7 +1142,8 @@ def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=Non
             "UPDATE query_queue SET approval_status='approved' WHERE batch_id=? AND approval_status='pending_approval'",
             (int(batch_id),))
         n = int(cur.rowcount or 0)
-        con.execute("UPDATE living_water_batches SET status='approved', approved_at=?, decision_note=?, updated_at=? WHERE id=?",
+        con.execute("UPDATE living_water_batches SET status='approved', approved_at=COALESCE(approved_at,?), "
+                    "decision_note=?, updated_at=? WHERE id=?",
                     (now, str(note or ""), now, int(batch_id)))
         wake_node_out = None
         if str(b.get("mode") or "") == "wake_dormant":
@@ -1155,14 +1157,15 @@ def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=Non
                 wake_node_out = tgt["id"]
         lw._add_event(con, batch_id, b["target_tree_node_id"], "approve", None,
                       {"approved_queries": n, "query_ids": [q["id"] for q in b.get("queries") or []],
-                       "wake_node": wake_node_out},
+                       "wake_node": wake_node_out, "retry_failed": bool(retry_failed)},
                       note=note, actor=actor, created_at=now)
         con.commit()
     except Exception:
         con.rollback()
         raise
     _log_activity(activity_path, batch_id, "approved", b.get("code") or "",
-                  "批准 %s（%d 词）" % (b.get("code") or "", n), actor=actor)
+                  ("重试批准 %s（%d 词）" if retry_failed else "批准 %s（%d 词）") % (b.get("code") or "", n),
+                  actor=actor)
     out = lw._get_batch(con, batch_id)
     out["approved_queries"] = n
     out["queries"] = _batch_queries(con, batch_id)

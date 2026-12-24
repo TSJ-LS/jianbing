@@ -451,21 +451,63 @@ def run_batch_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_
         ("email_hunt", [py, str(tools / "email_hunt.py"), "--db", str(sp), "--limit", "30"]),
     ]
     logs = ["[%s] start run_batch batch=%s" % (now, batch_id)]
+    # 失败重试时若本批查询词已被采集消费（pending=0），跳过 harvest_tavily 继续 enrich/评估，
+    # 避免重试卡在"队列里没有 pending 查询"rc=1。
+    pending_for_batch = None
+    try:
+        row = con.execute(
+            "SELECT COUNT(*) FROM query_queue WHERE batch_id=? AND status='pending' "
+            "AND COALESCE(approval_status,'approved')='approved'", (batch_id,)).fetchone()
+        pending_for_batch = int(row[0] or 0) if row else 0
+    except sqlite3.Error:
+        pending_for_batch = None
+    if pending_for_batch == 0:
+        logs.append("[%s] harvest_tavily skipped: no pending approved queries for batch=%s" % (
+            _now_iso(), batch_id))
     step_results = []
+    harvest_fallback = {"used": False, "rc": None, "elapsed_ms": 0}
     ok = True
     failed_step = ""
-    for idx, (name, cmd) in enumerate(steps, 1):
+    run_steps = [s for s in steps if not (pending_for_batch == 0 and s[0] == "harvest_tavily")]
+    for idx, (name, cmd) in enumerate(run_steps, 1):
         logs.append("[%s] step %d/%d %s: %s" % (
-            _now_iso(), idx, len(steps), name, " ".join(str(x) for x in cmd)))
-        r = _run_step(cmd, runner=runner)
+            _now_iso(), idx, len(run_steps), name, " ".join(str(x) for x in cmd)))
+        # enrich_candidates 逐站抓取可能 >15 分钟（websearch 一次补入几十个域名），单独放宽超时；
+        # 其余步骤保持 900s，避免长尾误杀已成功的批次。
+        step_timeout = 1800 if name == "enrich_candidates" else 900
+        r = _run_step(cmd, runner=runner, timeout=step_timeout)
         step_results.append({"step": name, "rc": r["rc"], "elapsed_ms": r["elapsed_ms"]})
         logs.append("[%s] step %d/%d %s rc=%s elapsed=%dms" % (
-            _now_iso(), idx, len(steps), name, r["rc"], r["elapsed_ms"]))
+            _now_iso(), idx, len(run_steps), name, r["rc"], r["elapsed_ms"]))
         if r["stderr"]:
             logs.append("  stderr: " + r["stderr"].strip()[:1500])
         if r["stdout"]:
             logs.append("  stdout: " + r["stdout"].strip()[-1500:])
         if r["rc"] != 0:
+            if name == "harvest_tavily" and r["rc"] == 3:
+                # Tavily 432/key 受限：harvest_tavily 干净退出 rc=3，自动切 DeepSeek Search API 兜底。
+                fb_cmd = [
+                    sys.executable or "python", str(ROOT / "workbench" / "shadow_websearch.py"),
+                    "--db", str(sp), "--exclude-db", str(mp), "--batch-id", str(batch_id),
+                ]
+                logs.append("[%s] harvest_tavily rc=3 → websearch fallback: %s" % (
+                    _now_iso(), " ".join(str(x) for x in fb_cmd)))
+                fbr = _run_step(fb_cmd, runner=runner)
+                step_results.append({"step": "websearch_fallback", "rc": fbr["rc"],
+                                     "elapsed_ms": fbr["elapsed_ms"]})
+                harvest_fallback = {"used": True, "rc": fbr["rc"],
+                                    "elapsed_ms": fbr["elapsed_ms"]}
+                logs.append("[%s] fallback websearch_fallback rc=%s elapsed=%dms" % (
+                    _now_iso(), fbr["rc"], fbr["elapsed_ms"]))
+                if fbr["stderr"]:
+                    logs.append("  stderr: " + fbr["stderr"].strip()[:1500])
+                if fbr["stdout"]:
+                    logs.append("  stdout: " + fbr["stdout"].strip()[-2500:])
+                if fbr["rc"] == 0:
+                    continue
+                ok = False
+                failed_step = "websearch_fallback"
+                break
             ok = False
             failed_step = name
             break
@@ -486,10 +528,19 @@ def run_batch_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_
                         "WHERE id=? AND status='running'", (_now_iso(), batch_id))
             con.commit()
         except Exception as e:  # noqa: BLE001
+            ok = False
+            failed_step = failed_step or "evaluate"
             logs.append("[%s] evaluate failed: %s: %s" % (_now_iso(), type(e).__name__, e))
+    if not ok:
+        try:
+            con.execute("UPDATE living_water_batches SET status='failed', updated_at=? "
+                        "WHERE id=? AND status='running'", (_now_iso(), batch_id))
+            con.commit()
+        except sqlite3.Error:
+            pass
     logs.append("[%s] %s run_batch batch=%s" % (_now_iso(), "done" if ok else "failed", batch_id))
     result = {"ok": ok, "skipped": False, "batch_id": batch_id, "failed_step": failed_step,
-              "steps": step_results, "backfill": backfill,
+              "steps": step_results, "backfill": backfill, "websearch_fallback": harvest_fallback,
               "evaluation": {k: evaluation.get(k) for k in (
                   "batch_id", "metrics", "diagnostic_codes", "lone_star_buds", "evaluated_at")}}
     return {"result": result, "log_text": "\n".join(logs)}
