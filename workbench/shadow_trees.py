@@ -884,6 +884,49 @@ def _is_reply_result(result):
     return any(k in s for k in REPLY_KEYWORDS)
 
 
+# ─────────────────────────── 影子侧质量门禁（只读，不改 B 线 classify） ───────────────────────────
+SHADOW_PEER_PATTERNS = (
+    "lewansoul", "hiwonder", "feetech", "dspower", "fashionstar", "yfrobot", "sinoedtech",
+)
+SHADOW_NOISE_DOMAIN_PATTERNS = (
+    "thelewansoul", "yfrobot", "sinoedtech", "robotspoint", "humanoidmaxalliance", "ces2026",
+    "linkedin.com", "indeed.com", "glassdoor.com", "crunchbase.com",
+)
+_PORTAL_RE = re.compile(
+    r"(?<![a-z])(?:news|jobs?|careers?|recruit(?:ment|ing)?|hiring|salary|finance|financial|"
+    r"directory|portal|linkedin|indeed|glassdoor|crunchbase|wikipedia|reddit)(?![a-z])"
+    r"|新闻|招聘|求职|财经|目录|门户", re.I)
+
+
+def _shadow_noise_reason(row):
+    """影子评估/模拟卡池只读噪音过滤：同行原厂 / 门户 / 空壳站返回原因，正常返回 ''。
+
+    不修改 B 线 tools/classify.py；被拦项不计入 live_terminal，也不进默认模拟卡池。
+    """
+    if row is None:
+        return ""
+    r = dict(row) if not isinstance(row, dict) else row
+    dom = _domain_of(r) or str(r.get("domain") or "").strip().lower()
+    dom = dom[4:] if dom.startswith("www.") else dom
+    text = " ".join(str(r.get(k) or "") for k in (
+        "root_domain", "domain", "website", "handle", "name", "company", "title")).lower()
+    for pat in SHADOW_PEER_PATTERNS:
+        if pat in text:
+            return "peer_or_factory:%s" % pat
+    for pat in SHADOW_NOISE_DOMAIN_PATTERNS:
+        if pat in dom or pat in text:
+            return "noise_domain:%s" % pat
+    if _PORTAL_RE.search(text):
+        return "portal_or_news:%s" % _PORTAL_RE.search(text).group(0)
+    raw_title = str(r.get("title") or r.get("name") or r.get("company") or "").strip()
+    has_title = bool(raw_title) and raw_title.lower() not in (dom, "unknown", "untitled", "n/a", "-")
+    has_body = any(_clean_text(r.get(k), 200) for k in ("f_what", "f_hook", "f_pain", "bio", "summary"))
+    email = " ".join(str(r.get(k) or "").strip() for k in ("verified_email", "emails")).strip()
+    if not has_title and not has_body and not email:
+        return "empty_shell_no_title_no_email"
+    return ""
+
+
 def _candidate_metrics(con, cand_ids):
     ids = sorted({int(x) for x in (cand_ids or []) if x is not None})
     base = {"new_domains": 0, "live_terminal": 0, "live_rate": 0.0, "with_email": 0,
@@ -899,12 +942,14 @@ def _candidate_metrics(con, cand_ids):
         if d:
             domains.add(d)
         st = str(r.get("status") or "")
-        if st not in ("rejected", "parked_qdd") and str(r.get("bucket") or "").lower() == "terminal":
+        if (st not in ("rejected", "parked_qdd")
+                and str(r.get("bucket") or "").lower() == "terminal"
+                and not _shadow_noise_reason(r)):
             live_rows.append(r)
     live_domains = {_domain_of(r) for r in live_rows if _domain_of(r)}
     with_email = sum(1 for r in live_rows
                      if (r.get("verified_email") or "").strip() or (r.get("emails") or "").strip())
-    verified_ok = sum(1 for r in rows
+    verified_ok = sum(1 for r in live_rows
                       if (r.get("verified_email") or "").strip()
                       and str(r.get("verify_status") or "").lower() in ("valid", "safe", "role_account"))
     drafted_ids = set()
@@ -955,12 +1000,23 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
     bm = _candidate_metrics(con, all_cids)
     done_total = sum(1 for q in qrows if (q.get("status") or "") == "done")
     bm.update({"queries_total": len(qrows), "queries_done": done_total})
-    bcodes = lw._diagnostics(bm, done_total)
+    green_light = (int(bm.get("live_terminal") or 0) >= 2
+                   and int(bm.get("with_email") or 0) >= 1
+                   and int(bm.get("verified_ok") or 0) >= 1)
+    awaiting_verify = (not green_light and int(bm.get("live_terminal") or 0) >= 2
+                       and int(bm.get("with_email") or 0) >= 1)
+    bcodes = [c for c in lw._diagnostics(bm, done_total) if c != "healthy_ready_promote"]
+    if green_light:
+        bcodes.append("healthy_ready_promote")
     per_query = []
     for q in qrows:
         qm = _candidate_metrics(con, cand_by_query.get(int(q["id"]), set()))
         qdone = 1 if (q.get("status") or "") == "done" else 0
-        qcodes = lw._diagnostics(qm, qdone)
+        q_ready = (int(qm.get("live_terminal") or 0) >= 2 and int(qm.get("with_email") or 0) >= 1
+                   and int(qm.get("verified_ok") or 0) >= 1)
+        qcodes = [c for c in lw._diagnostics(qm, qdone) if c != "healthy_ready_promote"]
+        if q_ready:
+            qcodes.append("healthy_ready_promote")
         per_query.append({
             "query_id": q["id"], "query": q.get("query") or "",
             "tree_node_id": q.get("tree_node_id") or "", "status": q.get("status") or "",
@@ -971,11 +1027,9 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
             "diagnostic_codes": qcodes,
         })
     lone_star_buds = []
-    overall_ok = (
-        (int(bm.get("live_terminal") or 0) >= 2
-         and float(bm.get("live_rate") or 0.0) >= float(lw.LIVE_RATE_FOR_EMAIL))
-        or ("healthy_ready_promote" in bcodes)
-    )
+    # 绿灯门槛（Phase 4.2）：live_terminal>=2 + with_email>=1 + verified_ok>=1 同时满足才亮绿灯；
+    # 有存活有邮箱但未过 Reoon 抽验 → awaiting_verify（待抽验态，不亮绿灯）。
+    overall_ok = bool(green_light)
     if not overall_ok:
         for pq in per_query:
             qm = pq.get("metrics") or {}
@@ -999,12 +1053,22 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
         "mode": b.get("mode") or "", "target_tree_node_id": b.get("target_tree_node_id") or "",
         "metrics": metrics, "funnel": lw._funnel_view(bm, len(qrows), done_total),
         "diagnostic_codes": bcodes, "diagnostics": lw._diag_objs(bcodes),
+        "green_light": bool(green_light),
+        "ready_state": ("healthy_ready_promote" if green_light
+                        else ("awaiting_verify" if awaiting_verify else "not_ready")),
+        "awaiting_verify": bool(awaiting_verify),
+        "promote_gate": {"green_light": bool(green_light),
+                         "live_terminal_min": 2, "with_email_min": 1, "verified_ok_min": 1,
+                         "live_terminal": int(bm.get("live_terminal") or 0),
+                         "with_email": int(bm.get("with_email") or 0),
+                         "verified_ok": int(bm.get("verified_ok") or 0)},
         "per_query": per_query, "lone_star_buds": lone_star_buds, "evaluated_at": _now(),
     }
     if write_event:
         now = result["evaluated_at"]
         eid = lw._add_event(con, batch_id, b["target_tree_node_id"], "evaluate", None,
                             {"metrics": metrics, "diagnostic_codes": bcodes,
+                             "green_light": bool(green_light), "ready_state": result["ready_state"],
                              "lone_star_buds": [{"query_id": x["query_id"], "query": x["query"],
                                                  "candidates": x["candidates"]} for x in lone_star_buds],
                              "queries": [{"query_id": pq["query_id"], "status": pq["status"],
@@ -1127,7 +1191,7 @@ def shadow_save_proposed_batch(con, ctx, generated, actor="system", activity_pat
             "tree_nodes_created": created_nodes}
 
 
-def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=None):
+def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=None, now=None):
     _begin_immediate(con)
     try:
         b = lw._get_batch(con, batch_id)
@@ -1137,7 +1201,7 @@ def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=Non
         if b["mode"] in ACTIVE_SANDBOX_MODES and _active_sandbox_count(con, exclude_batch_id=batch_id) >= MAX_ACTIVE_SANDBOX:
             raise ShadowTreeError("并行活跃沙盒已达上限（%d 个）" % MAX_ACTIVE_SANDBOX,
                                   409, "sandbox_limit")
-        now = _now()
+        now = str(now or _now())
         cur = con.execute(
             "UPDATE query_queue SET approval_status='approved' WHERE batch_id=? AND approval_status='pending_approval'",
             (int(batch_id),))

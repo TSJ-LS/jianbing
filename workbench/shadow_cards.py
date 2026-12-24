@@ -27,6 +27,7 @@ import country_norm  # noqa: E402
 from workbench import activity as wb_activity  # noqa: E402
 from workbench import db as wdb  # noqa: E402
 from workbench import shadow_db as sdb  # noqa: E402
+from workbench import shadow_trees as shadow_trees  # noqa: E402
 
 MAIN_DB = sdb.MAIN_DB
 SHADOW_DB = sdb.SHADOW_DB
@@ -148,6 +149,9 @@ def _forbidden_reason(card):
         tld = "." + root.rsplit(".", 1)[-1] if "." in root else ""
         if tld in (".cn", ".ru", ".ir", ".kp"):
             return "命中禁区地区域名后缀：%s" % tld
+    noise = shadow_trees._shadow_noise_reason(card)
+    if noise:
+        return "影子噪音过滤（同行/门户/空壳）：%s" % noise
     text = "\n".join(str(card.get(k) or "") for k in (
         "f_what", "f_hook", "f_pain", "f_caution", "f_supplier", "f_timing",
         "company", "name", "note", "summary", "bio", "title"))
@@ -251,9 +255,12 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
         where.append("NOT EXISTS (SELECT 1 FROM shadow_promotions sp WHERE sp.shadow_candidate_id=candidates.id)")
     order = (" ORDER BY CASE WHEN LOWER(COALESCE(verify_status,'')) IN (%s) THEN 0 ELSE 1 END, "
              "COALESCE(score,0) DESC, id DESC LIMIT ?" % ",".join("?" for _ in VALID_VERIFY_STATUSES))
+    # 多取一些再在 Python 层过滤影子噪音，避免同行/门户占满 limit 后默认卡池为空
+    fetch_lim = min(max(lim * 3, lim + 50), 1000)
     rows = [dict(r) for r in shadow_con.execute(
         "SELECT * FROM candidates WHERE " + " AND ".join(where) + order,
-        tuple(args) + tuple(VALID_VERIFY_STATUSES) + (lim,)).fetchall()]
+        tuple(args) + tuple(VALID_VERIFY_STATUSES) + (fetch_lim,)).fetchall()]
+    rows = [r for r in rows if not shadow_trees._shadow_noise_reason(r)]
     if not rows:
         return []
     ids = [int(r.get("id") or 0) for r in rows]

@@ -74,6 +74,23 @@ SHADOW_PROMOTIONS_DDL = """CREATE TABLE IF NOT EXISTS shadow_promotions (
   promoted_by TEXT DEFAULT 'user',
   promoted_at TEXT NOT NULL
 )"""
+SHADOW_SETTINGS_DDL = """CREATE TABLE IF NOT EXISTS shadow_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT
+)"""
+
+# Phase 4.2 Autopilot 设置默认值（仅影子库 shadow_settings，不改主库）
+SHADOW_SETTING_DEFS = {
+    "autopilot_enabled": ("bool", False),
+    "max_auto_batches_per_day": ("int", 2),
+    "max_auto_queries_per_day": ("int", 8),
+    "auto_prune_zero_live": ("bool", True),
+}
+SHADOW_SETTING_LIMITS = {
+    "max_auto_batches_per_day": (0, 10),
+    "max_auto_queries_per_day": (0, 100),
+}
 
 BASELINE_TRUNKS = {"industry": "行业树", "ecosystem": "生态树", "geo": "地域树"}
 
@@ -204,6 +221,100 @@ def _sync_baseline_tree_nodes(con_shadow, con_main, sources_path=SOURCES_FILE):
     return added
 
 
+def _setting_value_to_db(kind, value):
+    if kind == "bool":
+        if isinstance(value, bool):
+            b = value
+        elif isinstance(value, (int, float)) and int(value) in (0, 1):
+            b = bool(int(value))
+        else:
+            s = str(value or "").strip().lower()
+            if s in ("1", "true", "yes", "on"):
+                b = True
+            elif s in ("0", "false", "no", "off", ""):
+                b = False
+            else:
+                raise ValueError("布尔设置只接受 true / false")
+        return "true" if b else "false"
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("整型设置必须是数字")
+    if isinstance(value, bool) or str(value).strip().lower() in ("true", "false"):
+        raise ValueError("整型设置不能是布尔值")
+    return str(n)
+
+
+def _setting_value_from_db(kind, raw, default):
+    if raw is None:
+        return default
+    try:
+        if kind == "bool":
+            s = str(raw).strip().lower()
+            if s in ("1", "true", "yes", "on"):
+                return True
+            if s in ("0", "false", "no", "off"):
+                return False
+            return default
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def default_shadow_settings():
+    return {k: v[1] for k, v in SHADOW_SETTING_DEFS.items()}
+
+
+def get_shadow_settings(con):
+    """读取 shadow_settings 并合并默认值（只读；表不存在时返回默认安全值）。"""
+    out = default_shadow_settings()
+    if con is None or "shadow_settings" not in _table_names(con):
+        return out
+    rows = con.execute("SELECT key, value FROM shadow_settings").fetchall()
+    raw_map = {str(r[0]): r[1] for r in rows}
+    for key, (kind, default) in SHADOW_SETTING_DEFS.items():
+        out[key] = _setting_value_from_db(kind, raw_map.get(key), default)
+    return out
+
+
+def set_shadow_settings(con, updates, now=None):
+    """校验并持久化 Autopilot 设置，返回完整设置 dict。仅写影子库。"""
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("至少提供一个设置项")
+    unknown = [k for k in updates if k not in SHADOW_SETTING_DEFS]
+    if unknown:
+        raise ValueError("未知设置项：%s（可选 %s）" % (
+            ", ".join(sorted(unknown)), " / ".join(SHADOW_SETTING_DEFS)))
+    prepared = {}
+    for key, value in updates.items():
+        kind, _default = SHADOW_SETTING_DEFS[key]
+        db_val = _setting_value_to_db(kind, value)
+        if kind == "int":
+            lo, hi = SHADOW_SETTING_LIMITS.get(key, (0, 1000))
+            n = int(db_val)
+            if n < lo or n > hi:
+                raise ValueError("%s 必须在 %d–%d 之间" % (key, lo, hi))
+        prepared[key] = db_val
+    if "shadow_settings" not in _table_names(con):
+        con.execute(SHADOW_SETTINGS_DDL)
+    now = now or _now()
+    for key, value in prepared.items():
+        con.execute(
+            "INSERT INTO shadow_settings (key, value, updated_at) VALUES (?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (key, value, now))
+    con.commit()
+    return get_shadow_settings(con)
+
+
+def _seed_shadow_settings(con):
+    now = _now()
+    for key, (kind, default) in SHADOW_SETTING_DEFS.items():
+        con.execute(
+            "INSERT OR IGNORE INTO shadow_settings (key, value, updated_at) VALUES (?,?,?)",
+            (key, _setting_value_to_db(kind, default), now))
+
+
 def init_shadow_db(db_path=SHADOW_DB, main_db_path=MAIN_DB, sources_path=SOURCES_FILE):
     """幂等初始化影子库：兼容基础表 + v4.0 三表 + 主库/sources 老树基线同步。
 
@@ -219,8 +330,10 @@ def init_shadow_db(db_path=SHADOW_DB, main_db_path=MAIN_DB, sources_path=SOURCES
         before = _table_names(con)
         created_base = _copy_base_schema(con, con_main)
         added_qq = _ensure_query_queue_living_columns(con)
-        for ddl in (TREE_NODES_DDL, INTEL_SIGNALS_DDL, SHADOW_JOBS_DDL, SHADOW_PROMOTIONS_DDL):
+        for ddl in (TREE_NODES_DDL, INTEL_SIGNALS_DDL, SHADOW_JOBS_DDL, SHADOW_PROMOTIONS_DDL,
+                    SHADOW_SETTINGS_DDL):
             con.execute(ddl)
+        _seed_shadow_settings(con)
         con.execute("CREATE INDEX IF NOT EXISTS idx_tree_nodes_trunk ON tree_nodes(trunk)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_shadow_jobs_status ON shadow_jobs(status)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_shadow_promotions_domain "

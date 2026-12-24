@@ -348,6 +348,9 @@ select.input { padding-right: 6px; }
 /* ── v4.0-Shadow Phase 4：影子实验室（Shadow） ── */
 .shadow-banner { background: #0F172A; color: #FDE68A; border: 1px solid #B45309; border-radius: 10px; padding: 10px 14px; font-size: 12.5px; font-weight: 600; margin-bottom: 14px; }
 .shadow-status-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 8px; }
+.shadow-autopilot-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 2px 0 10px; padding: 8px 10px; border: 1px solid var(--border-default); border-radius: 9px; background: var(--bg-subtle); font-size: 12px; }
+.shadow-autopilot-bar .field-inline { margin: 0; font-weight: 600; }
+#shadow-autopilot-quota { font-size: 12px; color: var(--text-secondary); }
 .shadow-stat { background: var(--bg-subtle); border: 1px solid var(--border-default); border-radius: 9px; padding: 8px 10px; }
 .shadow-stat .lbl { font-size: 11px; color: var(--text-muted); }
 .shadow-stat .val { font-size: 14px; font-weight: 650; margin-top: 3px; word-break: break-word; }
@@ -798,6 +801,12 @@ select.input { padding-right: 6px; }
           <button class="btn sm primary" id="shadow-btn-refresh">刷新</button>
         </span>
       </div>
+      <div class="shadow-autopilot-bar" id="shadow-autopilot-bar">
+        <label class="field-inline"><input type="checkbox" id="shadow-autopilot-toggle"> 全自动试跑（Autopilot）</label>
+        <span id="shadow-autopilot-quota">今日自动配额：加载中…</span>
+        <button class="btn sm primary" id="shadow-btn-autopilot-run">立即巡检并自动种树</button>
+        <span class="muted">仅自动化影子库 · 人工唯一入口不变 · 不自动晋升主库</span>
+      </div>
       <div id="shadow-status" class="shadow-status-grid"></div>
       <div id="shadow-warnings"></div>
       <div class="heading-sm">最近任务（job_type（任务类型）· status（状态）· 点击展开日志 / result（结果））</div>
@@ -1127,7 +1136,7 @@ select.input { padding-right: 6px; }
     shadow: { status: null, jobs: [], forest: null, batches: [], signals: [], cards: [],
               activity: [], expanded: {}, timer: null, selectedNodeId: null,
               graphView: { k: 1, tx: 0, ty: 0 }, drag: null, dragMoved: false,
-              nodePositions: {}, layout: null }
+              nodePositions: {}, layout: null, autopilot: null }
   };
 
   function toast(msg, kind) {
@@ -3320,6 +3329,7 @@ select.input { padding-right: 6px; }
     run_batch: '跑批次', verify_surplus: '余量抽验', radar_scan: '雷达巡检',
     stock_out: '竞品断货', policy: '政策供应链', expo: '行业展会', winner_review: '赢家复盘',
     outside_window: '非抽验时段', daily_budget_low: '日额不足底仓线',
+    healthy_ready_promote: '达标可转正', awaiting_verify: '待抽验', not_ready: '未达标',
     queries: '查询词', stage_propose: '提议', stage_approve: '批准'
   };
   const SHADOW_ACTION_ZH = {
@@ -3327,7 +3337,10 @@ select.input { padding-right: 6px; }
     job_done: '任务完成', job_failed: '任务失败', job_queued: '任务入队',
     stopped: '止损', approved: '批准批次', promoted: '转正入谱', evaluated: '刷新评估',
     query_edited: '修改查询词', query_deleted: '删除查询词', grafted: '孤星芽嫁接',
-    wake: '唤醒休眠枝', prune: '剪枝', radar_scan: '雷达巡检', verify: '余量抽验'
+    wake: '唤醒休眠枝', prune: '剪枝', radar_scan: '雷达巡检', verify: '余量抽验',
+    job_queued: '任务入队', autopilot_verify_queued: '自动入队余量抽验',
+    autopilot_run_batch_queued: '自动入队跑批次', autopilot_propose_failed: '自动起草提案失败',
+    autopilot_error: 'Autopilot 异常'
   };
   function shadowZh(code) {
     const s = String(code == null ? '' : code);
@@ -3445,14 +3458,33 @@ select.input { padding-right: 6px; }
     }).join('');
   }
 
+  function renderShadowAutopilot(ap) {
+    const el = $('#shadow-autopilot-toggle');
+    const quota = $('#shadow-autopilot-quota');
+    if (!el) return;
+    const data = ap || {};
+    const s = data.settings || {};
+    const u = data.usage || {};
+    el.checked = !!s.autopilot_enabled;
+    if (quota) {
+      quota.textContent = '今日自动配额：已跑 ' + num(u.batches) + '/' + num(u.max_batches) + ' 批 · ' +
+        num(u.queries) + '/' + num(u.max_queries) + ' 词' +
+        ' · 活跃沙盒 ' + num(data.active_sandbox) + '/' + num(data.max_active_sandbox) +
+        ' · 待处理信号 ' + num(data.new_signals) + ' · 待审批批次 ' + num(data.proposed_batches);
+    }
+  }
+
   async function loadShadowStatus() {
-    const [status, jobs] = await Promise.all([
+    const [status, jobs, autopilot] = await Promise.all([
       api('/api/shadow/status'),
-      api('/api/shadow/jobs?limit=30').then(x => (x && x.items) || [])
+      api('/api/shadow/jobs?limit=30').then(x => (x && x.items) || []),
+      api('/api/shadow/autopilot').catch(() => null)
     ]);
     state.shadow.status = status;
     state.shadow.jobs = jobs;
+    state.shadow.autopilot = autopilot;
     renderShadowStatus(status, jobs);
+    renderShadowAutopilot(autopilot);
     refreshShadowBadge();
   }
 
@@ -3813,6 +3845,8 @@ select.input { padding-right: 6px; }
       const bid = b.id;
       const status = String(b.status || '');
       const bm = ev.metrics || {};
+      const readyState = String(ev.ready_state || '');
+      const readyBadge = readyState ? (' <span class="badge ' + (readyState === 'healthy_ready_promote' ? 'ok' : (readyState === 'awaiting_verify' ? 'warn' : 'muted')) + '">' + esc(shadowZh(readyState)) + '</span>') : '';
       const keyChips = [['live_terminal', '存活终端'], ['with_email', '有邮箱'], ['verified_ok', '验活通过'], ['drafted', '已出卡']]
         .map(p => '<span class="shadow-chip">' + esc(p[0] + '（' + p[1] + '）') + ' <b>' + esc(num(bm[p[0]])) + '</b></span>').join('');
       const acts = [];
@@ -3851,7 +3885,7 @@ select.input { padding-right: 6px; }
       return '<div class="shadow-batch" data-batch-id="' + esc(bid) + '">' +
         '<div class="shadow-card-title"><b>' + esc(b.code || ('#' + bid)) + '</b>' +
           ' <span class="badge ' + (status === 'proposed' ? 'warn' : (status === 'failed' ? 'err' : (status === 'promoted' ? 'ok' : 'muted'))) + '">' + esc(shadowZh(status)) + '</span>' +
-          ' <span class="badge info">' + esc(shadowZh(b.mode || '')) + '</span>' +
+          ' <span class="badge info">' + esc(shadowZh(b.mode || '')) + '</span>' + readyBadge +
           ' <span class="mono muted">target_tree_node_id（目标树节点）' + esc(b.target_tree_node_id || '—') + '</span></div>' +
         '<div class="row mt8">' + acts.join(' ') + '</div>' +
         '<div class="shadow-chips">' + keyChips + '</div>' + loneHtml +
@@ -4506,6 +4540,37 @@ select.input { padding-right: 6px; }
     bindShadowBtn('#shadow-btn-refresh', async () => { try { await loadShadowTab(); toast('影子实验室已刷新'); } catch (e) { showErrorModal('刷新失败', e); } });
     bindShadowBtn('#shadow-btn-reload-forest', async () => { try { await loadShadowForestAndBatches(); toast('森林与批次已刷新'); } catch (e) { showErrorModal('刷新失败', e); } });
     bindShadowBtn('#shadow-btn-reload-cards', async () => { try { await loadShadowCards(); toast('模拟卡池已刷新'); } catch (e) { showErrorModal('刷新失败', e); } });
+    const apToggle = $('#shadow-autopilot-toggle');
+    if (apToggle) apToggle.addEventListener('change', async (ev) => {
+      const el = ev.currentTarget;
+      const want = !!el.checked;
+      el.disabled = true;
+      try {
+        const res = await api('/api/shadow/autopilot', { method: 'POST', body: { autopilot_enabled: want } });
+        state.shadow.autopilot = res;
+        renderShadowAutopilot(res);
+        toast(want ? 'Autopilot 已开启（仅影子库自动试跑；不自动晋升主库）' : 'Autopilot 已关闭');
+        await loadShadowStatus();
+      } catch (e) {
+        el.checked = !want;
+        showErrorModal('切换 Autopilot 失败', e);
+      } finally {
+        el.disabled = false;
+      }
+    });
+    bindShadowBtn('#shadow-btn-autopilot-run', async () => {
+      const ok = await confirmDialog({
+        title: '立即巡检并自动种树',
+        html: '将入队一次性小预算 Autopilot 链：radar_scan（DeepSeek 搜索兜底）→ 自动起草/审批 1 批（≤4 词）→ run_batch → 窗口内自动抽验 / 0 存活自动止损。<b>不修改 Autopilot 长期开关、不写主库</b>。',
+        confirmText: '确认执行', danger: true
+      });
+      if (!ok) return;
+      try {
+        const res = await api('/api/shadow/autopilot/run', { method: 'POST', body: { batches: 1, queries: 4 } });
+        toast('已入队一次性 Autopilot 链 job #' + ((res && res.job_id) || '?'));
+        await loadShadowStatus();
+      } catch (e) { showErrorModal('触发 Autopilot 失败', e); }
+    });
     bindShadowBtn('#shadow-btn-verify', async () => {
       try {
         const res = await api('/api/shadow/verify-surplus', { method: 'POST', body: {} });

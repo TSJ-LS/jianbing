@@ -44,7 +44,12 @@ VERIFY_WINDOW_START = dtime(15, 0)
 VERIFY_WINDOW_END = dtime(23, 30)
 VERIFY_SCHEDULE_HOUR, VERIFY_SCHEDULE_MINUTE = 15, 30
 RADAR_SCHEDULE_HOUR, RADAR_SCHEDULE_MINUTE = 10, 30
-RADAR_WEEKDAYS = (0, 3)  # 周一 / 周四
+VERIFY_SCHEDULE_START = dtime(VERIFY_SCHEDULE_HOUR, VERIFY_SCHEDULE_MINUTE)
+VERIFY_SCHEDULE_END = dtime(23, 0)
+RADAR_SCHEDULE_START = dtime(RADAR_SCHEDULE_HOUR, RADAR_SCHEDULE_MINUTE)
+RADAR_WEEKDAYS = tuple(range(7))  # 默认每日一次；可用 JIANBING_RADAR_WEEKDAYS=0,3 配置
+AUTOPILOT_ACTOR = "autopilot"
+AUTOPILOT_MAX_PROPOSAL_QUERIES = 4
 
 _WORKER_STATE = {
     "enabled": False, "running": False, "busy": False, "last_run_at": None,
@@ -276,10 +281,28 @@ def _has_job_for_date(con, job_type, date_str):
     return False
 
 
+def _radar_weekdays():
+    """雷达工作日：默认每日（tuple(range(7))）；可用 env JIANBING_RADAR_WEEKDAYS=0,3 覆盖。"""
+    raw = str(os.environ.get("JIANBING_RADAR_WEEKDAYS", "") or "").strip()
+    if raw:
+        try:
+            vals = tuple(sorted({int(x.strip()) for x in raw.split(",") if x.strip() != ""}))
+        except (TypeError, ValueError):
+            vals = ()
+        if vals and all(0 <= x <= 6 for x in vals):
+            return vals
+    return RADAR_WEEKDAYS
+
+
 def maybe_enqueue_scheduled_jobs(now=None, con=None, db_path=None, main_db_path=None):
-    """定时入队：每日 15:30 verify_surplus 一次；每周一/四 10:30 radar_scan 一次（同日幂等）。"""
+    """定时入队（窗口补跑，防单线程 enrich_candidates 错过整天定时，同日幂等）。
+
+    - verify_surplus：15:30–23:00 内且当日尚未入队即补跑一次；
+    - radar_scan：10:30 之后且当日尚未入队即补跑一次（默认每日；可用 env 配置工作日）。
+    """
     t = _parse_now(now)
     date_str = t.date().isoformat()
+    tt = t.time()
     own = con is None
     if own:
         sp, mp, _ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path)
@@ -287,11 +310,11 @@ def maybe_enqueue_scheduled_jobs(now=None, con=None, db_path=None, main_db_path=
         con = _shadow_conn(sp)
     enqueued = []
     try:
-        if (t.hour, t.minute) == (VERIFY_SCHEDULE_HOUR, VERIFY_SCHEDULE_MINUTE):
+        if VERIFY_SCHEDULE_START <= tt <= VERIFY_SCHEDULE_END:
             if not _has_job_for_date(con, "verify_surplus", date_str):
                 job = enqueue_job(con, "verify_surplus", {"date": date_str, "scheduled": True})
                 enqueued.append({"job_type": "verify_surplus", "job_id": job["id"], "date": date_str})
-        if t.weekday() in RADAR_WEEKDAYS and (t.hour, t.minute) == (RADAR_SCHEDULE_HOUR, RADAR_SCHEDULE_MINUTE):
+        if t.weekday() in _radar_weekdays() and tt >= RADAR_SCHEDULE_START:
             if not _has_job_for_date(con, "radar_scan", date_str):
                 job = enqueue_job(con, "radar_scan", {"date": date_str, "scheduled": True})
                 enqueued.append({"job_type": "radar_scan", "job_id": job["id"], "date": date_str})
@@ -473,9 +496,9 @@ def run_batch_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_
     for idx, (name, cmd) in enumerate(run_steps, 1):
         logs.append("[%s] step %d/%d %s: %s" % (
             _now_iso(), idx, len(run_steps), name, " ".join(str(x) for x in cmd)))
-        # enrich_candidates 逐站抓取可能 >15 分钟（websearch 一次补入几十个域名），单独放宽超时；
-        # 其余步骤保持 900s，避免长尾误杀已成功的批次。
-        step_timeout = 1800 if name == "enrich_candidates" else 900
+        # enrich_candidates 逐站抓取可能 >15 分钟（websearch 一次补入几十个域名，遇到慢站每站可达 90s），
+        # 单独放宽超时到 3600s；其余步骤保持 900s，避免长尾误杀已成功的批次。
+        step_timeout = 3600 if name == "enrich_candidates" else 900
         r = _run_step(cmd, runner=runner, timeout=step_timeout)
         step_results.append({"step": name, "rc": r["rc"], "elapsed_ms": r["elapsed_ms"]})
         logs.append("[%s] step %d/%d %s rc=%s elapsed=%dms" % (
@@ -661,6 +684,386 @@ def run_job(con, job, runner=None, llm_fn=None, balance_fn=None, now=None,
                 "result": {"ok": False, "error": err}, "summary": "failed: " + err}
 
 
+# ─────────────────────────── Phase 4.2 Autopilot 全自动闭环 ───────────────────────────
+def _autopilot_usage(con, date_str=None):
+    """当日 autopilot 自动消耗：按 actor='autopilot' 的 approve 事件统计批次数与词数。"""
+    date_str = str(date_str or datetime.now().date().isoformat())
+    tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    batch_ids = set()
+    if "living_water_events" in tabs:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(living_water_events)")}
+        if {"batch_id", "stage", "actor", "created_at"} <= cols:
+            rows = con.execute(
+                "SELECT DISTINCT batch_id FROM living_water_events "
+                "WHERE stage='approve' AND actor=? AND substr(COALESCE(created_at,''),1,10)=?",
+                (AUTOPILOT_ACTOR, date_str)).fetchall()
+            batch_ids = {int(r[0]) for r in rows if r[0] is not None}
+    queries = 0
+    if batch_ids and "query_queue" in tabs:
+        ph = ",".join("?" * len(batch_ids))
+        queries = int(con.execute(
+            "SELECT COUNT(*) FROM query_queue WHERE batch_id IN (%s)" % ph,
+            tuple(sorted(batch_ids))).fetchone()[0] or 0)
+    return {"date": date_str, "batches": len(batch_ids), "queries": queries,
+            "batch_ids": sorted(batch_ids)}
+
+
+def _autopilot_all_batch_ids(con):
+    tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "living_water_events" not in tabs:
+        return []
+    rows = con.execute(
+        "SELECT DISTINCT batch_id FROM living_water_events WHERE stage='approve' AND actor=? "
+        "ORDER BY batch_id", (AUTOPILOT_ACTOR,)).fetchall()
+    return [int(r[0]) for r in rows if r[0] is not None]
+
+
+def _autopilot_budget(settings, budget_override=None):
+    """生效日预算：普通模式取 shadow_settings；手动一次性链用 budget_override（如 1 批 / 4 词）。"""
+    max_b = int((settings or {}).get("max_auto_batches_per_day", 2) or 0)
+    max_q = int((settings or {}).get("max_auto_queries_per_day", 8) or 0)
+    if isinstance(budget_override, dict):
+        try:
+            if budget_override.get("batches") is not None:
+                max_b = int(budget_override.get("batches"))
+            elif budget_override.get("max_batches") is not None:
+                max_b = int(budget_override.get("max_batches"))
+            if budget_override.get("queries") is not None:
+                max_q = int(budget_override.get("queries"))
+            elif budget_override.get("max_queries") is not None:
+                max_q = int(budget_override.get("max_queries"))
+        except (TypeError, ValueError):
+            pass
+    return max(0, min(10, max_b)), max(0, min(100, max_q))
+
+
+def _autopilot_top_signal(con):
+    tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "intel_signals" not in tabs:
+        return None
+    row = con.execute(
+        "SELECT * FROM intel_signals WHERE status='new' ORDER BY "
+        "CASE source_type WHEN 'stock_out' THEN 0 WHEN 'policy' THEN 1 WHEN 'expo' THEN 1 "
+        "WHEN 'winner_review' THEN 2 ELSE 3 END, id DESC LIMIT 1").fetchone()
+    return dict(row) if row else None
+
+
+def _autopilot_job_payload(extra=None, force=False, budget_override=None):
+    out = dict(extra or {})
+    out["autopilot"] = True
+    if force:
+        out["autopilot_once"] = True
+        if isinstance(budget_override, dict):
+            out["autopilot_budget"] = dict(budget_override)
+    return out
+
+
+def _autopilot_prune_zero_live(con, settings, activity_path, actions):
+    if not settings.get("auto_prune_zero_live", True):
+        return
+    for bid in _autopilot_all_batch_ids(con):
+        row = con.execute("SELECT * FROM living_water_batches WHERE id=?", (bid,)).fetchone()
+        if not row or str(row["status"] or "") != "evaluated":
+            continue
+        try:
+            ev = st.evaluate_batch(con, bid, write_event=False)
+        except Exception as e:  # noqa: BLE001
+            actions.append({"action": "prune_skipped", "batch_id": bid,
+                            "error": "%s: %s" % (type(e).__name__, e)})
+            continue
+        m = ev.get("metrics") or {}
+        qdone, lt = int(m.get("queries_done") or 0), int(m.get("live_terminal") or 0)
+        if qdone < 3 or lt != 0:
+            continue
+        qrows = st._batch_queries(con, bid)
+        words = [str(q.get("query") or "").strip() for q in qrows if str(q.get("query") or "").strip()]
+        note = ("autopilot 0存活纯噪音止损 queries_done=%d live_terminal=0 避坑词：%s" % (
+            qdone, "; ".join(words[:6]) or "(无)"))[:500]
+        try:
+            out = st.shadow_stop_batch(
+                con, bid, note=note, prune_node=True, prune_type="pruned_query",
+                actor=AUTOPILOT_ACTOR, activity_path=activity_path)
+        except Exception as e:  # noqa: BLE001
+            actions.append({"action": "prune_failed", "batch_id": bid,
+                            "error": "%s: %s" % (type(e).__name__, e)})
+            continue
+        actions.append({"action": "pruned_zero_live", "batch_id": bid,
+                        "pruned_node": (out.get("pruned_node") or {}).get("id") or "",
+                        "skipped_queries": out.get("skipped_queries", 0)})
+
+
+def _autopilot_has_verify_job(con, batch_id):
+    try:
+        rows = con.execute(
+            "SELECT payload_json FROM shadow_jobs WHERE job_type='verify_surplus' ORDER BY id DESC LIMIT 200"
+        ).fetchall()
+    except sqlite3.Error:
+        return False
+    for r in rows:
+        try:
+            p = json.loads(r[0] or "{}")
+        except (TypeError, ValueError):
+            continue
+        try:
+            if int(p.get("auto_verify_batch_id") or 0) == int(batch_id):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _autopilot_verify_after_batch(con, now, balance_fn, activity_path, force, budget_override, actions):
+    for bid in _autopilot_all_batch_ids(con):
+        row = con.execute("SELECT * FROM living_water_batches WHERE id=?", (bid,)).fetchone()
+        if not row or str(row["status"] or "") != "evaluated":
+            continue
+        if _autopilot_has_verify_job(con, bid):
+            continue
+        try:
+            ev = st.evaluate_batch(con, bid, write_event=False)
+        except Exception:  # noqa: BLE001
+            continue
+        m = ev.get("metrics") or {}
+        if int(m.get("live_terminal") or 0) <= 0 or int(m.get("with_email") or 0) <= 0:
+            continue
+        gate = verify_surplus_gate(now=now, balance_fn=balance_fn)
+        if not gate.get("allowed"):
+            actions.append({"action": "verify_skipped_gate", "batch_id": bid,
+                            "reason": gate.get("reason") or "gate"})
+            return
+        try:
+            job = enqueue_job(con, "verify_surplus", _autopilot_job_payload(
+                {"auto_verify_batch_id": bid, "reason": "autopilot_after_run_batch"},
+                force=force, budget_override=budget_override))
+        except Exception as e:  # noqa: BLE001
+            actions.append({"action": "verify_enqueue_failed", "batch_id": bid,
+                            "error": "%s: %s" % (type(e).__name__, e)})
+            continue
+        _audit(activity_path, job["id"], "autopilot_verify_queued",
+               "batch=%s job=%s" % (bid, job["id"]), actor=AUTOPILOT_ACTOR)
+        actions.append({"action": "verify_queued", "batch_id": bid, "job_id": job["id"]})
+        return  # verify_surplus 为全局抽验一次；本 tick 只入队一次
+
+
+def _autopilot_approve_proposed(con, max_batches, max_queries, usage, now_iso, activity_path,
+                                force, budget_override, actions):
+    try:
+        rows = con.execute(
+            "SELECT id FROM living_water_batches WHERE status='proposed' ORDER BY id").fetchall()
+    except sqlite3.Error:
+        return
+    for r in rows:
+        bid = int(r[0])
+        if usage["batches"] >= max_batches:
+            actions.append({"action": "approve_skipped_quota", "batch_id": bid,
+                            "reason": "max_batches", "limit": max_batches})
+            break
+        try:
+            qcnt = int(con.execute(
+                "SELECT COUNT(*) FROM query_queue WHERE batch_id=?", (bid,)).fetchone()[0] or 0)
+        except sqlite3.Error:
+            qcnt = 0
+        if qcnt <= 0:
+            actions.append({"action": "approve_skipped_empty", "batch_id": bid})
+            continue
+        if usage["queries"] + qcnt > max_queries:
+            actions.append({"action": "approve_skipped_quota", "batch_id": bid,
+                            "reason": "max_queries", "limit": max_queries})
+            continue
+        try:
+            st.shadow_approve_batch(
+                con, bid, note="autopilot auto approve", actor=AUTOPILOT_ACTOR,
+                activity_path=activity_path, now=now_iso)
+        except Exception as e:  # noqa: BLE001
+            actions.append({"action": "approve_failed", "batch_id": bid,
+                            "error": "%s: %s" % (type(e).__name__, e)})
+            continue
+        try:
+            job = enqueue_job(con, "run_batch", _autopilot_job_payload(
+                {"batch_id": bid, "approved_via": "autopilot"},
+                force=force, budget_override=budget_override))
+        except Exception as e:  # noqa: BLE001
+            actions.append({"action": "run_batch_enqueue_failed", "batch_id": bid,
+                            "error": "%s: %s" % (type(e).__name__, e)})
+            continue
+        usage["batches"] += 1
+        usage["queries"] += qcnt
+        _audit(activity_path, job["id"], "autopilot_run_batch_queued",
+               "batch=%s job=%s queries=%d" % (bid, job["id"], qcnt), actor=AUTOPILOT_ACTOR)
+        actions.append({"action": "approved", "batch_id": bid, "job_id": job["id"],
+                        "queries": qcnt})
+
+
+def _autopilot_safe_slug(value, fallback):
+    s = "".join(c if (c.isalnum() or c in "-_") else "-" for c in str(value or "").lower())
+    s = s.strip("-_")
+    return (s or fallback)[:56]
+
+
+def _autopilot_propose_signal(con, signal_row, max_queries, main_db_path, activity_path, llm_fn=None):
+    sig_id = int(signal_row["id"])
+    prep = intel_radar._prepare_signal_proposal(con, sig_id, main_db=main_db_path)
+    proposal = intel_radar.generate_signal_proposal(prep, llm_fn=llm_fn)
+    qs = [str(x or "").strip() for x in (proposal.get("queries") or []) if str(x or "").strip()]
+    qs = qs[:max(1, int(max_queries))]
+    if not qs:
+        raise intel_radar.IntelRadarError("LLM 未生成可用查询词", 409, "no_new_queries")
+    proposal["queries"] = qs
+    ptype = str(proposal.get("proposal_type") or "new_tree").strip().lower()
+    if ptype not in ("new_tree", "new_branch", "wake_dormant"):
+        ptype = "new_tree"
+    proposal["proposal_type"] = ptype
+    if ptype in ("new_tree", "new_branch"):
+        trunk = str(proposal.get("trunk") or signal_row.get("suggested_trunk") or "").strip()
+        if not trunk:
+            trunk = _autopilot_safe_slug(signal_row.get("suggested_trunk"), "auto_probe")
+        proposal["trunk"] = _autopilot_safe_slug(trunk, "auto_probe")
+        proposal["branch_slug"] = _autopilot_safe_slug(
+            proposal.get("branch_slug") or ("auto-%s" % sig_id), "auto-%s" % sig_id)
+    # 自动起草防撞：LLM 提议 new_tree 但树干已存在 → 降级 new_branch；分支已存在 → 加唯一后缀重试
+    for attempt in range(4):
+        try:
+            return intel_radar.save_signal_proposal(
+                con, prep, proposal, activity_path=activity_path, actor=AUTOPILOT_ACTOR)
+        except st.ShadowTreeError as e:
+            reason = getattr(e, "reason", "")
+            if reason == "trunk_exists" and proposal.get("proposal_type") == "new_tree":
+                proposal["proposal_type"] = "new_branch"
+                if not proposal.get("branch_slug"):
+                    proposal["branch_slug"] = "auto-%s" % sig_id
+                continue
+            if reason == "node_exists":
+                base = str(proposal.get("branch_slug") or "auto")
+                proposal["branch_slug"] = _autopilot_safe_slug(
+                    "%s-auto%s%d" % (base[:28], sig_id, attempt + 1), "auto-%s-%d" % (sig_id, attempt + 1))
+                continue
+            raise
+    raise st.ShadowTreeError("自动起草分支名多次冲突（signal=%s）" % sig_id, 409, "node_exists")
+
+
+def autopilot_tick(con, now=None, force=False, budget_override=None,
+                   db_path=None, main_db_path=None, activity_path=None,
+                   runner=None, llm_fn=None, balance_fn=None):
+    """Autopilot 单次接力：废枝止损 → 窗口内抽验 → 自动审批拟批 → 自动起草 top 信号提案。
+
+    - 默认仅在 shadow_settings.autopilot_enabled=true 时工作；
+    - force=True（手动「立即巡检并自动种树」一次性链）不受开关影响，但受 budget_override 小预算约束；
+    - 所有动作 actor='autopilot'，只写影子库，不自动晋升。
+    """
+    _ = runner
+    sp, mp, ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path, activity_path=activity_path)
+    settings = sdb.get_shadow_settings(con)
+    enabled = bool(settings.get("autopilot_enabled"))
+    tnow = _parse_now(now)
+    date_str = tnow.date().isoformat()
+    now_iso = tnow.isoformat(timespec="seconds")
+    usage = _autopilot_usage(con, date_str)
+    result = {"ok": True, "enabled": enabled, "forced": bool(force), "date": date_str,
+              "actions": [], "max_batches": 0, "max_queries": 0,
+              "active_sandbox": st._active_sandbox_count(con), "settings": settings}
+    if not force and not enabled:
+        result["usage"] = usage
+        return result
+    max_b, max_q = _autopilot_budget(settings, budget_override)
+    actions = result["actions"]
+    result.update({"max_batches": max_b, "max_queries": max_q})
+    try:
+        _autopilot_prune_zero_live(con, settings, ap, actions)
+    except Exception as e:  # noqa: BLE001
+        actions.append({"action": "prune_error", "error": "%s: %s" % (type(e).__name__, e)})
+    try:
+        _autopilot_verify_after_batch(con, tnow, balance_fn, ap, force, budget_override, actions)
+    except Exception as e:  # noqa: BLE001
+        actions.append({"action": "verify_error", "error": "%s: %s" % (type(e).__name__, e)})
+    usage = _autopilot_usage(con, date_str)
+    _autopilot_approve_proposed(con, max_b, max_q, usage, now_iso, ap,
+                                force, budget_override, actions)
+    # 情报 → 自动起草提案（Top1 高优先未处理信号；每次 ≤4 词；受日预算与沙盒上限约束）
+    usage = _autopilot_usage(con, date_str)
+    remaining_q = max_q - usage["queries"]
+    if (usage["batches"] < max_b and remaining_q >= 1
+            and st._active_sandbox_count(con) < st.MAX_ACTIVE_SANDBOX):
+        sig = _autopilot_top_signal(con)
+        if sig:
+            try:
+                res = _autopilot_propose_signal(
+                    con, sig, min(AUTOPILOT_MAX_PROPOSAL_QUERIES, remaining_q),
+                    mp, ap, llm_fn=llm_fn)
+                batch_id = int(((res.get("batch") or {}).get("id")) or 0)
+                actions.append({"action": "proposed", "batch_id": batch_id,
+                                "signal_id": sig.get("id"), "source_type": sig.get("source_type"),
+                                "queries": len(res.get("queries") or [])})
+                # 提案 → 自动审批并秒跑（仅当本批在预算与沙盒上限内）
+                usage = _autopilot_usage(con, date_str)
+                _autopilot_approve_proposed(con, max_b, max_q, usage, now_iso, ap,
+                                            force, budget_override, actions)
+            except Exception as e:  # noqa: BLE001
+                _audit(ap, sig.get("id") or 0, "autopilot_propose_failed",
+                       "%s: %s" % (type(e).__name__, e), actor=AUTOPILOT_ACTOR)
+                actions.append({"action": "propose_failed", "signal_id": sig.get("id"),
+                                "error": "%s: %s" % (type(e).__name__, e)})
+    result["usage"] = _autopilot_usage(con, date_str)
+    result["active_sandbox"] = st._active_sandbox_count(con)
+    return result
+
+
+def autopilot_payload(con=None, db_path=None, main_db_path=None, now=None):
+    """GET /api/shadow/autopilot 返回：settings + 今日自动配额使用 + 活跃沙盒/待审批信号。"""
+    sp, _mp, _ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path)
+    own = con is None
+    if own:
+        if not sp.is_file():
+            sdb.init_shadow_db(db_path=sp, main_db_path=_mp)
+        con = _shadow_conn(sp)
+    try:
+        settings = sdb.get_shadow_settings(con)
+        tnow = _parse_now(now)
+        date_str = tnow.date().isoformat()
+        usage = _autopilot_usage(con, date_str)
+        max_b = int(settings.get("max_auto_batches_per_day", 2) or 0)
+        max_q = int(settings.get("max_auto_queries_per_day", 8) or 0)
+        tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        new_signals = proposed = 0
+        if "intel_signals" in tabs:
+            new_signals = int(con.execute(
+                "SELECT COUNT(*) FROM intel_signals WHERE status='new'").fetchone()[0] or 0)
+        if "living_water_batches" in tabs:
+            proposed = int(con.execute(
+                "SELECT COUNT(*) FROM living_water_batches WHERE status='proposed'").fetchone()[0] or 0)
+        return {
+            "ok": True, "generated_at": _now_iso(), "date": date_str,
+            "settings": settings, "autopilot_enabled": bool(settings.get("autopilot_enabled")),
+            "usage": {"date": date_str, "batches": usage["batches"], "queries": usage["queries"],
+                      "max_batches": max_b, "max_queries": max_q,
+                      "remaining_batches": max(0, max_b - usage["batches"]),
+                      "remaining_queries": max(0, max_q - usage["queries"]),
+                      "batch_ids": usage["batch_ids"]},
+            "active_sandbox": st._active_sandbox_count(con),
+            "max_active_sandbox": st.MAX_ACTIVE_SANDBOX,
+            "new_signals": new_signals, "proposed_batches": proposed,
+            "queue": job_counts(con),
+        }
+    finally:
+        if own and con is not None:
+            con.close()
+
+
+def _autopilot_after_job_safe(con, job_payload=None, now=None, runner=None, llm_fn=None,
+                              balance_fn=None, db_path=None, main_db_path=None, activity_path=None):
+    payload = job_payload if isinstance(job_payload, dict) else {}
+    force = bool(payload.get("autopilot_once"))
+    budget = payload.get("autopilot_budget") if isinstance(payload.get("autopilot_budget"), dict) else None
+    try:
+        return autopilot_tick(con, now=now, force=force, budget_override=budget,
+                              db_path=db_path, main_db_path=main_db_path,
+                              activity_path=activity_path, runner=runner,
+                              llm_fn=llm_fn, balance_fn=balance_fn)
+    except Exception as e:  # noqa: BLE001
+        _audit(activity_path or SHADOW_ACTIVITY_FILE, 0, "autopilot_error",
+               "%s: %s" % (type(e).__name__, e), actor=AUTOPILOT_ACTOR)
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+
 def run_once(db_path=None, main_db_path=None, activity_path=None, lock_path=None,
              runner=None, llm_fn=None, balance_fn=None, now=None):
     """在独立锁下认领并串行执行一个 queued shadow_job。"""
@@ -685,6 +1088,9 @@ def run_once(db_path=None, main_db_path=None, activity_path=None, lock_path=None
                 row = con.execute("SELECT * FROM shadow_jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
                 if not row:
                     con.commit()
+                    _autopilot_after_job_safe(
+                        con, job_payload=None, now=now, runner=runner, llm_fn=llm_fn,
+                        balance_fn=balance_fn, db_path=sp, main_db_path=mp, activity_path=ap)
                     _set_worker_state(busy=False)
                     return {"ok": True, "job": None}
                 jid = int(row["id"])
@@ -701,6 +1107,10 @@ def run_once(db_path=None, main_db_path=None, activity_path=None, lock_path=None
                 return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
             res = run_job(con, job, runner=runner, llm_fn=llm_fn, balance_fn=balance_fn,
                           now=now, db_path=sp, main_db_path=mp, activity_path=ap)
+            _autopilot_after_job_safe(
+                con, job_payload=job.get("payload") if isinstance(job.get("payload"), dict) else None,
+                now=now, runner=runner, llm_fn=llm_fn, balance_fn=balance_fn,
+                db_path=sp, main_db_path=mp, activity_path=ap)
             _set_worker_state(busy=False, last_run_at=_now_iso(),
                               last_error=None if res.get("ok") else res.get("summary"))
             return res

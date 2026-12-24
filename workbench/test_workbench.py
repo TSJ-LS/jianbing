@@ -5992,9 +5992,9 @@ def test_shadow_phase4_cards_and_promote():
                 cards = r_list.json().get("items", []) if r_list.status_code == 200 else []
                 by_id = {c["id"]: c for c in cards}
                 ids = [c["id"] for c in cards]
-                check("M24 GET /api/shadow/cards：只返回已完成基础背调且非 rejected/parked_qdd（过滤 rejected）",
+                check("M24 GET /api/shadow/cards：只返回已完成基础背调且非 rejected/parked_qdd（过滤 rejected；Phase 4.2 同行/门户噪音不进默认卡池）",
                       r_list.status_code == 200 and c1 in by_id and c2 in by_id and c3 in by_id
-                      and c5 in by_id and c6 in by_id and c7 in by_id and c8 in by_id
+                      and c5 in by_id and c6 in by_id and c7 not in by_id and c8 in by_id
                       and c9 in by_id and c10 in by_id and c4 not in by_id,
                       "rc=%s ids=%s" % (r_list.status_code, ids))
                 check("M24 cards 字段齐全（公司/域名/国家/树谱血缘/桶位/f_*/联系人/公开邮箱/Reoon 验活）",
@@ -6619,6 +6619,496 @@ def test_overview_lazy_fold_report_quota():
           and "pending count check failed" in wk_src and "failed-status update failed" in wk_src,
           "")
 
+def test_shadow_autopilot_settings_and_schedule():
+    print("\n[M28] Phase 4.2 Autopilot 配置/预算 + 定时窗口补跑")
+    from datetime import datetime as _dt
+    from workbench import shadow_db as sdb42
+    from workbench import shadow_worker as sw42
+
+    with tempfile.TemporaryDirectory(prefix="wb_p42cfg_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(tmp) / "shadow_cfg.db"
+            sdb42.init_shadow_db(db_path=shadow_path, main_db_path=dst,
+                                 sources_path=tools / "sources.json")
+            con = sqlite3.connect(str(shadow_path))
+            con.row_factory = sqlite3.Row
+            try:
+                d = sdb42.get_shadow_settings(con)
+                check("M28 shadow_settings 默认安全值：autopilot 关 / 2 批 / 8 词 / 0存活自动止损开",
+                      d == {"autopilot_enabled": False, "max_auto_batches_per_day": 2,
+                            "max_auto_queries_per_day": 8, "auto_prune_zero_live": True}, str(d))
+                upd = sdb42.set_shadow_settings(con, {
+                    "autopilot_enabled": True, "max_auto_batches_per_day": 1,
+                    "max_auto_queries_per_day": 4, "auto_prune_zero_live": False})
+                bad_err = None
+                try:
+                    sdb42.set_shadow_settings(con, {"max_auto_batches_per_day": -1})
+                except ValueError as e:
+                    bad_err = e
+                check("M28 shadow_settings 读写 + 非法值校验（负数拒绝）",
+                      upd.get("autopilot_enabled") is True
+                      and upd.get("max_auto_batches_per_day") == 1
+                      and upd.get("max_auto_queries_per_day") == 4
+                      and upd.get("auto_prune_zero_live") is False
+                      and isinstance(bad_err, ValueError), str(upd))
+
+                def kinds(res):
+                    return [x.get("job_type") for x in (res.get("enqueued") or [])]
+
+                s1 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 24, 11, 45), con=con)
+                s2 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 24, 12, 30), con=con)
+                s3 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 24, 14, 0), con=con)
+                s4 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 24, 15, 45), con=con)
+                s5 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 24, 16, 30), con=con)
+                s6 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 25, 11, 0), con=con)
+                s7 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 26, 23, 5), con=con)
+                check("M28 定时窗口补跑：11:45 补 radar、14:00 不补 verify、15:45 补 verify，同日幂等",
+                      "radar_scan" in kinds(s1) and not kinds(s2)
+                      and "verify_surplus" not in kinds(s3)
+                      and "verify_surplus" in kinds(s4) and not kinds(s5),
+                      "s1=%s s2=%s s3=%s s4=%s s5=%s" % (kinds(s1), kinds(s2), kinds(s3), kinds(s4), kinds(s5)))
+                check("M28 雷达放宽每日一次（周五 11:00 入队）；verify 23:05 超过 23:00 上限不入队",
+                      "radar_scan" in kinds(s6) and "verify_surplus" not in kinds(s7),
+                      "s6=%s s7=%s" % (kinds(s6), kinds(s7)))
+            except Exception:
+                con.close()
+                raise
+            con.close()
+
+            saved_env = os.environ.pop("JIANBING_SHADOW_WORKER", None)
+            try:
+                with patch.dict(os.environ, {"JIANBING_REPLY_AUTO_SYNC": "0"}):
+                    wbapp.shadow_db.init_shadow_db(db_path=wbapp.SHADOW_DB, main_db_path=dst,
+                                                   sources_path=tools / "sources.json")
+                    with TestClient(wbapp.app) as client:
+                        g0 = client.get("/api/shadow/autopilot")
+                        j0 = g0.json() if g0.status_code == 200 else {}
+                        p1 = client.post("/api/shadow/autopilot",
+                                         json={"autopilot_enabled": True, "max_auto_batches_per_day": 1,
+                                               "max_auto_queries_per_day": 4})
+                        j1 = p1.json() if p1.status_code == 200 else {}
+                        p2 = client.post("/api/shadow/autopilot", json={"autopilot_enabled": False})
+                        j2 = p2.json() if p2.status_code == 200 else {}
+                        bad = client.post("/api/shadow/autopilot",
+                                          json={"max_auto_queries_per_day": "not-int"})
+                        rr = client.post("/api/shadow/autopilot/run", json={"batches": 1, "queries": 4})
+                        rj = rr.json() if rr.status_code == 200 else {}
+                        cona = sqlite3.connect(str(wbapp.SHADOW_DB))
+                        cona.row_factory = sqlite3.Row
+                        try:
+                            row = cona.execute("SELECT payload_json FROM shadow_jobs WHERE id=?",
+                                               (rj.get("job_id"),)).fetchone()
+                            payload = json.loads(row["payload_json"]) if row else {}
+                            st_after = wbapp.shadow_db.get_shadow_settings(cona)
+                        finally:
+                            cona.close()
+                check("M28 GET/POST /api/shadow/autopilot 读写 shadow_settings，非法整型 400",
+                      g0.status_code == 200 and j0.get("autopilot_enabled") is False
+                      and (j0.get("usage") or {}).get("max_batches") == 2
+                      and p1.status_code == 200 and (j1.get("settings") or {}).get("autopilot_enabled") is True
+                      and (j1.get("settings") or {}).get("max_auto_batches_per_day") == 1
+                      and p2.status_code == 200 and (j2.get("settings") or {}).get("autopilot_enabled") is False
+                      and bad.status_code == 400,
+                      "g0=%s p1=%s bad=%s" % (g0.status_code, p1.status_code, bad.status_code))
+                check("M28 POST /api/shadow/autopilot/run：一次性小预算链入队 radar_scan，且不改长期开关",
+                      rr.status_code == 200 and rj.get("autopilot_once") is True
+                      and rj.get("autopilot_budget") == {"batches": 1, "queries": 4}
+                      and payload.get("autopilot_once") is True
+                      and payload.get("autopilot_budget") == {"batches": 1, "queries": 4}
+                      and st_after.get("autopilot_enabled") is False,
+                      "payload=%s settings=%s" % (payload, st_after))
+            finally:
+                if saved_env is not None:
+                    os.environ["JIANBING_SHADOW_WORKER"] = saved_env
+
+
+def test_shadow_quality_gates():
+    print("\n[M28] Phase 4.2 质量门禁：同行/门户/空壳过滤 + verified_ok 绿灯门槛")
+    from workbench import shadow_trees as st42
+    from workbench import shadow_cards as sc42
+    from workbench import shadow_db as sdb42
+
+    with tempfile.TemporaryDirectory(prefix="wb_p42qg_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(tmp) / "shadow_qg.db"
+            sdb42.init_shadow_db(db_path=shadow_path, main_db_path=dst,
+                                 sources_path=tools / "sources.json")
+            con = sqlite3.connect(str(shadow_path))
+            con.row_factory = sqlite3.Row
+            now = "2026-12-24T21:00:00"
+            bid = con.execute(
+                "INSERT INTO living_water_batches(code,trigger_type,mode,target_tree_node_id,"
+                "parent_tree_node_id,bucket_hint,seed_candidate_ids,hypothesis,status,decision_note,"
+                "created_at,updated_at) VALUES ('LW-QG-01','manual_new_branch','new_branch',"
+                "'industry/animatronics','industry','terminal','[]','qg','approved','',?,?)",
+                (now, now)).lastrowid
+            qid = con.execute(
+                "INSERT INTO query_queue(tree_node_id,bucket_hint,query,status,found_cnt,batch_id,"
+                "origin,approval_status) VALUES ('industry/animatronics','terminal','qg query',"
+                "'done',10,?,'shadow_test','approved')", (bid,)).lastrowid
+            con.commit()
+
+            def ins(root, **kw):
+                vals = {
+                    "source": "tavily", "handle": "h-" + root, "name": "QG " + root, "company": "QG Co " + root,
+                    "domain": root, "root_domain": root, "location": "美国", "status": "enriched",
+                    "fetched": 1, "score": 5, "website": "https://" + root, "bucket": "terminal",
+                    "tree_node_id": "industry/animatronics", "f_what": "机器人整机厂",
+                    "f_hook": "缺小型舵机", "f_pain": "交期与降本", "f_caution": "非 FEETECH 代理",
+                    "f_contact": "Alice", "f_contact_title": "Buyer",
+                    "emails": "sales@" + root, "verified_email": "a@" + root,
+                    "verify_status": "", "found_on": "2026-12-24", "enriched_on": "2026-12-24",
+                }
+                vals.update(kw)
+                cols = list(vals.keys())
+                cid = con.execute("INSERT INTO candidates (%s) VALUES (%s)" % (
+                    ",".join(cols), ",".join("?" for _ in cols)),
+                    tuple(vals[c] for c in cols)).lastrowid
+                con.execute("INSERT INTO candidate_nodes (candidate_id, tree_node_id, query_id) VALUES (?,?,?)",
+                            (cid, "industry/animatronics", qid))
+                con.commit()
+                return cid
+
+            live1 = ins("qg-live-one.example")
+            live2 = ins("qg-live-two.example")
+            noise_roots = [
+                "thelewansoul.com", "yfrobot.com", "sinoedtech.com", "robotspoint.com",
+                "ces2026-humanoidmaxalliance.com", "feetech-shop.example",
+            ]
+            for nr in noise_roots:
+                ins(nr)
+            ins("empty-shell.example", name="", company="", f_what="", f_hook="", f_pain="",
+                emails="", verified_email="")
+
+            probes = {
+                "peer_lewansoul": st42._shadow_noise_reason({"root_domain": "thelewansoul.com", "name": "x"}),
+                "portal_robotspoint": st42._shadow_noise_reason({"root_domain": "robotspoint.com", "name": "Robot Point"}),
+                "expo_ces2026": st42._shadow_noise_reason({"root_domain": "ces2026-humanoidmaxalliance.com", "name": "Expo"}),
+                "empty_shell": st42._shadow_noise_reason({"root_domain": "empty.example", "name": "",
+                                                          "emails": "", "verified_email": ""}),
+                "normal": st42._shadow_noise_reason({"root_domain": "qg-live-one.example",
+                                                     "name": "QG Live", "f_what": "机器人整机厂"}),
+            }
+            check("M28 影子噪音过滤：舵机同行/国内原厂/门户/展会空壳命中，正常终端放行",
+                  all(probes[k] for k in ("peer_lewansoul", "portal_robotspoint", "expo_ces2026", "empty_shell"))
+                  and probes["normal"] == "", str(probes))
+
+            ev1 = st42.evaluate_batch(con, bid, write_event=False)
+            m1 = ev1.get("metrics") or {}
+            check("M28 被拦同行/门户/空壳不计入 live_terminal；未验活 → awaiting_verify 不亮绿灯",
+                  m1.get("live_terminal") == 2 and m1.get("with_email") == 2
+                  and m1.get("verified_ok") == 0
+                  and ev1.get("green_light") is False and ev1.get("ready_state") == "awaiting_verify"
+                  and "healthy_ready_promote" not in (ev1.get("diagnostic_codes") or []),
+                  "metrics=%s ready=%s codes=%s" % (m1, ev1.get("ready_state"), ev1.get("diagnostic_codes")))
+
+            con.execute("UPDATE candidates SET verify_status='safe', verified_email='a@qg-live-one.example' "
+                        "WHERE id=?", (live1,))
+            con.commit()
+            ev2 = st42.evaluate_batch(con, bid, write_event=False)
+            m2 = ev2.get("metrics") or {}
+            check("M28 绿灯收紧：live_terminal>=2 + with_email>=1 + verified_ok>=1 才 healthy_ready_promote",
+                  m2.get("live_terminal") == 2 and m2.get("verified_ok") == 1
+                  and ev2.get("green_light") is True
+                  and ev2.get("ready_state") == "healthy_ready_promote"
+                  and "healthy_ready_promote" in (ev2.get("diagnostic_codes") or []),
+                  "metrics=%s ready=%s codes=%s" % (m2, ev2.get("ready_state"), ev2.get("diagnostic_codes")))
+
+            cards = sc42.list_shadow_cards(con, main_db_path=dst, limit=100)
+            card_roots = {str(c.get("root_domain") or "") for c in cards}
+            check("M28 默认模拟卡池剔除同行/门户（live 正常卡保留）",
+                  "qg-live-one.example" in card_roots
+                  and not (card_roots & set(noise_roots)),
+                  "roots=%s" % sorted(card_roots))
+
+
+def test_shadow_autopilot_chain_and_prune():
+    print("\n[M28] Phase 4.2 Autopilot 全链接力（radar→propose→approve→run_batch→verify）+ 预算熔断 + 0存活自动止损")
+    import hashlib
+    from datetime import datetime as _dt
+    from workbench import shadow_db as sdb42
+    from workbench import shadow_trees as st42
+    from workbench import shadow_worker as sw42
+
+    with tempfile.TemporaryDirectory(prefix="wb_p42chain_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(tmp) / "shadow_chain.db"
+            act = out / "_shadow_activity.jsonl"
+            lock = Path(tmp) / ".shadow_worker.lock"
+            main_fp_before = hashlib.sha256(dst.read_bytes()).hexdigest()
+            sdb42.init_shadow_db(db_path=shadow_path, main_db_path=dst,
+                                 sources_path=tools / "sources.json")
+            con = sqlite3.connect(str(shadow_path))
+            con.row_factory = sqlite3.Row
+            now = "2026-12-24T16:00:00"
+
+            def add_signal(stype, title, url):
+                cur = con.execute(
+                    "INSERT INTO intel_signals(source_type,title,summary,url,country,suggested_trunk,"
+                    "suggested_node,raw_json,status,created_at) VALUES (?,?,?,?, '', '', '', '{}','new',?)",
+                    (stype, title, "summary", url, now))
+                con.commit()
+                return cur.lastrowid
+
+            sig_w = add_signal("winner_review", "winner signal", "https://sig.example/w")
+            sig_p = add_signal("policy", "policy signal", "https://sig.example/p")
+            top1 = sw42._autopilot_top_signal(con)
+            sig_s = add_signal("stock_out", "stock signal", "https://sig.example/s")
+            top2 = sw42._autopilot_top_signal(con)
+            con.execute("UPDATE intel_signals SET status='ignored' WHERE id=?", (sig_s,))
+            con.commit()
+            check("M28 情报 Top1 优先级：stock_out > policy/expo > winner_review",
+                  (top1 or {}).get("id") == sig_p and (top2 or {}).get("id") == sig_s,
+                  "top1=%s top2=%s" % ((top1 or {}).get("source_type"), (top2 or {}).get("source_type")))
+
+            sdb42.set_shadow_settings(con, {
+                "autopilot_enabled": True, "max_auto_batches_per_day": 2,
+                "max_auto_queries_per_day": 8, "auto_prune_zero_live": True})
+
+            radar_calls = []
+
+            def fake_radar(shadow_db=None, main_db=None, dry_run=False, tavily_fn=None, llm_fn=None):
+                radar_calls.append({"dry_run": dry_run})
+                return {"ok": True, "dry_run": bool(dry_run), "generated": 1, "inserted": 1,
+                        "skipped_duplicates": 0, "by_source_type": {"policy": 1},
+                        "warnings": [], "tavily_calls": 0, "search_fallback_calls": 0}
+
+            proposal_prompts = []
+
+            def fake_llm(system, user):
+                if "轻量背调器" in str(system):
+                    return {"f_what": "做机器人整机", "f_hook": "缺舵机", "f_pain": "交期"}
+                proposal_prompts.append((system, user))
+                return {"proposal_type": "new_tree", "trunk": "p42-tree",
+                        "trunk_label": "P42 自动树", "branch_slug": "p42-branch",
+                        "branch_label": "P42 自动枝", "hypothesis": "P42 autopilot chain",
+                        "five_questions": ["q1", "q2", "q3", "q4", "q5"],
+                        "queries": ["p42 auto q1 servo manufacturer", "p42 auto q2 actuator OEM",
+                                    "p42 auto q3 robotics integrator", "p42 auto q4 motion buyer",
+                                    "p42 auto q5 animatronics", "p42 auto q6 marine servo"]}
+
+            cmds = []
+
+            def fake_runner(cmd, cwd=None, timeout=None):
+                cmds.append(list(cmd))
+                text = " ".join(str(x) for x in cmd)
+                if "harvest_tavily.py" in text:
+                    bid = int(cmd[cmd.index("--batch-id") + 1])
+                    qrows = con.execute("SELECT id FROM query_queue WHERE batch_id=? ORDER BY id",
+                                        (bid,)).fetchall()
+                    for q in qrows:
+                        con.execute("UPDATE query_queue SET status='done', found_cnt=2 WHERE id=?",
+                                    (q[0],))
+                    for i, dom in enumerate(("p42-live-a.example", "p42-live-b.example")):
+                        ex = con.execute("SELECT id FROM candidates WHERE root_domain=?", (dom,)).fetchone()
+                        if ex:
+                            cid = int(ex[0])
+                        else:
+                            cid = con.execute(
+                                "INSERT INTO candidates(source,handle,name,company,domain,root_domain,"
+                                "location,status,fetched,score,website,bucket,tree_node_id,f_what,f_hook,"
+                                "f_pain,emails,verified_email,verify_status,found_on,enriched_on) "
+                                "VALUES ('websearch',?,?,?,?,?,'美国','enriched',1,7,?,'terminal',"
+                                "'p42-tree/p42-branch','做机器人','缺舵机','交期',?,'','','2026-12-24',"
+                                "'2026-12-24')",
+                                ("h-" + dom, "P42 " + dom, "P42 Co", dom, dom, "https://" + dom,
+                                 "sales@" + dom)).lastrowid
+                        if qrows:
+                            con.execute("INSERT INTO candidate_nodes(candidate_id,tree_node_id,query_id) "
+                                        "VALUES (?,?,?)", (cid, "p42-tree/p42-branch", qrows[0][0]))
+                    con.commit()
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+            sw42.enqueue_job(con, "radar_scan", {
+                "dry_run": False, "manual": True, "autopilot_once": True,
+                "autopilot_budget": {"batches": 1, "queries": 4}, "autopilot": True})
+            with patch.object(sw42.intel_radar, "run_radar_scan", side_effect=fake_radar):
+                res1 = sw42.run_once(db_path=shadow_path, main_db_path=dst, activity_path=act,
+                                     lock_path=lock, runner=fake_runner, llm_fn=fake_llm,
+                                     balance_fn=lambda k: (20, 0), now=_dt(2026, 12, 24, 16, 0))
+            batch_rows = [dict(r) for r in con.execute(
+                "SELECT * FROM living_water_batches ORDER BY id").fetchall()]
+            new_batch = batch_rows[0] if batch_rows else {}
+            bid = int(new_batch.get("id") or 0)
+            qrows = con.execute("SELECT * FROM query_queue WHERE batch_id=? ORDER BY id",
+                                (bid,)).fetchall()
+            rb_jobs = [dict(r) for r in con.execute(
+                "SELECT * FROM shadow_jobs WHERE job_type='run_batch' ORDER BY id DESC").fetchall()]
+            rb_payload = json.loads(rb_jobs[0]["payload_json"]) if rb_jobs else {}
+            sig_p_status = con.execute("SELECT status FROM intel_signals WHERE id=?",
+                                       (sig_p,)).fetchone()
+            check("M28 雷达完成自动接力：Top1 情报→自动起草（≤4 词）→自动审批 → run_batch 入队",
+                  res1.get("ok") is True and len(radar_calls) == 1
+                  and len(proposal_prompts) == 1 and bool(bid)
+                  and (new_batch.get("status") == "approved")
+                  and len(qrows) == 4
+                  and "p42 auto q5" not in " ".join(q["query"] for q in qrows)
+                  and rb_jobs and rb_jobs[0]["status"] == "queued"
+                  and rb_payload.get("batch_id") == bid and rb_payload.get("autopilot_once") is True
+                  and rb_payload.get("autopilot_budget") == {"batches": 1, "queries": 4}
+                  and sig_p_status and sig_p_status[0] == "proposed",
+                  "batch=%s q=%d job=%s payload=%s sig=%s" % (
+                      new_batch.get("status"), len(qrows), rb_jobs[0]["status"] if rb_jobs else None,
+                      rb_payload, sig_p_status[0] if sig_p_status else None))
+
+            res2 = sw42.run_once(db_path=shadow_path, main_db_path=dst, activity_path=act,
+                                 lock_path=lock, runner=fake_runner, llm_fn=fake_llm,
+                                 balance_fn=lambda k: (20, 0), now=_dt(2026, 12, 24, 16, 5))
+            batch2 = dict(con.execute("SELECT * FROM living_water_batches WHERE id=?", (bid,)).fetchone())
+            v_jobs = [dict(r) for r in con.execute(
+                "SELECT * FROM shadow_jobs WHERE job_type='verify_surplus' ORDER BY id DESC").fetchall()]
+            v_payload = json.loads(v_jobs[0]["payload_json"]) if v_jobs else {}
+            ev_row = con.execute(
+                "SELECT metric_json FROM living_water_events WHERE batch_id=? AND stage='evaluate' "
+                "ORDER BY id DESC LIMIT 1", (bid,)).fetchone()
+            check("M28 run_batch 成功 → 窗口内自动入队 verify_surplus（带 batch 标记，等 gate 放行）",
+                  res2.get("ok") is True and batch2.get("status") == "evaluated"
+                  and v_jobs and v_jobs[0]["status"] == "queued"
+                  and v_payload.get("auto_verify_batch_id") == bid
+                  and v_payload.get("autopilot_once") is True
+                  and v_payload.get("autopilot_budget") == {"batches": 1, "queries": 4},
+                  "batch=%s verify_job=%s payload=%s" % (
+                      batch2.get("status"), v_jobs[0]["status"] if v_jobs else None, v_payload))
+
+            res3 = sw42.run_once(db_path=shadow_path, main_db_path=dst, activity_path=act,
+                                 lock_path=lock, runner=fake_runner, llm_fn=fake_llm,
+                                 balance_fn=lambda k: (20, 0), now=_dt(2026, 12, 24, 16, 10))
+            v_done = dict(con.execute("SELECT * FROM shadow_jobs WHERE id=?",
+                                      (v_jobs[0]["id"],)).fetchone()) if v_jobs else {}
+            verify_cmds = [c for c in cmds if "verify_api.py" in " ".join(str(x) for x in c)]
+            vcmd = verify_cmds[-1] if verify_cmds else []
+            vtext = " ".join(str(x) for x in vcmd).lower()
+            check("M28 verify_surplus 自动链执行：严格 --daily-only --reserve-daily 10 --budget 12，不碰 instant/Hunter",
+                  res3.get("ok") is True and v_done.get("status") == "done"
+                  and bool(vcmd) and "--daily-only" in vcmd
+                  and "--reserve-daily" in vcmd and vcmd[vcmd.index("--reserve-daily") + 1] == "10"
+                  and "--budget" in vcmd and vcmd[vcmd.index("--budget") + 1] == "12"
+                  and "--phase" in vcmd and vcmd[vcmd.index("--phase") + 1] == "a"
+                  and "instant" not in vtext and "hunter" not in vtext,
+                  "status=%s cmd=%s" % (v_done.get("status"), vtext[-260:]))
+
+            audit_txt = act.read_text(encoding="utf-8") if act.is_file() else ""
+            usage = sw42._autopilot_usage(con, "2026-12-24")
+            check("M28 Autopilot 全部自动动作 actor=autopilot 写入独立活动日志",
+                  '"actor": "autopilot"' in audit_txt and "autopilot_run_batch_queued" in audit_txt
+                  and "autopilot_verify_queued" in audit_txt,
+                  "acts=%s" % audit_txt[-220:].replace("\n", " "))
+
+            # 日预算熔断：1 批 / 4 词已用尽，即便有新信号也不得再自动起草/审批
+            add_signal("policy", "policy signal 2", "https://sig.example/p2")
+            sdb42.set_shadow_settings(con, {"max_auto_batches_per_day": 1,
+                                            "max_auto_queries_per_day": 4})
+            before_batches = int(con.execute(
+                "SELECT COUNT(*) FROM living_water_batches").fetchone()[0])
+            tick_budget = sw42.autopilot_tick(con, now=_dt(2026, 12, 24, 16, 15), force=False,
+                                              db_path=shadow_path, main_db_path=dst, activity_path=act,
+                                              runner=fake_runner, llm_fn=fake_llm,
+                                              balance_fn=lambda k: (20, 0))
+            after_batches = int(con.execute(
+                "SELECT COUNT(*) FROM living_water_batches").fetchone()[0])
+            acts_b = [x.get("action") for x in tick_budget.get("actions") or []]
+            check("M28 Autopilot 日预算熔断：1 批 / 4 词用尽后不再起草/审批新批",
+                  usage.get("batches") == 1 and usage.get("queries") == 4
+                  and after_batches == before_batches
+                  and "approved" not in acts_b and "proposed" not in acts_b,
+                  "usage=%s actions=%s" % (usage, acts_b))
+
+            # 自动起草撞已有树干：LLM new_tree 但 trunk 已存在 → 自动降级 new_branch（不抛错）
+            sig_ex = add_signal("policy", "existing trunk signal", "https://sig.example/pex")
+            row_ex = dict(con.execute("SELECT * FROM intel_signals WHERE id=?", (sig_ex,)).fetchone())
+
+            def fake_llm_existing(system, user):
+                if "轻量背调器" in str(system):
+                    return {"f_what": "x", "f_hook": "y", "f_pain": "z"}
+                return {"proposal_type": "new_tree", "trunk": "industry", "trunk_label": "行业树",
+                        "branch_slug": "p42-auto-existing", "branch_label": "P42 复用已有树干枝",
+                        "hypothesis": "existing trunk fallback",
+                        "five_questions": ["q1", "q2", "q3", "q4", "q5"],
+                        "queries": ["p42 existing q1 manufacturer", "p42 existing q2 actuator OEM",
+                                    "p42 existing q3 integrator", "p42 existing q4 animatronics",
+                                    "p42 existing q5 motion buyer"]}
+
+            res_ex = sw42._autopilot_propose_signal(
+                con, row_ex, 4, dst, act, llm_fn=fake_llm_existing)
+            batch_ex = res_ex.get("batch") or {}
+            check("M28 自动起草撞已有树干（new_tree→trunk_exists）自动降级 new_branch 并截断 ≤4 词",
+                  batch_ex.get("mode") == "new_branch"
+                  and str(batch_ex.get("target_tree_node_id") or "").startswith("industry/")
+                  and len(res_ex.get("queries") or []) == 4,
+                  "mode=%s target=%s q=%d" % (
+                      batch_ex.get("mode"), batch_ex.get("target_tree_node_id"),
+                      len(res_ex.get("queries") or [])))
+
+            # 0 存活纯噪音废枝自动止损 + 剪枝 + 释放沙盒槽位
+            shadow2 = Path(tmp) / "shadow_prune.db"
+            act2 = out / "_shadow_activity_prune.jsonl"
+            sdb42.init_shadow_db(db_path=shadow2, main_db_path=dst,
+                                 sources_path=tools / "sources.json")
+            con2 = sqlite3.connect(str(shadow2))
+            con2.row_factory = sqlite3.Row
+            st42.create_branch(con2, "industry", "p42-zero", "P42 零存活枝",
+                               parent_id="industry", activity_path=act2)
+            sdb42.set_shadow_settings(con2, {
+                "autopilot_enabled": True, "max_auto_batches_per_day": 2,
+                "max_auto_queries_per_day": 8, "auto_prune_zero_live": True})
+            now2 = "2026-12-24T16:20:00"
+            bid2 = con2.execute(
+                "INSERT INTO living_water_batches(code,trigger_type,mode,target_tree_node_id,"
+                "parent_tree_node_id,bucket_hint,seed_candidate_ids,hypothesis,status,decision_note,"
+                "created_at,updated_at) VALUES ('LW-AUTO-ZERO','manual_new_branch','new_branch',"
+                "'industry/p42-zero','industry','terminal','[]','zero','proposed','',?,?)",
+                (now2, now2)).lastrowid
+            qids2 = []
+            for i in range(3):
+                cur = con2.execute(
+                    "INSERT INTO query_queue(tree_node_id,bucket_hint,query,status,batch_id,origin,"
+                    "approval_status) VALUES ('industry/p42-zero','terminal',?,'pending',?,"
+                    "'shadow_intel_signal','pending_approval')", ("p42 zero avoid query %d" % i, bid2))
+                qids2.append(cur.lastrowid)
+            con2.commit()
+            st42.shadow_approve_batch(con2, bid2, note="autopilot auto approve", actor="autopilot",
+                                      activity_path=act2, now=now2)
+            pre_active = st42._active_sandbox_count(con2)
+            for qid in qids2:
+                con2.execute("UPDATE query_queue SET status='done', found_cnt=1 WHERE id=?", (qid,))
+            con2.commit()
+            sw42.run_batch_job(con2, {"batch_id": bid2},
+                               runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "ok", ""),
+                               llm_fn=lambda s, u: {"f_what": "x", "f_hook": "y", "f_pain": "z"},
+                               db_path=shadow2, main_db_path=dst, activity_path=act2)
+            ev_zero = st42.evaluate_batch(con2, bid2, write_event=False)
+            tick_prune = sw42.autopilot_tick(con2, now=_dt(2026, 12, 24, 16, 25), force=False,
+                                             db_path=shadow2, main_db_path=dst, activity_path=act2,
+                                             runner=fake_runner, llm_fn=fake_llm,
+                                             balance_fn=lambda k: (20, 0))
+            b2_after = dict(con2.execute("SELECT * FROM living_water_batches WHERE id=?",
+                                         (bid2,)).fetchone())
+            node2 = dict(con2.execute("SELECT * FROM tree_nodes WHERE id='industry/p42-zero'").fetchone())
+            stop_ev = con2.execute(
+                "SELECT actor FROM living_water_events WHERE batch_id=? AND stage='stop' "
+                "ORDER BY id DESC LIMIT 1", (bid2,)).fetchone()
+            acts_p = [x.get("action") for x in tick_prune.get("actions") or []]
+            check("M28 0 存活废枝自动止损：queries_done>=3+live=0 → stopped + pruned_query + 避坑词 + 释放坑位",
+                  (ev_zero.get("metrics") or {}).get("queries_done") == 3
+                  and (ev_zero.get("metrics") or {}).get("live_terminal") == 0
+                  and pre_active == 1
+                  and b2_after.get("status") == "stopped"
+                  and node2.get("status") == "pruned_query"
+                  and "p42 zero avoid query" in (node2.get("hypothesis") or "")
+                  and stop_ev and stop_ev[0] == "autopilot"
+                  and "pruned_zero_live" in acts_p
+                  and st42._active_sandbox_count(con2) == 0,
+                  "status=%s node=%s acts=%s active=%s→%s" % (
+                      b2_after.get("status"), node2.get("status"), acts_p, pre_active,
+                      st42._active_sandbox_count(con2)))
+            con2.close()
+            con.close()
+            main_fp_after = hashlib.sha256(dst.read_bytes()).hexdigest()
+            check("M28 Autopilot 全链只写影子库：主库副本 sha256 前后零改动",
+                  main_fp_after == main_fp_before,
+                  "%s→%s" % (main_fp_before[:12], main_fp_after[:12]))
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -6787,6 +7277,9 @@ def main():
                test_shadow_phase4_cards_and_promote,
                test_shadow_websearch_fallback,
                test_intel_radar_deepseek_fallback,
+               test_shadow_autopilot_settings_and_schedule,
+               test_shadow_quality_gates,
+               test_shadow_autopilot_chain_and_prune,
                test_overview_lazy_fold_report_quota,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:

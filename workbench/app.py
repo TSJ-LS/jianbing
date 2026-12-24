@@ -3490,6 +3490,69 @@ def api_shadow_status():
         raise HTTPException(500, detail="影子状态获取失败：%s" % e)
 
 
+# ─────────────────────────── v4.0-Shadow Phase 4.2 Autopilot 设置 ───────────────────────────
+@app.get("/api/shadow/autopilot")
+def api_shadow_autopilot_get():
+    _ensure_shadow_db()
+    try:
+        return shadow_worker.autopilot_payload(db_path=SHADOW_DB, main_db_path=DB)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, detail="Autopilot 状态获取失败：%s" % e)
+
+
+@app.post("/api/shadow/autopilot")
+def api_shadow_autopilot_set(payload: dict = Body(...)):
+    payload = _shadow_payload_dict(payload)
+    allowed = set(shadow_db.SHADOW_SETTING_DEFS.keys())
+    updates = {k: v for k, v in payload.items() if k in allowed}
+    if not updates:
+        raise HTTPException(400, detail="至少提供一个 Autopilot 设置项：%s" % " / ".join(sorted(allowed)))
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            settings = shadow_db.set_shadow_settings(con, updates)
+        except ValueError as e:
+            raise HTTPException(400, detail=str(e))
+    finally:
+        con.close()
+    out = shadow_worker.autopilot_payload(db_path=SHADOW_DB, main_db_path=DB)
+    out["settings"] = settings
+    return out
+
+
+@app.post("/api/shadow/autopilot/run")
+def api_shadow_autopilot_run(payload: dict = Body(default={})):
+    """手动触发一次性 Autopilot 小预算链：radar_scan → propose → approve → run_batch → verify/prune。
+
+    不修改 autopilot_enabled；只给本次 chain 带 autopilot_once 标记，worker 执行完自动接力。
+    """
+    payload = _shadow_payload_dict(payload)
+    try:
+        batches = int(payload.get("batches") or 1)
+    except (TypeError, ValueError):
+        batches = 1
+    try:
+        queries = int(payload.get("queries") or 4)
+    except (TypeError, ValueError):
+        queries = 4
+    budget = {"batches": max(1, min(2, batches)), "queries": max(1, min(8, queries))}
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            job = shadow_worker.enqueue_job(con, "radar_scan", {
+                "dry_run": False, "manual": True, "autopilot_once": True,
+                "autopilot_budget": budget, "autopilot": True,
+            })
+        except shadow_worker.WorkerError as e:
+            raise _shadow_http_err(e)
+    finally:
+        con.close()
+    return {"ok": True, "queued": True, "job": job, "job_id": job.get("id"),
+            "autopilot_once": True, "autopilot_budget": budget}
+
+
 # ─────────────────────────── v4.0-Shadow Phase 4（模拟卡池 / 人工晋升 / 审计） ───────────────────────────
 @app.get("/api/shadow/cards")
 def api_shadow_cards(tree_node_id: Optional[str] = None, verified_only: Optional[str] = None,
