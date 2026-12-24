@@ -1,6 +1,6 @@
 # v4.0-Shadow 双轨实时获客与动态种树执行计划
 
-> **文档状态**：实施中（Phase 1 / Phase 2 / Phase 3 / Phase 4 已完成并通过审查修复；Phase 4 UI 可视化/英文（中文）/节点拖拽 1e5cdb5；Phase 4.1 DeepSeek Search 兜底 + 总控驾驶舱改版 4c902e8；晚间审查修复 13 条已提交 c82832f）
+> **文档状态**：实施中（Phase 1 / Phase 2 / Phase 3 / Phase 4 已完成并通过审查修复；Phase 4 UI 可视化/英文（中文）/节点拖拽 1e5cdb5；Phase 4.1 DeepSeek Search 兜底 + 总控驾驶舱改版 4c902e8；晚间审查修复 13 条 c82832f；情报雷达兜底 47bb84c；Phase 4.2 Autopilot 全自动闭环 + 质量门禁 596e8cc）
 > **制定日期**：2026-12-23  
 > **核心目标**：在不影响现有 Hermes 定时任务稳定产出的前提下，通过物理隔离的「影子轨（Shadow Mode）」跑通**动态种新树 + 外部情报雷达 + 本地实时 Worker**，达标后再平滑切出卡并解耦 Hermes 定时。
 
@@ -34,7 +34,7 @@
   - `tools/enrich_candidates.py`、`classify.py`、`deep_probe.py`、`email_hunt.py`：统一新增 `--db` 支持，所有内部辅助连接接通传入库。
   - `tools/verify_api.py`：新增 `--db`、`--reserve-daily N`（底仓熔断）、`--daily-only`（与 `--allow-instant` 互斥）。
   - 同步更新 `README.md`、`docs/变更记录-2026-12-15.md`、`00-方案/14-日更管线.md`。
-- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化 723，Phase 4.1 DeepSeek 兜底 + 总控改版 + 晚间审查修复后累计 743）**
+- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化 723，Phase 4.1 后 743，雷达兜底后 748，Phase 4.2 Autopilot 后累计 767）**
   - `tools/living_water.py`：修复引号单边截断 Bug，改为成对包裹且内部平衡时才剥离外层引号。
   - `workbench/shadow_db.py`：实现 `init_shadow_db()` 幂等建表（7 张兼容基础表 + `tree_nodes` / `intel_signals` / `shadow_jobs` 3 张核心表），已初始化 `02-线索/shadow_leads.db`（同步 3 树干 + 33 叶子 = 36 个基线节点）；封装 `get_main_ro_conn()` 与 4 个只读汲取函数。
 
@@ -96,7 +96,7 @@
 
 **目标**：可视化双循环全貌，支持人工验收虚拟模拟卡并将优质线索单向反哺主库。
 
-**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5` + Phase 4.1 `4c902e8`；workbench 743/0，invariants 411 ✅）**：
+**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5` + Phase 4.1 `4c902e8` + c82832f + 47bb84c + Phase 4.2 `596e8cc`；workbench 767/0，invariants 416 条（B 线进行中 416✅/1❌））**：
 
 - **虚拟模拟卡池与人工晋升（新建 `workbench/shadow_cards.py` + `workbench/shadow_db.py` 补表）**：`shadow_promotions` 晋升追踪表（幂等）；`list_shadow_cards()` 纯只读（影子库 `fetched=1` + 非 rejected/parked_qdd + `f_what` 非空；`verified_only` / `promoted` / `tree_node_id` / `bucket` / `limit`；主库 `get_main_ro_conn()` 只读比对 candidates+leads 打 `already_in_main / promoted / main_candidate_id / promoted_at`；完整客户卡字段）；`promote_shadow_card_to_main()` 唯一受控回流（API 层 `confirm===true`、硬门禁：非拒绝/搁置、`root_domain` 非空、`f_what/f_hook/f_pain` 齐全、禁区地区、飞特欧洲存量经销商/敏感军用无人机红线且扫描全部内容字段并处理否定句；`file_lock + BEGIN IMMEDIATE` 二次查重主域 409；白名单固定 `source='shadow_promoted'` / `handle='shadow:'+root_domain` / `status='enriched'` / `delivered_on=sent_on=NULL`，note 带 `[shadow_promoted sid=... node=...]`；同步 `candidate_nodes`；主库提交成功后写 `shadow_promotions` + 独立 `_shadow_activity.jsonl`）。
 - **API（`workbench/app.py`）**：`GET /api/shadow/cards`、`POST /api/shadow/cards/{id}/promote`（400/404/409 透传）、`GET /api/shadow/activity`（最近 50 条，缺失返回 `[]`）；既有 `/api/shadow/*` 全保留。
@@ -117,6 +117,15 @@
 - **总控驾驶舱 UI 改版**：动态懒加载（`/api/activity` offset 分页，首屏不加载，进入视口/点按钮加载 20 条，加载更多/滚动自动）；3 日报告修复 `\r\r\n` 导致的 105 单行表 → 8 张完整表 + separator 数字右对齐 + `##` 章节 `details.md-sec` 默认折叠 8 章节；余额跳过 NA、今日实时 quota 覆盖今日柱、刷新按钮 loading/摘要；撤回误做的总控 6 栏折叠恢复原布局；M26 10 条。
 - **晚间 OCR 审查修复（13 条：0 P0 / 4 P1 / 9 P2，commit `c82832f`）**：P1 `_read_balance` 缺 key3 旧 5 列兼容；动态翻页失败保留列表+重试；滚动 `activityCardInView()` 防隐藏页触发；`state.activity.failed` 防重试风暴；P2 `shadow_websearch` 清理/优先级、worker sqlite 异常日志、app 删死代码、额度 q.ok=false 文案、报告相邻表不合并。
 - **验收**：workbench **743 通过 / 0 失败**（M25 9 + M26 10）、invariants 411 ✅、health ✅、py_compile/node --check 0；实测 `_deepseek_search` 0.58s/5 条；批次 1/2 重跑 evaluated（影子候选 91、模拟卡 27）；8787 监听 PID 38812；`4c902e8` + `c82832f` 已提交；未 push。
+### Phase 4.2：Autopilot 全自动闭环 + 定时窗口补跑 + 质量门禁（2026-12-24 深夜 · A 线，commit `596e8cc`；含雷达兜底 `47bb84c`）
+
+- **情报雷达兜底（`47bb84c`）**：`tools/intel_radar.py` `_default_tavily()` 在全部 Tavily Key 432/失败或无 Key 时自动降级 DeepSeek Search（复用 `workbench.shadow_websearch._deepseek_search`，`POST {LLM_BASE_URL}/v1/tools/search`），保留 `MAX_TAVILY_CALLS=4` / dry-run 只读；实测 dry-run policy 8 + expo 8，主/影子库 sha256 零改动；`[M27]` 5 条。
+- **定时窗口补跑**：`maybe_enqueue_scheduled_jobs` 改窗口补跑（verify 15:30–23:00、radar 10:30 后每日一次/`JIANBING_RADAR_WEEKDAYS` 可配，同日幂等），避免单线程 enrich 错过整天定时。
+- **shadow_settings**：`autopilot_enabled=false / max_auto_batches_per_day=2 / max_auto_queries_per_day=8 / auto_prune_zero_live=true`；`GET/POST /api/shadow/autopilot`；预算按当日 `actor='autopilot'` approve 事件统计。
+- **Autopilot 4 段接力**：`autopilot_tick`（Worker 轮询+任务收尾，全部 `actor=autopilot`，只写影子库）——Top1 信号（`stock_out > policy/expo > winner_review`）自动起草 ≤4 词（new_tree 撞已有树干→new_branch；分支撞名后缀重试）→ 自动审批入队 run_batch（预算/沙盒≤2 熔断）→ 评估后窗口内自动 verify_surplus（严格 daily-only reserve 10 budget 12）或自动批次 queries_done≥3+live_terminal=0 自动 stop+pruned_query 写避坑词；不自动晋升。
+- **质量门禁**：影子只读过滤同行原厂/门户/空壳（被拦不计 live_terminal、不进默认模拟卡池、禁晋升）；evaluate_batch 绿灯收紧 `live_terminal>=2 + with_email>=1 + verified_ok>=1`，未验活 `ready_state=awaiting_verify`。
+- **UI**：顶部 Autopilot 开关 + 今日配额进度（已跑 X/2 批·Y/8 词）+「立即巡检并自动种树」（一次性 1 批/4 词，不改长期开关）；批次卡 `ready_state` 徽章。
+- **验收**：`[M28]` 14 条 → workbench **767 通过 / 0 失败**（M27 748 → M28 767）；py_compile/node --check/diff --check 0；实测第一轮 1 批小预算（21:20–22:14）radar job #11 新增 16 信号 → 自动批准 LW-20261224-04（4 词）→ job #12 enrich 1800s 超时 failed → 放宽 3600s → job #13 重试 evaluate live=0 → 自动 stop+pruned_query 写 4 条避坑词；该批未触发 verify（0 存活，verify 链由 M28 覆盖）；22:36 开关启用后自动 LW-20261224-05（policy_expo/eu-robotics-adoption）job #14 running（22:41 快照用量 2/2 批 8/8 词）；8787 PID 18892；提交 `596e8cc`；未 push。**遗留优化项（下一轮）**：Worker 启动清理 `shadow_jobs.status='running'` 僵尸任务（job #9）并回退批次状态释放沙盒槽位。
 
 ---
 
