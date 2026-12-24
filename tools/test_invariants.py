@@ -986,9 +986,10 @@ def main():
     _fname19, _fcfg19 = _pl19.load_mode(active="fill")
     _sname19, _scfg19 = _pl19.load_mode(active="scale")
     _stname19, _stcfg19 = _pl19.load_mode(active="steady")
-    check("mode.json 切档：fill 6/4/1/10/anim1｜scale cap15 catch_all2｜steady raw 50–80 + harvest 5/1",
-          _fcfg19["card"] == {"terminal": 6, "channel_cap": 4, "catch_all_cap": 1,
-                              "cap": 10, "animatronics_cap": 1}
+    # 12-24 晚临时止血：fill 放宽到 anim3/catch_all2（12-25 后回调 1/1）
+    check("mode.json 切档：fill 6/4/2/10/anim3(临时止血)｜scale cap15 catch_all2｜steady raw 50–80 + harvest 5/1",
+          _fcfg19["card"] == {"terminal": 6, "channel_cap": 4, "catch_all_cap": 2,
+                              "cap": 10, "animatronics_cap": 3}
           and _scfg19["card"]["cap"] == 15 and _scfg19["card"]["catch_all_cap"] == 2
           and _stcfg19["watermarks"]["raw_low"] == 50 and _stcfg19["watermarks"]["raw_high"] == 80
           and _stcfg19["harvest"]["term"] == 5 and _stcfg19["harvest"]["chan"] == 1,
@@ -1149,9 +1150,11 @@ def main():
     import outreach_route as _or21
     import verify_api as _va21
     _prods21 = _or21.load_products()
-    check("mode.json: fill/steady/scale 均 animatronics_cap=1",
+    # 12-24 晚临时止血：仅 fill 放宽到 3，steady/scale 保持 1；12-25 后回调 fill=1
+    check("mode.json: steady/scale animatronics_cap=1；fill 临时=3(止血)",
           all(_dc20.load_mode(active=m)[1].get("card", {}).get("animatronics_cap") == 1
-              for m in ("fill", "steady", "scale")))
+              for m in ("steady", "scale"))
+          and _dc20.load_mode(active="fill")[1].get("card", {}).get("animatronics_cap") == 3)
     check("daily_card.is_animatronics: 鬼屋/特效识别与非鬼屋区分",
           _dc20.is_animatronics({"tree_node_id": "industry/animatronics", "name": "x"})
           and _dc20.is_animatronics({"tree_node_id": "", "name": "y", "f_what": "haunted attraction props"})

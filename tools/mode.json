@@ -2,7 +2,7 @@
   "active_mode": "fill",
   "modes": {
     "fill": {
-      "card": {"terminal": 6, "channel_cap": 4, "catch_all_cap": 1, "cap": 10, "animatronics_cap": 1},
+      "card": {"terminal": 6, "channel_cap": 4, "catch_all_cap": 2, "cap": 10, "animatronics_cap": 3},
       "harvest": {"term": 10, "chan": 2, "low_watermark": 12},
       "watermarks": {"raw_low": 80, "raw_high": 140, "verify_low_mult": 0.7, "verify_high_mult": 1.0},
       "verify": {"target_remaining": 5, "min_loop_trigger": 10}
