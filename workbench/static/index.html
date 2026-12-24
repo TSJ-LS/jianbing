@@ -3212,6 +3212,8 @@ select.input { padding-right: 6px; }
   }
 
   function shadowNodeHtml(node, depth) {
+    depth = Number(depth || 0);
+    if (depth > 12) return '';
     const kids = node.children || node.sub_branches || [];
     const dm = node.direct_metrics || node.metrics || {};
     const ag = node.aggregate_metrics || node.metrics_with_children || node.metrics || {};
@@ -3234,7 +3236,7 @@ select.input { padding-right: 6px; }
         acts.push('<button class="btn sm danger" data-shadow-action="prune-node" data-node-id="' + esc(nid) + '" data-prune-type="pruned_niche">赛道证伪</button>');
       }
     }
-    const kidsHtml = kids.length ? '<div class="shadow-children">' + kids.map(k => shadowNodeHtml(k, depth + 1)).join('') + '</div>' : '';
+    const kidsHtml = (kids.length && depth < 12) ? '<div class="shadow-children">' + kids.map(k => shadowNodeHtml(k, depth + 1)).join('') + '</div>' : '';
     return '<div class="shadow-tree-node ' + esc(status) + (node.synthetic ? ' synthetic' : '') + '" data-node-id="' + esc(nid) + '">' +
       '<div class="shadow-node-top"><b>' + esc(node.label || nid) + '</b> <span class="mono muted">' + esc(nid) + '</span> ' +
         shadowBadgeHtml(status, node.synthetic) + ' <span class="badge muted">' + esc(node.level || '') + '</span>' +
@@ -3270,12 +3272,14 @@ select.input { padding-right: 6px; }
     if (treeSel) {
       const cur = treeSel.value;
       const opts = ['<option value="">全部树节点</option>'];
-      const walk = (node) => {
+      const walk = (node, d) => {
+        d = Number(d || 0);
+        if (d > 8) return;
         const nid = String(node.id || '');
         if (nid) opts.push('<option value="' + esc(nid) + '">' + esc((node.label || nid) + ' · ' + nid) + '</option>');
-        (node.children || node.sub_branches || []).forEach(walk);
+        (node.children || node.sub_branches || []).forEach(c => walk(c, d + 1));
       };
-      ((forest && forest.trunks) || []).forEach(walk);
+      ((forest && forest.trunks) || []).forEach(tv => walk(tv, 0));
       treeSel.innerHTML = opts.join('');
       if (cur) treeSel.value = cur;
     }
@@ -3343,7 +3347,7 @@ select.input { padding-right: 6px; }
           '<span class="mono muted">' + esc(b.target_tree_node_id || '') + '</span>' +
           ' <span class="muted">' + esc(b.hypothesis || '') + '</span></div>' +
         '<div class="shadow-node-meta"><span>批次指标：' + esc(shadowMetricText({ candidates: bm.candidates, new_domains: bm.new_domains, live_terminal: bm.live_terminal, live_rate: bm.live_rate, with_email: bm.with_email, verified_ok: bm.verified_ok, drafted: bm.drafted, replied: bm.replied, queries_total: bm.queries_total, queries_done: bm.queries_done })) + '</span>' +
-          '<span>诊断：' + esc((ev.diagnostic_codes || []).join(', ') || '无') + '</span></div>' +
+          '<span>诊断：' + esc((Array.isArray(ev.diagnostic_codes) ? ev.diagnostic_codes.join(', ') : String(ev.diagnostic_codes || '')) || '无') + '</span></div>' +
         loneHtml +
         '<div class="shadow-node-actions">' + acts.join(' ') + '</div>' +
         '<div style="margin-top:6px">' + (qrows || '<div class="empty">该批次无查询词</div>') + '</div>' +
@@ -3457,7 +3461,7 @@ select.input { padding-right: 6px; }
 
   async function loadShadowActivity() {
     const data = await api('/api/shadow/activity?limit=50');
-    const list = Array.isArray(data) ? data : [];
+    const list = (data && Array.isArray(data.items)) ? data.items : (Array.isArray(data) ? data : []);
     state.shadow.activity = list;
     const wrap = $('#shadow-activity');
     if (!wrap) return;
@@ -3501,6 +3505,20 @@ select.input { padding-right: 6px; }
     }
     if (action === 'wake-node') {
       return confirmDialog({ title: '确认唤醒休眠枝', html: '将休眠节点 <b>' + esc(id) + '</b> 唤醒回 sandbox。', confirmText: '确认唤醒', danger: false });
+    }
+    if (action === 'batch-approve') {
+      return confirmDialog({
+        title: '确认批准并立即执行',
+        html: '将批准批次 #' + esc(id) + ' 并立即入队 <b>run_batch</b>（run_now=true），会消耗采集/背调额度并写入影子库，<b>不会写主库</b>。',
+        confirmText: '确认批准并执行', danger: true
+      });
+    }
+    if (action === 'batch-promote') {
+      return confirmDialog({
+        title: '确认转正入谱',
+        html: '将批次 #' + esc(id) + ' 转为影子 active 并写入影子树谱（仅 shadow_leads.db，不写主库）。',
+        confirmText: '确认转正', danger: false
+      });
     }
     return Promise.resolve(true);
   }
@@ -3567,6 +3585,7 @@ select.input { padding-right: 6px; }
       }
       if (act === 'batch-approve') {
         const bid = btn.getAttribute('data-batch-id');
+        if (!await shadowHandleConfirm('batch-approve', bid)) return;
         btn.disabled = true;
         const res = await api('/api/shadow/batches/' + encodeURIComponent(bid) + '/approve', { method: 'POST', body: { run_now: true } });
         await shadowAfterChange(res && res.job_id ? ('批次已批准并立即入队 run_batch（job #' + res.job_id + '）') : '批次已批准');
@@ -3581,6 +3600,7 @@ select.input { padding-right: 6px; }
       }
       if (act === 'batch-promote') {
         const bid = btn.getAttribute('data-batch-id');
+        if (!await shadowHandleConfirm('batch-promote', bid)) return;
         btn.disabled = true;
         await api('/api/shadow/batches/' + encodeURIComponent(bid) + '/promote', { method: 'POST', body: { note: '工作台人工转正' } });
         await shadowAfterChange('批次已转正入谱');
@@ -3669,6 +3689,7 @@ select.input { padding-right: 6px; }
         return;
       }
     } catch (e) {
+      if (btn && btn.tagName === 'BUTTON') btn.disabled = false;
       showErrorModal('影子操作失败', e);
     }
   }

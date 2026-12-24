@@ -64,7 +64,12 @@ _FEETECH_PATTERNS = (
     r"military[ -]?grade[ -]?drone|military[ -]?drone|armed[ -]?drone|"
     r"weaponized[ -]?drone|defense[ -]?drone|defence[ -]?drone)",
 )
-_NEGATION_RE = re.compile(r"(?:非|不是|无|不碰|不做|不主动开发|不开发|not|no)\s*$", re.I)
+_NEGATION_RE = re.compile(
+    r"(?:并非|不是|没有|不碰|不做|不代理|不经销|不销售|不开发|不主动开发|不涉及|不生产|不制造|不提供|"
+    r"非(?![常标洲线])|无(?![刷锡线法人尘磁])|"
+    r"(?<![a-z])(?:not|no(?!\.)|never|without|doesn't|don't|does\s+not|do\s+not|is\s+not|are\s+not|"
+    r"won't|will\s+not)(?![a-z]))", re.I)
+_CLAUSE_SPLIT_RE = re.compile(r"[。；;！!？?\n\r，,]|但是|不过|但|\b(?:but|however)\b", re.I)
 
 
 class CardError(ValueError):
@@ -108,10 +113,6 @@ def _norm_domain(value):
     return s
 
 
-def _is_verified(status):
-    return str(status or "").strip().lower() in VALID_VERIFY_STATUSES
-
-
 def _missing_required(card):
     missing = []
     if not _norm_domain(card.get("root_domain")):
@@ -130,8 +131,9 @@ def _feetech_redline(text):
     low = raw.lower()
     for pat in _FEETECH_PATTERNS:
         for m in re.finditer(pat, low, flags=re.I):
-            prefix = low[max(0, m.start() - 8):m.start()]
-            if _NEGATION_RE.search(prefix):
+            prefix = low[max(0, m.start() - 40):m.start()]
+            clause = _CLAUSE_SPLIT_RE.split(prefix)[-1]
+            if _NEGATION_RE.search(clause):
                 continue
             return "命中飞特/敏感军用无人机红线：%s" % m.group(0)[:60]
     return ""
@@ -146,7 +148,9 @@ def _forbidden_reason(card):
         tld = "." + root.rsplit(".", 1)[-1] if "." in root else ""
         if tld in (".cn", ".ru", ".ir", ".kp"):
             return "命中禁区地区域名后缀：%s" % tld
-    text = "\n".join(str(card.get(k) or "") for k in ("f_what", "f_hook", "company", "name", "note"))
+    text = "\n".join(str(card.get(k) or "") for k in (
+        "f_what", "f_hook", "f_pain", "f_caution", "f_supplier", "f_timing",
+        "company", "name", "note", "summary", "bio", "title"))
     red = _feetech_redline(text)
     if red:
         return red
@@ -164,9 +168,17 @@ def _load_tree_labels(shadow_con):
     return out
 
 
-def _read_main_domain_maps(main_db_path):
-    """只读读取主库 candidates/leads 的主域 → ID 映射（归一化小写去 www）。"""
+def _read_main_domain_maps(main_db_path, roots=None):
+    """只读读取主库 candidates/leads 的主域 → ID 映射（归一化小写去 www）。
+
+    roots 给定时只保留本次返回卡片的域名，避免为大表里无关域名建映射。
+    """
     cand_map, lead_map = {}, {}
+    wanted = None
+    if roots is not None:
+        wanted = {_norm_domain(x) for x in roots if _norm_domain(x)}
+        if not wanted:
+            return cand_map, lead_map
     con = sdb.get_main_ro_conn(main_db_path)
     try:
         tabs = _tables(con)
@@ -174,12 +186,12 @@ def _read_main_domain_maps(main_db_path):
             for r in con.execute("SELECT id, COALESCE(root_domain,'') AS rd, COALESCE(domain,'') AS d "
                                  "FROM candidates ORDER BY id"):
                 dom = _norm_domain(r["rd"]) or _norm_domain(r["d"])
-                if dom and dom not in cand_map:
+                if dom and (wanted is None or dom in wanted) and dom not in cand_map:
                     cand_map[dom] = int(r["id"])
         if "leads" in tabs:
             for r in con.execute("SELECT id, COALESCE(domain,'') AS d FROM leads ORDER BY id"):
                 dom = _norm_domain(r["d"])
-                if dom and dom not in lead_map:
+                if dom and (wanted is None or dom in wanted) and dom not in lead_map:
                     lead_map[dom] = int(r["id"])
     finally:
         con.close()
@@ -204,15 +216,21 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
     promoted = str(promoted or "all").strip().lower()
     if promoted not in PROMOTED_FILTERS:
         raise CardError("promoted 只允许 all / unpromoted / promoted", 400, "bad_promoted_filter")
+    lim = max(1, min(int(limit or 100), 500))
     tabs = _tables(shadow_con)
     if "candidates" not in tabs:
+        return []
+    has_promos = "shadow_promotions" in tabs
+    if promoted == "promoted" and not has_promos:
         return []
     where = ["COALESCE(fetched,0)=1",
              "COALESCE(status,'') NOT IN ('rejected','parked_qdd')",
              "TRIM(COALESCE(f_what,''))<>''"]
     args = []
     if verified_only:
-        where.append("LOWER(COALESCE(verify_status,'')) IN ('safe','valid','role_account')")
+        where.append("LOWER(COALESCE(verify_status,'')) IN (%s)" %
+                     ",".join("?" for _ in VALID_VERIFY_STATUSES))
+        args.extend(VALID_VERIFY_STATUSES)
     if bucket:
         where.append("COALESCE(bucket,'')=?")
         args.append(str(bucket))
@@ -227,24 +245,39 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
         else:
             where.append("(COALESCE(tree_node_id,'')=? OR COALESCE(tree_node_id,'') LIKE ?)")
             args += [tid, tid + "/%"]
+    if promoted == "promoted":
+        where.append("EXISTS (SELECT 1 FROM shadow_promotions sp WHERE sp.shadow_candidate_id=candidates.id)")
+    elif promoted == "unpromoted" and has_promos:
+        where.append("NOT EXISTS (SELECT 1 FROM shadow_promotions sp WHERE sp.shadow_candidate_id=candidates.id)")
+    order = (" ORDER BY CASE WHEN LOWER(COALESCE(verify_status,'')) IN (%s) THEN 0 ELSE 1 END, "
+             "COALESCE(score,0) DESC, id DESC LIMIT ?" % ",".join("?" for _ in VALID_VERIFY_STATUSES))
     rows = [dict(r) for r in shadow_con.execute(
-        "SELECT * FROM candidates WHERE " + " AND ".join(where) + " ORDER BY id DESC", tuple(args)).fetchall()]
+        "SELECT * FROM candidates WHERE " + " AND ".join(where) + order,
+        tuple(args) + tuple(VALID_VERIFY_STATUSES) + (lim,)).fetchall()]
+    if not rows:
+        return []
+    ids = [int(r.get("id") or 0) for r in rows]
+    placeholders = ",".join("?" for _ in ids)
 
-    # shadow_promotions：影子晋升追踪
+    # shadow_promotions：只取本次返回候选的晋升追踪
     promos = {}
-    if "shadow_promotions" in tabs:
-        for r in shadow_con.execute("SELECT * FROM shadow_promotions"):
+    if has_promos:
+        for r in shadow_con.execute(
+                "SELECT * FROM shadow_promotions WHERE shadow_candidate_id IN (%s)" % placeholders, tuple(ids)):
             d = dict(r)
             promos[int(d["shadow_candidate_id"])] = d
 
-    # candidate_nodes：补充候选的节点血缘（候选主列 tree_node_id 为空时兜底）
+    # candidate_nodes：只取本次返回候选的节点血缘（候选主列 tree_node_id 为空时兜底）
     node_map = {}
     if "candidate_nodes" in tabs:
-        for r in shadow_con.execute("SELECT candidate_id, tree_node_id FROM candidate_nodes ORDER BY candidate_id"):
+        for r in shadow_con.execute(
+                "SELECT candidate_id, tree_node_id FROM candidate_nodes WHERE candidate_id IN (%s) "
+                "ORDER BY candidate_id" % placeholders, tuple(ids)):
             node_map.setdefault(int(r[0]), []).append(str(r[1] or ""))
 
     labels = _load_tree_labels(shadow_con)
-    cand_map, lead_map = _read_main_domain_maps(main_db_path)
+    roots = [_norm_domain(r.get("root_domain")) for r in rows]
+    cand_map, lead_map = _read_main_domain_maps(main_db_path, roots=roots)
 
     out = []
     for row in rows:
@@ -267,11 +300,7 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
         block_reason = _forbidden_reason(row)
         if not block_reason and missing:
             block_reason = "缺少必填字段：" + ", ".join(missing)
-        # 仅由 promoted 参数过滤；already_in_main 单独展示为置灰状态。
-        if promoted == "promoted" and not promo:
-            continue
-        if promoted == "unpromoted" and promo:
-            continue
+        # promoted 过滤已在 SQL 完成（EXISTS/NOT EXISTS shadow_promotions）。
         emails = _parse_public_emails(row.get("emails"))
         verified_email = str(row.get("verified_email") or "").strip()
         if verified_email and verified_email.lower() not in emails:
@@ -341,7 +370,6 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
 
     out.sort(key=lambda x: (VERIFIED_RANK.get(str(x.get("verify_status") or "").lower(), 2),
                             -int(x.get("score") or 0), -int(x.get("id") or 0)))
-    lim = max(1, min(int(limit or 100), 500))
     return out[:lim]
 
 

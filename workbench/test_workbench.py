@@ -4947,7 +4947,7 @@ def test_shadow_phase2_forest_and_living_water():
     import hashlib
     from workbench import shadow_trees as st  # noqa: F401
 
-    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl"]
+    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl", SRC_DIR / "_shadow_activity.jsonl"]
 
     def _fp(path):
         pth = Path(path)
@@ -5197,7 +5197,7 @@ def test_shadow_phase3_tree_radar_worker():
     from workbench import shadow_worker as sw
     import intel_radar
 
-    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl"]
+    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl", SRC_DIR / "_shadow_activity.jsonl"]
 
     def _fp(path):
         pth = Path(path)
@@ -5872,18 +5872,17 @@ def test_shadow_phase3_tree_radar_worker():
                     os.environ.pop("JIANBING_SHADOW_WORKER", None)
 
         after = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
-        prod_shadow_act = SRC_DIR / "_shadow_activity.jsonl"
-        check("M23 全程生产 leads.db / _activity.jsonl / 生产影子活动日志零改动（size/mtime/sha256 指纹一致）",
-              before == after and not prod_shadow_act.exists(),
-              "changed=%s shadow_act_exists=%s" % (
-                  [k for k in before if before.get(k) != after.get(k)], prod_shadow_act.exists()))
+        check("M23 全程生产 leads.db / _activity.jsonl / 已存在的生产影子活动日志零改动（size/mtime/sha256 指纹一致）",
+              before == after,
+              "changed=%s" % [k for k in set(before) | set(after) if before.get(k) != after.get(k)])
 
 
 def test_shadow_phase4_cards_and_promote():
     print("\n[M24] v4.0-Shadow Phase 4：模拟卡池 / 人工晋升主库 / 影子审计 / 前端静态")
     import hashlib
+    from workbench import shadow_cards as sc
 
-    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl"]
+    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl", SRC_DIR / "_shadow_activity.jsonl"]
 
     def _fp(path):
         pth = Path(path)
@@ -5970,6 +5969,10 @@ def test_shadow_phase4_cards_and_promote():
             c8 = ins_shadow("shadow-node-child.example", tree_node_id="industry/animatronics/de-sfx")
             c9 = ins_shadow(existing_lead_domain, handle="h-existing-lead")
             c10 = ins_shadow("shadow-no-root.example", root_domain="")
+            c11 = ins_shadow("shadow-redline-pain.example",
+                             f_pain="FEETECH 欧洲经销商，主营舵机")
+            c12 = ins_shadow("shadow-negation.example",
+                             f_what="该公司不代理FEETECH欧洲经销商，主营机器人整机")
 
             with TestClient(wbapp.app) as client:
                 r_act0 = client.get("/api/shadow/activity")
@@ -6009,6 +6012,18 @@ def test_shadow_phase4_cards_and_promote():
                       by_id[c9]["already_in_main"] is True and by_id[c9]["main_lead_id"] == existing_lead_id
                       and by_id[c1]["already_in_main"] is False,
                       "c9 already=%s lead=%s" % (by_id[c9]["already_in_main"], by_id[c9]["main_lead_id"]))
+                check("M24-修复 P1/P2：红线扫描覆盖 f_pain；否定句不误拦（不代理/do not），正面仍拦",
+                      "红线" in str(by_id[c11].get("block_reason") or "")
+                      and by_id[c12].get("block_reason") in (None, "")
+                      and by_id[c12].get("promotable") is True
+                      and sc._feetech_redline("该公司不代理FEETECH欧洲经销商") == ""
+                      and sc._feetech_redline("we do not make military drones") == ""
+                      and bool(sc._feetech_redline("FEETECH 欧洲经销商")) is True
+                      and bool(sc._feetech_redline("生产无刷电机，同时是FEETECH欧洲经销商")) is True,
+                      "c11=%s c12=%s probes=%s/%s" % (
+                          by_id[c11].get("block_reason"), by_id[c12].get("block_reason"),
+                          sc._feetech_redline("该公司不代理FEETECH欧洲经销商"),
+                          sc._feetech_redline("we do not make military drones")))
 
                 r_ver = client.get("/api/shadow/cards?verified_only=true")
                 ver_items = r_ver.json().get("items", []) if r_ver.status_code == 200 else []
@@ -6049,12 +6064,14 @@ def test_shadow_phase4_cards_and_promote():
                 r_rej = client.post("/api/shadow/cards/%s/promote" % c4, json={"confirm": True})
                 r_404 = client.post("/api/shadow/cards/999999/promote", json={"confirm": True})
                 r_noroot = client.post("/api/shadow/cards/%s/promote" % c10, json={"confirm": True})
-                check("M24 promote 硬门禁：残缺/root_domain 空/禁区地区/飞特禁区/已拒绝拦 400，不存在拦 404",
+                r_pain_red = client.post("/api/shadow/cards/%s/promote" % c11, json={"confirm": True})
+                check("M24 promote 硬门禁：残缺/root_domain 空/禁区地区/飞特禁区（含仅 f_pain 命中）/已拒绝拦 400，不存在拦 404",
                       r_inc.status_code == 400 and r_noroot.status_code == 400 and r_china.status_code == 400
-                      and r_feet.status_code == 400 and r_rej.status_code == 400 and r_404.status_code == 404,
-                      "incomplete=%s noroot=%s china=%s feetech=%s rejected=%s missing=%s" % (
+                      and r_feet.status_code == 400 and r_pain_red.status_code == 400
+                      and r_rej.status_code == 400 and r_404.status_code == 404,
+                      "incomplete=%s noroot=%s china=%s feetech=%s pain_red=%s rejected=%s missing=%s" % (
                           r_inc.status_code, r_noroot.status_code, r_china.status_code,
-                          r_feet.status_code, r_rej.status_code, r_404.status_code))
+                          r_feet.status_code, r_pain_red.status_code, r_rej.status_code, r_404.status_code))
 
                 # 主库已有主域 → 409 且附已有 main_candidate_id
                 r_dup_main = client.post("/api/shadow/cards/%s/promote" % c3, json={"confirm": True})
@@ -6168,13 +6185,19 @@ def test_shadow_phase4_cards_and_promote():
                   html.count("esc(") > 300 and "data-shadow-action=\"promote-card\"" in html
                   and "confirmDialog(" in html and "唯一写入主库 leads.db 的人工动作" in html,
                   "esc=%d" % html.count("esc("))
+            guards = (
+                "depth > 12", "d > 8", "Array.isArray(data.items)", "Array.isArray(ev.diagnostic_codes)",
+                "if (btn && btn.tagName === 'BUTTON') btn.disabled = false;",
+                "shadowHandleConfirm('batch-approve', bid)", "shadowHandleConfirm('batch-promote', bid)",
+            )
+            missing_guards = [x for x in guards if x not in html]
+            check("M24-修复 P1/P2：前端递归深度/数据形状/按钮失败恢复/批次二次确认已加固",
+                  not missing_guards, "missing=%s" % missing_guards)
 
         after = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
-        prod_shadow_act = SRC_DIR / "_shadow_activity.jsonl"
-        check("M24 全程生产 leads.db / _activity.jsonl / 生产影子活动日志零改动（size/mtime/sha256 指纹一致）",
-              before == after and not prod_shadow_act.exists(),
-              "changed=%s shadow_act_exists=%s" % (
-                  [k for k in before if before.get(k) != after.get(k)], prod_shadow_act.exists()))
+        check("M24 全程生产 leads.db / _activity.jsonl / 已存在的生产影子活动日志零改动（size/mtime/sha256 指纹一致）",
+              before == after,
+              "changed=%s" % [k for k in set(before) | set(after) if before.get(k) != after.get(k)])
 
 
 def test_static_page_and_api_alignment():
