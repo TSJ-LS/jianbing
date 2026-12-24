@@ -419,13 +419,6 @@ def _get_quota(force=False):
     return data
 
 
-def _to_float(v):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return 0.0
-
-
 def _read_balance(days=7):
     p = Path(BALANCE_CSV)
     if not p.is_file():
@@ -461,10 +454,23 @@ def _read_balance(days=7):
         ts = (r.get("ts") or "").strip()
         if not ts or ts[:10] < cutoff:
             continue
-        daily_parts = [_opt_float(r.get("daily_key%d" % i)) for i in (1, 2, 3)]
-        instant_parts = [_opt_float(r.get("instant_key%d" % i)) for i in (1, 2, 3)]
-        # 任意 key 行为 NA 的采样点跳过，别把 NA 当 0 拉低当日最低值
-        if any(x is None for x in daily_parts) or any(x is None for x in instant_parts):
+        def _parts(prefix):
+            # 旧 5 列格式（ts,d1,i1,d2,i2）缺 key3 列 → 按 0 计；只有列存在且值为 NA/非法才跳过该行
+            out = []
+            for i in (1, 2, 3):
+                key = "%s_key%d" % (prefix, i)
+                if key not in r:
+                    out.append(0.0)
+                    continue
+                v = _opt_float(r.get(key))
+                if v is None:
+                    return None
+                out.append(v)
+            return out
+
+        daily_parts = _parts("daily")
+        instant_parts = _parts("instant")
+        if daily_parts is None or instant_parts is None:
             continue
         rows.append({
             "ts": ts,

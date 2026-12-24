@@ -1106,7 +1106,7 @@ select.input { padding-right: 6px; }
   const state = {
     tab: 'overview',
     overview: null,
-    activity: { items: [], offset: 0, limit: 20, hasMore: false, loading: false, loaded: false, seq: 0 },
+    activity: { items: [], offset: 0, limit: 20, hasMore: false, loading: false, loaded: false, failed: false, seq: 0 },
     tree: null,
     tg: null,
     tgFilter: 'all',
@@ -1307,7 +1307,7 @@ select.input { padding-right: 6px; }
   }
 
   function maybeLoadActivityOnViewport() {
-    if (state.tab !== 'overview' || state.activity.loaded || state.activity.loading) return;
+    if (state.tab !== 'overview' || state.activity.loaded || state.activity.loading || state.activity.failed) return;
     if (activityCardInView()) loadActivity(true);
   }
 
@@ -1356,8 +1356,13 @@ select.input { padding-right: 6px; }
     }
     const liveTxt = q.ok ? ('今日实时 daily=' + num(q.daily) + ' / instant=' + num(q.instant) +
       (q.fetched_at ? ' · 刷新于 ' + String(q.fetched_at).slice(11, 19) : '')) : '实时额度查询失败';
-    $('#balance-sub').textContent = (daySeries.length ? ('按日聚合 · 历史当日最低余额 · 今日用实时值 · 来源 ' + ((d.balance && d.balance.source) || '')) : '') +
-      (q.ok ? ' · ' + liveTxt : '');
+    const balanceParts = [];
+    if (daySeries.length) {
+      balanceParts.push('按日聚合 · 历史当日最低余额', q.ok ? '今日用实时值' : '今日沿用历史值',
+        '来源 ' + ((d.balance && d.balance.source) || ''));
+    }
+    balanceParts.push(liveTxt);
+    $('#balance-sub').textContent = balanceParts.join(' · ');
     $('#balance-chart').innerHTML = chartSvg(daySeries);
 
     const keys = d.api_keys || [];
@@ -1430,7 +1435,16 @@ select.input { padding-right: 6px; }
       if (ln.trim() === '' && lines.length && isRow(lines[lines.length - 1])) {
         let j = i + 1;
         while (j < rawLines.length && rawLines[j].trim() === '') j++;
-        if (j < rawLines.length && isRow(rawLines[j])) continue;
+        if (j < rawLines.length && isRow(rawLines[j])) {
+          // 空行后若紧跟“新表头 + 对齐行”，说明是两张相邻表，保留空行免得合并
+          const nextCells = split(rawLines[j]);
+          const sepCells = (j + 1 < rawLines.length && isRow(rawLines[j + 1])) ? split(rawLines[j + 1]) : null;
+          if (sepCells && sepCells.length === nextCells.length && isSep(sepCells)) {
+            lines.push(ln);
+            continue;
+          }
+          continue;
+        }
       }
       lines.push(ln);
     }
@@ -1553,7 +1567,7 @@ select.input { padding-right: 6px; }
     const wantReset = reset === true || !state.activity.loaded;
     if (wantReset) {
       const seq = state.activity.seq + 1;
-      state.activity = { items: [], offset: 0, limit: 20, hasMore: false, loading: false, loaded: false, seq: seq };
+      state.activity = { items: [], offset: 0, limit: 20, hasMore: false, loading: false, loaded: false, failed: false, seq: seq };
       if (box) box.innerHTML = '<div class="empty">正在加载最近动态…</div>';
     }
     const st = state.activity;
@@ -1579,11 +1593,19 @@ select.input { padding-right: 6px; }
       st.hasMore = hasMore;
       st.loaded = true;
       st.loading = false;
+      st.failed = false;
       renderActivity();
     } catch (e) {
       if (seq !== state.activity.seq) return;
       st.loading = false;
-      if (box) box.innerHTML = '<div class="empty">动态加载失败：' + esc(e.message) + '</div>';
+      st.failed = true;
+      if (!st.items.length) {
+        if (box) box.innerHTML = '<div class="empty">动态加载失败：' + esc(e.message) +
+          ' <button class="btn sm" id="activity-load-btn">重试</button></div>';
+      } else {
+        renderActivity();
+        toast('加载更多失败：' + e.message, 'err');
+      }
     }
   }
 
@@ -4261,8 +4283,11 @@ select.input { padding-right: 6px; }
       if (ev.target.closest('#activity-more')) loadActivity(false);
     });
     window.addEventListener('scroll', () => {
-      if (state.tab !== 'overview') return;
-      if (!state.activity.loaded) { maybeLoadActivityOnViewport(); return; }
+      if (state.tab !== 'overview' || !activityCardInView()) return;
+      if (!state.activity.loaded) {
+        if (!state.activity.failed) maybeLoadActivityOnViewport();
+        return;
+      }
       const more = $('#activity-more');
       if (!more || state.activity.loading || !state.activity.hasMore) return;
       const r = more.getBoundingClientRect();

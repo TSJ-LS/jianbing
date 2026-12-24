@@ -6455,7 +6455,8 @@ def test_overview_lazy_fold_report_quota():
                 "ts,daily_key1,instant_key1,daily_key2,instant_key2,daily_key3,instant_key3\n"
                 "%s 10:00,10,50,10,50,10,50\n"
                 "%s 11:00,NA,NA,NA,NA,NA,NA\n"
-                "%s 12:00,0,2,0,95,NA,NA\n" % (today, today, today), encoding="utf-8")
+                "%s 12:00,0,2,0,95,NA,NA\n"
+                "%s 13:00,5,10,5,10\n" % (today, today, today, today), encoding="utf-8")
             with patch.object(wbapp, "REPORT_DIR", rdir), \
                     patch.object(wbapp, "BALANCE_CSV", bal), \
                     patch.object(wbapp, "_fetch_quota", return_value=(60, 197, True, 3)), \
@@ -6467,8 +6468,9 @@ def test_overview_lazy_fold_report_quota():
                       and "| 树节点 | 新增 | 占比 |\n|---|---:|---:|\n| ecosystem/kit-shop | 132 | 24% |" in rep,
                       repr(rep[:160]))
                 days = (d.get("balance") or {}).get("days") or []
-                check("M26 _read_balance 跳过含 NA 的采样点，不把 NA 当 0 拉低当日最低余额",
-                      len(days) == 1 and days[0]["daily"] == 30.0 and days[0]["instant"] == 150.0,
+                check("M26 _read_balance 跳过含 NA 的采样点，但保留缺 key3 列的旧 5 列有效行（按 0 补）",
+                      len(days) == 2 and days[0]["daily"] == 30.0 and days[0]["instant"] == 150.0
+                      and days[1]["daily"] == 10.0 and days[1]["instant"] == 20.0,
                       str(days))
                 r_all = client.get("/api/activity", params={"limit": 10, "offset": 0}).json()
                 r_p1 = client.get("/api/activity", params={"limit": 5, "offset": 0}).json()
@@ -6505,7 +6507,21 @@ def test_overview_lazy_fold_report_quota():
           "")
     check("M26 今日额度实时值覆盖图表 + 刷新摘要同步（daily/instant/刷新时间）",
           "if (q.ok && liveDay)" in html and "live: true" in html
-          and "今日实时 daily=" in html and "balance-sub" in html,
+          and "今日实时 daily=" in html and "balance-sub" in html
+          and "balanceParts.push(liveTxt)" in html and "今日沿用历史值" in html,
+          "")
+    check("M26 审查修复：动态失败保留已加载列表 + failed 防重试风暴 + 隐藏页不触发滚动加载 + 相邻表不合并",
+          "st.failed = true" in html and "activity.loaded || state.activity.loading || state.activity.failed" in html
+          and "if (state.tab !== 'overview' || !activityCardInView()) return;" in html
+          and "if (!st.items.length)" in html and "nextCells" in html and "sepCells" in html,
+          "")
+    app_src = (ROOT / "workbench" / "app.py").read_text(encoding="utf-8")
+    ws_src = (ROOT / "workbench" / "shadow_websearch.py").read_text(encoding="utf-8")
+    wk_src = (ROOT / "workbench" / "shadow_worker.py").read_text(encoding="utf-8")
+    check("M26 审查修复：后端 5 列旧格式兼容 + 死代码清理 + 审计错误不静默 + 日志运算符优先级",
+          "def _to_float" not in app_src and "key not in r" in app_src
+          and "import os" not in ws_src and "summary.get(\"error\") or summary.get(\"errors\")" in ws_src
+          and "pending count check failed" in wk_src and "failed-status update failed" in wk_src,
           "")
 
 def test_static_page_and_api_alignment():

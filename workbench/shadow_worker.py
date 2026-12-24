@@ -459,8 +459,9 @@ def run_batch_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_
             "SELECT COUNT(*) FROM query_queue WHERE batch_id=? AND status='pending' "
             "AND COALESCE(approval_status,'approved')='approved'", (batch_id,)).fetchone()
         pending_for_batch = int(row[0] or 0) if row else 0
-    except sqlite3.Error:
+    except sqlite3.Error as e:
         pending_for_batch = None
+        logs.append("[%s] pending count check failed: %s" % (_now_iso(), e))
     if pending_for_batch == 0:
         logs.append("[%s] harvest_tavily skipped: no pending approved queries for batch=%s" % (
             _now_iso(), batch_id))
@@ -536,8 +537,8 @@ def run_batch_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_
             con.execute("UPDATE living_water_batches SET status='failed', updated_at=? "
                         "WHERE id=? AND status='running'", (_now_iso(), batch_id))
             con.commit()
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as e:
+            logs.append("[%s] failed-status update failed: %s" % (_now_iso(), e))
     logs.append("[%s] %s run_batch batch=%s" % (_now_iso(), "done" if ok else "failed", batch_id))
     result = {"ok": ok, "skipped": False, "batch_id": batch_id, "failed_step": failed_step,
               "steps": step_results, "backfill": backfill, "websearch_fallback": harvest_fallback,

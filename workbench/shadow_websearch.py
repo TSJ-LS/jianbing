@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sqlite3
 import sys
 import time
@@ -112,19 +111,17 @@ def _deepseek_search(query, limit=15):
             except Exception:  # noqa: BLE001
                 detail = ""
             last_err = "DeepSeek Search HTTP %s：%s" % (exc.code, detail or getattr(exc, "reason", ""))
-            if exc.code in (408, 429) or 500 <= int(exc.code) < 600:
-                if attempt < 2:
-                    time.sleep((1, 3)[attempt])
-                    continue
-            raise WebSearchError(last_err)
+            retryable = exc.code in (408, 429) or 500 <= int(exc.code) < 600
+            if not retryable or attempt >= 2:
+                break
+            time.sleep((1, 3)[attempt])
         except WebSearchError:
             raise
         except Exception as exc:  # noqa: BLE001
             last_err = "DeepSeek Search 请求失败：%s: %s" % (type(exc).__name__, exc)
-            if attempt < 2:
-                time.sleep((1, 3)[attempt])
-                continue
-            raise WebSearchError(last_err)
+            if attempt >= 2:
+                break
+            time.sleep((1, 3)[attempt])
     raise WebSearchError(last_err or "DeepSeek Search 请求失败")
 
 
@@ -321,7 +318,7 @@ def main(argv=None):
         print("❌ websearch fallback 异常：%s: %s" % (type(exc).__name__, exc))
         return 2
     if summary.get("ok") is False:
-        print("⚠ websearch fallback 未全部完成：%s" % summary.get("error") or summary.get("errors"))
+        print("⚠ websearch fallback 未全部完成：%s" % (summary.get("error") or summary.get("errors")))
         return 2
     return 0
 
