@@ -814,6 +814,14 @@ def test_overview_tree_and_no_secret_leak():
     with tempfile.TemporaryDirectory(prefix="wb_ov_") as tmp:
         with api_env(tmp) as (dst, out, tools, envfile):
             envfile.write_text("\n".join("%s=%s" % kv for kv in secrets.items()) + "\n", encoding="utf-8")
+            # 测试夹具：确保临时库至少 1 条 pending 查询词，不依赖生产 query_queue 当日是否恰好有剩余
+            _tc = sqlite3.connect(str(dst))
+            _node = _tc.execute("SELECT tree_node_id FROM query_queue WHERE COALESCE(tree_node_id,'')<>'' "
+                                "AND status='done' LIMIT 1").fetchone()
+            _node_id = _node[0] if _node else "industry/animatronics"
+            _tc.execute("INSERT INTO query_queue(tree_node_id, bucket_hint, query, status) "
+                        "VALUES (?, 'terminal', 'M2 fixture pending query', 'pending')", (_node_id,))
+            _tc.commit(); _tc.close()
             calls = []
 
             def fake_quota():
@@ -6193,6 +6201,15 @@ def test_shadow_phase4_cards_and_promote():
             missing_guards = [x for x in guards if x not in html]
             check("M24-修复 P1/P2：前端递归深度/数据形状/按钮失败恢复/批次二次确认已加固",
                   not missing_guards, "missing=%s" % missing_guards)
+            viz = ("id=\"shadow-tree-graph\"", "shadowLayoutForest", "shadow-node-inspector",
+                   "SHADOW_EN_ZH", "function shadowZh", "shadow-propose-box",
+                   "f_what（做什么）", "new_tree（新树）", "shadowZh(",
+                   "mode: 'node'", "updateShadowGraphPositions", "data-edge-from",
+                   "graph-reset", "重置节点布局", "nodePositions")
+            missing_viz = [x for x in viz if x not in html]
+            check("M24-UI：影子森林 SVG 树谱可视化 + 提议表单折叠 + 英文（中文）翻译齐全",
+                  not missing_viz and "shadowNodeHtml" not in html,
+                  "missing=%s" % missing_viz)
 
         after = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
         check("M24 全程生产 leads.db / _activity.jsonl / 已存在的生产影子活动日志零改动（size/mtime/sha256 指纹一致）",

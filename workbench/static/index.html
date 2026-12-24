@@ -292,6 +292,9 @@ select.input { padding-right: 6px; }
 .graph-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: -1px; }
 .graph-legend i.dash { border: 1px dashed #94A3B8; background: #F1F5F9; }
 .gnode { cursor: pointer; }
+.sgnode { cursor: grab; }
+.sgnode:active { cursor: grabbing; }
+.sgnode.selected .gcard { stroke-width: 2.8 !important; }
 .gnode:hover .gcard { stroke-width: 2.2; }
 .gnode text { font-family: var(--font-sans); pointer-events: none; }
 .gtree-title { font-size: 13px; font-weight: 600; fill: var(--text-primary); }
@@ -365,6 +368,26 @@ select.input { padding-right: 6px; }
 .shadow-signal { border: 1px solid var(--border-default); border-radius: 9px; padding: 8px 10px; margin-bottom: 8px; background: var(--bg-surface); }
 .shadow-link { color: var(--accent); word-break: break-all; }
 @media (max-width: 1180px) { .shadow-status-grid, .shadow-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* ── Shadow 可视化图谱 + 精简字段（2026-12-24） ── */
+.shadow-graph-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0 8px; }
+.shadow-graph-layout { display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 12px; align-items: start; }
+.shadow-graph-wrap { height: 520px; min-height: 460px; position: relative; border: 1px solid var(--border-default); border-radius: 10px; background: #FBFDFF; overflow: hidden; cursor: grab; }
+.shadow-graph-wrap.dragging { cursor: grabbing; }
+#shadow-tree-graph { width: 100%; height: 100%; display: block; user-select: none; }
+#shadow-tree-graph .gtree-title { font-size: 14px; }
+.shadow-inspector { border: 1px solid var(--border-default); border-radius: 10px; padding: 10px 12px; background: var(--bg-surface); min-height: 120px; font-size: 12px; }
+.shadow-inspector h4 { margin: 0; font-size: 13px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.shadow-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.shadow-chip { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--border-default); background: var(--bg-subtle); border-radius: 7px; padding: 4px 7px; font-size: 11px; color: var(--text-secondary); }
+.shadow-chip b { color: var(--text-primary); font-weight: 650; }
+.shadow-fold { border: 1px solid var(--border-default); border-radius: 9px; padding: 7px 10px; margin-top: 8px; background: var(--bg-subtle); }
+.shadow-fold summary { cursor: pointer; font-size: 11.5px; color: var(--text-secondary); font-weight: 600; }
+.shadow-fold-body { margin-top: 7px; }
+.shadow-kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 12px; font-size: 11.5px; color: var(--text-secondary); line-height: 1.55; }
+.shadow-kv-grid b { color: var(--text-primary); font-weight: 600; }
+.shadow-kv-grid .full { grid-column: 1 / -1; }
+@media (max-width: 1180px) { .shadow-graph-layout { grid-template-columns: 1fr; } .shadow-graph-wrap { height: 380px; } }
 
 </style>
 </head>
@@ -767,7 +790,7 @@ select.input { padding-right: 6px; }
       </div>
       <div id="shadow-status" class="shadow-status-grid"></div>
       <div id="shadow-warnings"></div>
-      <div class="heading-sm">最近任务（点击展开分段日志 / result）</div>
+      <div class="heading-sm">最近任务（job_type（任务类型）· status（状态）· 点击展开日志 / result（结果））</div>
       <div id="shadow-jobs"></div>
     </div>
 
@@ -776,33 +799,47 @@ select.input { padding-right: 6px; }
         <span>动态森林与活水控制台 <span class="sub">递归 3–4 层子枝 · 直属 + 汇总漏斗 · 孤星芽嫁接 / 休眠枝唤醒 / 剪枝分型</span></span>
         <button class="btn sm" id="shadow-btn-reload-forest">刷新森林</button>
       </div>
-      <div id="shadow-template-buttons" class="row mb8"></div>
-      <div class="shadow-form">
-        <div class="field"><label>模式</label>
-          <select id="shadow-propose-mode" class="input">
-            <option value="new_tree">new_tree · 新树</option>
-            <option value="new_branch">new_branch · 语义新枝/子枝</option>
-            <option value="fission">fission · 赢家裂变</option>
-          </select>
-        </div>
-        <div class="field"><label>新树模板（一键填表）</label><select id="shadow-template" class="input"><option value="">— 选择模板 —</option></select></div>
-        <div class="field"><label>target_tree_node_id（fission / 新枝目标）</label><input id="shadow-target-node" class="input" placeholder="industry/animatronics"></div>
-        <div class="field"><label>parent_id（new_branch 父节点，可留空）</label><input id="shadow-parent-id" class="input" placeholder="industry/animatronics"></div>
-        <div class="field"><label>trunk</label><input id="shadow-trunk" class="input" placeholder="new_tree 树干 slug"></div>
-        <div class="field"><label>branch_slug</label><input id="shadow-branch-slug" class="input" placeholder="de-sfx"></div>
-        <div class="field"><label>label</label><input id="shadow-label" class="input" placeholder="展示名"></div>
-        <div class="field"><label>bucket_hint</label><select id="shadow-bucket-hint" class="input"><option value="terminal">terminal</option><option value="channel">channel</option></select></div>
-      </div>
-      <div class="field"><label>假设 / 五问（谁在买 / 买什么 / 为什么买 / 怎么搜 / 从哪验真）</label>
-        <textarea id="shadow-hypothesis" class="input" rows="2" placeholder="写清方向；生成后仅落 proposed + pending_approval，人工批准后才消耗采集额度"></textarea>
-      </div>
-      <div class="row mt8">
-        <button class="btn primary sm" id="shadow-btn-propose">发起提议（DeepSeek 受控生成）</button>
-        <input id="shadow-propose-count" class="input" style="width:90px" value="4" placeholder="条数≤6">
-        <span class="muted">new_tree 可用 3 个推荐模板一键填表；批准后才会执行采集</span>
-      </div>
-      <div class="divider"></div>
       <div id="shadow-forest"></div>
+      <div class="divider"></div>
+      <details class="shadow-fold shadow-propose-box" id="shadow-propose-box">
+        <summary>发起提议（new_tree（新树）/ new_branch（新枝/子枝）/ fission（赢家裂变））— 点开填表；生成后仅落 proposed（待审批）+ pending_approval（待人工批准）</summary>
+        <div class="shadow-fold-body">
+        <div id="shadow-template-buttons" class="row mb8"></div>
+        <div class="row mb8">
+          <label class="field-inline">模式 mode
+            <select id="shadow-propose-mode" class="input" style="min-width:220px">
+              <option value="new_tree">new_tree（新树）</option>
+              <option value="new_branch">new_branch（新枝/子枝）</option>
+              <option value="fission">fission（赢家裂变）</option>
+            </select>
+          </label>
+          <label class="field-inline">模板 template
+            <select id="shadow-template" class="input" style="min-width:190px"><option value="">— 选择模板 —</option></select>
+          </label>
+          <label class="field-inline">条数 count
+            <input id="shadow-propose-count" class="input" style="width:76px" value="4">
+          </label>
+        </div>
+        <div class="field"><label for="shadow-hypothesis">假设 / 五问 hypothesis（谁在买 / 买什么 / 为什么买 / 怎么搜 / 从哪验真）</label>
+          <textarea id="shadow-hypothesis" class="input" rows="2" placeholder="写清方向；生成后仅落 proposed（待审批）+ pending_approval（待人工批准），人工批准后才消耗采集额度"></textarea>
+        </div>
+        <details class="shadow-fold" id="shadow-propose-advanced">
+          <summary>高级参数高级字段（target_tree_node_id（目标树节点 ID）/ parent_id（父节点 ID）/ trunk（树干）/ branch_slug（枝 slug）/ label（展示名）/ bucket_hint（桶位提示））— 点开填写</summary>
+          <div class="shadow-form shadow-fold-body">
+            <div class="field"><label>target_tree_node_id（fission / 新枝目标）</label><input id="shadow-target-node" class="input" placeholder="industry/animatronics"></div>
+            <div class="field"><label>parent_id（new_branch 父节点，可留空）</label><input id="shadow-parent-id" class="input" placeholder="industry/animatronics"></div>
+            <div class="field"><label>trunk（树干 slug）</label><input id="shadow-trunk" class="input" placeholder="new_tree 树干 slug"></div>
+            <div class="field"><label>branch_slug（枝 slug/短名）</label><input id="shadow-branch-slug" class="input" placeholder="de-sfx"></div>
+            <div class="field"><label>label（展示名）</label><input id="shadow-label" class="input" placeholder="展示名"></div>
+            <div class="field"><label>bucket_hint（桶位提示）</label><select id="shadow-bucket-hint" class="input"><option value="terminal">terminal（终端客户桶）</option><option value="channel">channel（渠道桶）</option></select></div>
+          </div>
+        </details>
+        <div class="row mt8">
+          <button class="btn primary sm" id="shadow-btn-propose">发起提议（DeepSeek 受控生成）</button>
+          <span class="muted">new_tree（新树）可用 3 个推荐模板一键填表；批准后才会执行采集</span>
+        </div>
+        </div>
+      </details>
       <div class="divider"></div>
       <div class="card-title"><span>活水批次与孤星芽 <span class="sub">改词 / 删词 · 批准并立即执行 · 转正入谱 · 止损（词路 / 赛道）· 一键嫁接 · 唤醒</span></span></div>
       <div id="shadow-batches"></div>
@@ -822,12 +859,12 @@ select.input { padding-right: 6px; }
         <button class="btn sm" id="shadow-btn-reload-cards">刷新卡池</button>
       </div>
       <div class="row mb8">
-        <label class="field-inline"><input type="checkbox" id="shadow-filter-verified"> 仅抽验有效</label>
-        <select class="input" id="shadow-filter-promoted" style="width:130px">
-          <option value="all">全部</option><option value="unpromoted">仅未晋升</option><option value="promoted">仅已晋升</option>
+        <label class="field-inline"><input type="checkbox" id="shadow-filter-verified"> verified_only（仅抽验有效）</label>
+        <select class="input" id="shadow-filter-promoted" style="width:160px">
+          <option value="all">all（全部）</option><option value="unpromoted">unpromoted（仅未晋升）</option><option value="promoted">promoted（仅已晋升）</option>
         </select>
-        <select class="input" id="shadow-filter-tree" style="width:240px"><option value="">全部树节点</option></select>
-        <input class="input" id="shadow-filter-bucket" style="width:140px" placeholder="bucket（可选）">
+        <select class="input" id="shadow-filter-tree" style="width:280px"><option value="">tree_node_id（全部树节点）</option></select>
+        <input class="input" id="shadow-filter-bucket" style="width:170px" placeholder="bucket（桶位，可选）">
         <span class="muted" id="shadow-cards-count"></span>
       </div>
       <div id="shadow-cards"></div>
@@ -1077,7 +1114,9 @@ select.input { padding-right: 6px; }
     mode: null,
     _enterDraftSub: null,
     shadow: { status: null, jobs: [], forest: null, batches: [], signals: [], cards: [],
-              activity: [], expanded: {}, timer: null }
+              activity: [], expanded: {}, timer: null, selectedNodeId: null,
+              graphView: { k: 1, tx: 0, ty: 0 }, drag: null, dragMoved: false,
+              nodePositions: {}, layout: null }
   };
 
   function toast(msg, kind) {
@@ -3105,8 +3144,50 @@ select.input { padding-right: 6px; }
   }
 
   // ═════════════════════════ 影子实验室（v4.0-Shadow Phase 4） ═════════════════════════
-  const SHADOW_SOURCE_LABELS = { stock_out: '竞品断货', policy: '政策供应链', expo: '行业展会', winner_review: '赢家复盘' };
-  const SHADOW_STATUS_CLASS = { active: 'ok', sandbox: 'warn', pruned_query: 'info', pruned_niche: 'err', pruned: 'err', stopped: 'muted' };
+  const SHADOW_STATUS_CLASS = { active: 'ok', sandbox: 'warn', pruned_query: 'info', pruned_niche: 'err', pruned: 'err', stopped: 'muted', proposed: 'warn', approved: 'ok', running: 'ok', evaluated: 'info', promoted: 'ok', queued: 'info', done: 'ok', failed: 'err', new: 'info' };
+  // 英文（中文）翻译词典：所有枚举/状态/动作都通过 shadowZh() 展示，避免用户看不懂英文码
+  const SHADOW_EN_ZH = {
+    active: '活跃', sandbox: '沙盒', pruned_query: '词路跑偏已剪枝', pruned_niche: '赛道证伪已剪枝',
+    pruned: '已剪枝', stopped: '已止损', proposed: '待审批', approved: '已批准',
+    running: '运行中', evaluated: '已评估', promoted: '已转正', queued: '排队中',
+    done: '已完成', failed: '失败', new: '新信号', pending_approval: '待人工批准',
+    trunk: '树干', branch: '枝', sub_branch: '子枝', leaf: '细分节点',
+    new_tree: '新树', new_branch: '新枝/子枝', fission: '赢家裂变', wake_dormant: '唤醒休眠枝',
+    terminal: '终端客户桶', channel: '渠道桶', hard_reject: '硬拒绝', channel_parked: '渠道池', unknown: '待定',
+    safe: '安全可用', valid: '有效', role_account: '角色邮箱', catch_all: '全收',
+    invalid: '无效', spamtrap: '垃圾陷阱', inbox_full: '邮箱已满', no_guess_hit: '未猜中',
+    run_batch: '跑批次', verify_surplus: '余量抽验', radar_scan: '雷达巡检',
+    stock_out: '竞品断货', policy: '政策供应链', expo: '行业展会', winner_review: '赢家复盘',
+    outside_window: '非抽验时段', daily_budget_low: '日额不足底仓线',
+    queries: '查询词', stage_propose: '提议', stage_approve: '批准'
+  };
+  const SHADOW_ACTION_ZH = {
+    card_promoted: '模拟卡晋升主库', proposed: '生成提案', job_started: '任务开始',
+    job_done: '任务完成', job_failed: '任务失败', job_queued: '任务入队',
+    stopped: '止损', approved: '批准批次', promoted: '转正入谱', evaluated: '刷新评估',
+    query_edited: '修改查询词', query_deleted: '删除查询词', grafted: '孤星芽嫁接',
+    wake: '唤醒休眠枝', prune: '剪枝', radar_scan: '雷达巡检', verify: '余量抽验'
+  };
+  function shadowZh(code) {
+    const s = String(code == null ? '' : code);
+    const tr = SHADOW_EN_ZH[s] || SHADOW_ACTION_ZH[s];
+    return tr ? (s + '（' + tr + '）') : s;
+  }
+  function shadowActionZh(code) {
+    const s = String(code == null ? '' : code);
+    const tr = SHADOW_ACTION_ZH[s] || SHADOW_EN_ZH[s];
+    return tr ? (s + '（' + tr + '）') : s;
+  }
+  const SHADOW_FIELD_ZH = {
+    main_candidate_id: '主库候选 ID', tree_node_id: '树节点 ID', query: '查询词',
+    hypothesis: '假设', bucket_hint: '桶位提示', target_tree_node_id: '目标树节点 ID',
+    parent_tree_node_id: '父节点 ID', new_branch_slug: '新枝 slug', source_query_id: '来源查询词 ID',
+    label: '展示名', body: '正文', instruction: '指令', reason: '原因', note: '备注'
+  };
+  function shadowFieldZh(name) {
+    const s = String(name == null ? '' : name);
+    return SHADOW_FIELD_ZH[s] ? (s + '（' + SHADOW_FIELD_ZH[s] + '）') : s;
+  }
 
   function shadowNodePath(id) {
     return String(id || '').split('/').map(encodeURIComponent).join('/');
@@ -3163,15 +3244,16 @@ select.input { padding-right: 6px; }
     const reoonText = '日额合计 ' + num(reoon.daily_total) + ' 条 · 底仓线 ' + num(status.reserve_daily) +
       ' 条 · ' + (num(reoon.daily_total) > num(status.reserve_daily) ? '可用' : '熔断');
     const keysHtml = keys.length ? '<div class="sub">' + keys.map(k =>
-      'K' + esc(k.key_idx) + ' ' + (k.ok === false ? '错误' : esc(k.daily_remaining == null ? '—' : k.daily_remaining))).join(' · ') + '</div>' : '';
-    const winText = (win.allowed ? '允许' : '禁止') + ' · ' + esc(win.window || '15:00-23:30') +
+      'K' + esc(k.key_idx) + '（Key ' + esc(k.key_idx) + '） ' + (k.ok === false ? '错误' : esc(k.daily_remaining == null ? '—' : k.daily_remaining))).join(' · ') + '</div>' : '';
+    const winText = (win.allowed ? '允许' : ('禁止' + (win.reason ? ' · ' + shadowZh(win.reason) : ''))) + ' · ' + esc(win.window || '15:00-23:30') +
       ' · 当前 ' + esc((win.now || '').replace('T', ' ').slice(0, 16));
     wrap.innerHTML =
       '<div class="shadow-stat"><div class="lbl">Worker 运行态</div><div class="val">' + esc(workerState) + '</div>' +
-        '<div class="sub">busy=' + esc(worker.busy ? '是' : '否') + ' · pid ' + esc(worker.pid == null ? '—' : worker.pid) + '</div></div>' +
+        '<div class="sub">busy（忙碌）=' + esc(worker.busy ? '是' : '否') + ' · pid（进程号） ' + esc(worker.pid == null ? '—' : worker.pid) + '</div></div>' +
       '<div class="shadow-stat"><div class="lbl">排队 / 运行中</div><div class="val">' + esc(num(q.queued)) + ' / ' + esc(num(q.running)) + '</div>' +
-        '<div class="sub">已完成 ' + esc(num(q.done)) + ' · 失败 ' + esc(num(q.failed)) + ' · 总 ' + esc(num(q.total)) + '</div></div>' +
-      '<div class="shadow-stat"><div class="lbl">Reoon 今日日额（3 把 Key）</div><div class="val">' + esc(reoonText) + '</div>' + keysHtml + '</div>' +
+        '<div class="sub">' + esc(shadowZh('queued')) + ' ' + esc(num(q.queued)) + ' · ' + esc(shadowZh('running')) + ' ' + esc(num(q.running)) +
+        ' · ' + esc(shadowZh('done')) + ' ' + esc(num(q.done)) + ' · ' + esc(shadowZh('failed')) + ' ' + esc(num(q.failed)) + '</div></div>' +
+      '<div class="shadow-stat"><div class="lbl">Reoon 今日日额（3 把 Key · daily_remaining（日剩余））</div><div class="val">' + esc(reoonText) + '</div>' + keysHtml + '</div>' +
       '<div class="shadow-stat"><div class="lbl">余量抽验窗口 15:00–23:30</div><div class="val">' + esc(winText) + '</div>' +
         '<div class="sub">可执行：' + esc(status.verify_surplus_can_run ? '是' : '否') + ' · 手动抽验亦受门禁约束</div></div>';
 
@@ -3191,11 +3273,13 @@ select.input { padding-right: 6px; }
       const result = j.result || {};
       const log = String(j.log_text || '');
       return '<details class="fold" style="margin-bottom:6px" data-job-id="' + esc(j.id) + '">' +
-        '<summary>#' + esc(j.id) + ' · ' + esc(j.job_type || '') + ' · ' + esc(j.status || '') +
+        '<summary>#' + esc(j.id) + ' · ' + esc(shadowZh(j.job_type || '')) + ' · ' + esc(shadowZh(j.status || '')) +
         ' · ' + esc(j.created_at || '') + (j.finished_at ? ' → ' + esc(j.finished_at) : '') +
-        (result.degraded ? ' · <span class="badge warn">degraded</span>' : '') + '</summary>' +
-        '<div class="shadow-card-full">payload：' + esc(JSON.stringify(payload)) + '</div>' +
+        (result.degraded ? ' · <span class="badge warn">degraded（降级）</span>' : '') + '</summary>' +
+        '<div class="shadow-card-full"><b>payload（载荷）：</b>' + esc(JSON.stringify(payload)) + '</div>' +
+        '<div class="shadow-card-full"><b>log_text（分段日志）：</b></div>' +
         '<pre class="shadow-json">' + esc(log || '(无日志)') + '</pre>' +
+        '<div class="shadow-card-full"><b>result（结果）：</b></div>' +
         '<pre class="shadow-json">' + esc(JSON.stringify(result, null, 2)) + '</pre></details>';
     }).join('');
   }
@@ -3211,48 +3295,269 @@ select.input { padding-right: 6px; }
     refreshShadowBadge();
   }
 
-  function shadowNodeHtml(node, depth) {
-    depth = Number(depth || 0);
-    if (depth > 12) return '';
-    const kids = node.children || node.sub_branches || [];
-    const dm = node.direct_metrics || node.metrics || {};
-    const ag = node.aggregate_metrics || node.metrics_with_children || node.metrics || {};
-    const main = node.main_baseline || {};
-    const status = String(node.status || 'active');
+  function shadowFindNode(nodeId) {
+    const roots = ((state.shadow.forest || {}).trunks) || [];
+    const stack = roots.slice();
+    const want = String(nodeId == null ? '' : nodeId);
+    while (stack.length) {
+      const n = stack.pop();
+      if (!n) continue;
+      if (String(n.id || '') === want) return n;
+      ((n.children || n.sub_branches) || []).forEach(c => stack.push(c));
+    }
+    return null;
+  }
+
+  function shadowStatusColor(status) {
+    const st = String(status || 'active');
+    if (st === 'sandbox') return { fill: '#FFFBEB', stroke: '#D97706', text: '#92400E', dash: '' };
+    if (st === 'pruned_query') return { fill: '#F8FAFC', stroke: '#94A3B8', text: '#475569', dash: '5 4' };
+    if (st === 'pruned_niche' || st === 'pruned') return { fill: '#FEF2F2', stroke: '#EF4444', text: '#991B1B', dash: '' };
+    if (st === 'stopped') return { fill: '#F1F5F9', stroke: '#94A3B8', text: '#475569', dash: '4 3' };
+    return { fill: '#EFF6FF', stroke: '#2563EB', text: '#1E40AF', dash: '' };
+  }
+
+  function shadowNodeActionsHtml(node) {
+    const st = String(node.status || 'active');
     const nid = String(node.id || '');
+    const level = String(node.level || '');
     const acts = [];
-    if (status === 'sandbox' || status === 'active' || status === 'pruned_query') {
+    if (st === 'sandbox' || st === 'active' || st === 'pruned_query') {
       acts.push('<button class="btn sm" data-shadow-action="fill-child" data-node-id="' + esc(nid) + '">子枝</button>');
       acts.push('<button class="btn sm" data-shadow-action="fill-fission" data-node-id="' + esc(nid) + '">裂变</button>');
     }
-    if (status === 'sandbox') {
+    if (st === 'sandbox') {
       acts.push('<button class="btn sm" data-shadow-action="promote-node" data-node-id="' + esc(nid) + '">转正</button>');
     }
-    if (node.level !== 'trunk') {
-      if (status === 'pruned' || status === 'pruned_query' || status === 'pruned_niche') {
+    if (level !== 'trunk') {
+      if (st === 'pruned' || st === 'pruned_query' || st === 'pruned_niche') {
         acts.push('<button class="btn sm primary" data-shadow-action="wake-node" data-node-id="' + esc(nid) + '">唤醒</button>');
       } else {
         acts.push('<button class="btn sm danger" data-shadow-action="prune-node" data-node-id="' + esc(nid) + '" data-prune-type="pruned_query">词路止损</button>');
         acts.push('<button class="btn sm danger" data-shadow-action="prune-node" data-node-id="' + esc(nid) + '" data-prune-type="pruned_niche">赛道证伪</button>');
       }
     }
-    const kidsHtml = (kids.length && depth < 12) ? '<div class="shadow-children">' + kids.map(k => shadowNodeHtml(k, depth + 1)).join('') + '</div>' : '';
-    return '<div class="shadow-tree-node ' + esc(status) + (node.synthetic ? ' synthetic' : '') + '" data-node-id="' + esc(nid) + '">' +
-      '<div class="shadow-node-top"><b>' + esc(node.label || nid) + '</b> <span class="mono muted">' + esc(nid) + '</span> ' +
-        shadowBadgeHtml(status, node.synthetic) + ' <span class="badge muted">' + esc(node.level || '') + '</span>' +
-        ' <span class="badge info">健康分 ' + esc(num(node.health_score).toFixed(1)) + '</span></div>' +
-      '<div class="shadow-node-meta">' +
-        '<span><b>直属：</b>' + esc(shadowMetricText(dm)) + '</span>' +
-        '<span><b>汇总：</b>' + esc(shadowMetricText(ag)) + '</span>' +
-        '<span><b>主库基线：</b>总 ' + esc(num(main.total)) + ' / 已出卡 ' + esc(num(main.delivered)) +
-          ' / 已发 ' + esc(num(main.sent)) + ' / 回复 ' + esc(num(main.replied)) + '</span>' +
-        '<span><b>权重建议：</b>' + esc(node.suggested_weight == null ? '—' : node.suggested_weight) + '</span>' +
+    return acts.join(' ');
+  }
+
+  function shadowNodeMetricSummary(m) {
+    const x = m || {};
+    return 'candidates（候选） ' + num(x.candidates) + ' · live_terminal（存活终端） ' + num(x.live_terminal) +
+      ' · with_email（有邮箱） ' + num(x.with_email) + ' · verified_ok（验活通过） ' + num(x.verified_ok) +
+      ' · drafted（已出卡） ' + num(x.drafted);
+  }
+
+  function renderShadowNodeInspector() {
+    const box = $('#shadow-node-inspector');
+    if (!box) return;
+    const n = shadowFindNode(state.shadow.selectedNodeId);
+    if (!n) {
+      box.innerHTML = '<div class="muted">点击左侧图谱节点，查看关键指标与操作</div>';
+      return;
+    }
+    const st = String(n.status || 'active');
+    const dm = n.direct_metrics || n.metrics || {};
+    const ag = n.aggregate_metrics || n.metrics_with_children || n.metrics || {};
+    const main = n.main_baseline || {};
+    const isTrunk = String(n.level || '') === 'trunk';
+    const m = isTrunk ? ag : (String(n.level || '') === 'branch' || String(n.level || '') === 'sub_branch' ? ag : dm);
+    const chips = [
+      ['candidates', '候选'], ['live_terminal', '存活终端'], ['with_email', '有邮箱'],
+      ['verified_ok', '验活通过'], ['drafted', '已出卡']
+    ].map(p => '<span class="shadow-chip">' + esc(p[0] + '（' + p[1] + '）') + ' <b>' + esc(num(m[p[0]])) + '</b></span>').join('');
+    const detailRows = [
+      'candidates（候选） ' + num(m.candidates),
+      'new_domains（新域） ' + num(m.new_domains),
+      'live_terminal（存活终端） ' + num(m.live_terminal),
+      'live_rate（存活率） ' + fmtRate(m.live_rate),
+      'with_email（有邮箱） ' + num(m.with_email),
+      'verified_ok（验活通过） ' + num(m.verified_ok),
+      'drafted（已出卡） ' + num(m.drafted),
+      'replied（已回信） ' + num(m.replied),
+      'queries_done（已跑词） ' + num(m.queries_done),
+      'queries_total（词总数） ' + num(m.queries_total),
+      'health_score（健康分） ' + num(n.health_score).toFixed(1),
+      'suggested_weight（建议权重） ' + (n.suggested_weight == null ? '—' : esc(n.suggested_weight))
+    ];
+    const baseline = [
+      'main total（主库基线总数） ' + num(main.total),
+      'main delivered（主库已出卡） ' + num(main.delivered),
+      'main sent（主库已发） ' + num(main.sent),
+      'main replied（主库已回复） ' + num(main.replied)
+    ];
+    box.innerHTML =
+      '<h4>' + esc(n.label || n.id || '') + ' <span class="mono muted">' + esc(n.id || '') + '</span></h4>' +
+      '<div class="row mt8">' +
+        '<span class="badge ' + (SHADOW_STATUS_CLASS[st] || 'muted') + '">' + esc(shadowZh(st)) + '</span>' +
+        '<span class="badge muted">' + esc(shadowZh(n.level || '')) + '</span>' +
+        (n.synthetic ? '<span class="badge muted">synthetic（合成树干）</span>' : '') +
       '</div>' +
-      '<div class="shadow-node-actions">' + acts.join(' ') + '</div>' + kidsHtml + '</div>';
+      '<div class="shadow-chips">' + chips + '</div>' +
+      '<div class="shadow-node-actions">' + shadowNodeActionsHtml(n) + '</div>' +
+      '<details class="shadow-fold"><summary>完整指标明细（direct（直属）/ aggregate（汇总）/ main_baseline（主库基线））</summary>' +
+        '<div class="shadow-fold-body">' +
+          '<div class="shadow-kv-grid"><div class="full"><b>direct（直属）：</b>' + esc(shadowNodeMetricSummary(dm)) + '</div>' +
+          '<div class="full"><b>aggregate（汇总）：</b>' + esc(shadowNodeMetricSummary(ag)) + '</div>' +
+          detailRows.map(x => '<div>' + esc(x) + '</div>').join('') +
+          baseline.map(x => '<div>' + esc(x) + '</div>').join('') +
+          (n.hypothesis ? '<div class="full"><b>hypothesis（假设）：</b>' + esc(n.hypothesis) + '</div>' : '') +
+          '</div></div></details>';
+  }
+
+  function shadowLayoutForest(forest) {
+    const W = 164, H = 40, GX = 12, GY = 8, ROOT_W = 126, ROOT_H = 52;
+    const xFor = (d) => d === 1 ? 170 : (d >= 2 ? 352 + (d - 2) * (W + 30) : 16);
+    const kidsOf = (n) => ((n && (n.children || n.sub_branches)) || []).filter(Boolean);
+    const positions = [], edges = [];
+    let maxX = 0;
+    const add = (p) => { positions.push(p); maxX = Math.max(maxX, p.x + p.w); };
+    function layoutNode(node, depth, yTop) {
+      if (!node || depth > 12) return { pos: null, height: 0 };
+      const x = xFor(depth);
+      const kids = kidsOf(node);
+      const leafKids = kids.filter(k => kidsOf(k).length === 0);
+      const deepKids = kids.filter(k => kidsOf(k).length > 0);
+      const childPos = [];
+      let cy = yTop;
+      if (leafKids.length) {
+        const cols = leafKids.length > 4 ? 3 : Math.max(1, leafKids.length);
+        const rows = Math.ceil(leafKids.length / cols);
+        leafKids.forEach((k, idx) => {
+          const r = Math.floor(idx / cols), c = idx % cols;
+          const cp = { node: k, x: xFor(depth + 1) + c * (W + GX), y: cy + r * (H + GY), depth: depth + 1, w: W, h: H };
+          add(cp); childPos.push(cp);
+        });
+        cy += rows * (H + GY);
+      }
+      deepKids.forEach(k => {
+        const res = layoutNode(k, depth + 1, cy);
+        if (res.pos) childPos.push(res.pos);
+        cy += res.height + GY;
+      });
+      const totalH = kids.length ? Math.max(H, cy - yTop - GY) : H;
+      const pos = { node, x, y: yTop + (totalH - H) / 2, depth, w: W, h: H };
+      add(pos);
+      childPos.forEach(cp => edges.push({ from: pos, to: cp }));
+      return { pos, height: totalH };
+    }
+    let ty = 16;
+    const trunkPos = [];
+    ((forest && forest.trunks) || []).forEach(tr => {
+      const res = layoutNode(tr, 1, ty);
+      if (res.pos) trunkPos.push(res.pos);
+      ty += res.height + 16;
+    });
+    const contentH = Math.max(260, ty + 8);
+    const rootCenter = trunkPos.length
+      ? (trunkPos[0].y + trunkPos[0].h / 2 + trunkPos[trunkPos.length - 1].y + trunkPos[trunkPos.length - 1].h / 2) / 2
+      : contentH / 2;
+    const rootPos = { node: null, x: 16, y: rootCenter - ROOT_H / 2, depth: 0, w: ROOT_W, h: ROOT_H, isRoot: true };
+    add(rootPos);
+    trunkPos.forEach(tp => edges.push({ from: rootPos, to: tp }));
+    let maxBottom = ty + 8;
+    positions.forEach(p => {
+      p.nid = p.isRoot ? '__root__' : String((p.node && p.node.id) || '');
+      p.bx = p.x; p.by = p.y;
+      const ov = (state.shadow.nodePositions || {})[p.nid];
+      if (ov && Number.isFinite(Number(ov.x)) && Number.isFinite(Number(ov.y))) {
+        p.x = Number(ov.x); p.y = Number(ov.y);
+      }
+      maxX = Math.max(maxX, p.x + p.w);
+      maxBottom = Math.max(maxBottom, p.y + p.h + 8);
+    });
+    return { positions, edges, contentW: Math.max(760, maxX + 20), contentH: Math.max(contentH, maxBottom) };
+  }
+
+  function shadowEdgePath(x1, y1, x2, y2) {
+    const dx = Math.max(26, (x2 - x1) * 0.5);
+    return 'M ' + x1 + ' ' + y1 + ' C ' + (x1 + dx) + ' ' + y1 + ', ' + (x2 - dx) + ' ' + y2 + ', ' + x2 + ' ' + y2;
+  }
+
+  function markShadowSelected(nid) {
+    const svg = $('#shadow-tree-graph');
+    if (!svg) return;
+    const want = String(nid == null ? '' : nid);
+    svg.querySelectorAll('.sgnode').forEach(g => {
+      g.classList.toggle('selected', g.getAttribute('data-shadow-node-id') === want);
+    });
+  }
+
+  function updateShadowGraphPositions() {
+    const layout = state.shadow.layout;
+    const svg = $('#shadow-tree-graph');
+    if (!layout || !svg) return;
+    const by = {};
+    layout.positions.forEach(p => { by[p.nid] = p; });
+    svg.querySelectorAll('.sgnode').forEach(g => {
+      const nid = g.getAttribute('data-shadow-node-id');
+      const p = by[nid];
+      if (!p) return;
+      g.setAttribute('transform', 'translate(' + (p.x - p.bx).toFixed(1) + ' ' + (p.y - p.by).toFixed(1) + ')');
+    });
+    svg.querySelectorAll('path[data-edge-from]').forEach(el => {
+      const from = by[el.getAttribute('data-edge-from')];
+      const to = by[el.getAttribute('data-edge-to')];
+      if (!from || !to) return;
+      el.setAttribute('d', shadowEdgePath(from.x + from.w, from.y + from.h / 2, to.x, to.y + to.h / 2));
+    });
+  }
+
+  function applyShadowGraphTransform() {
+    const vp = document.querySelector('#shadow-tree-graph #shadow-graph-viewport');
+    if (!vp) return;
+    const v = state.shadow.graphView || { k: 1, tx: 0, ty: 0 };
+    vp.setAttribute('transform', 'translate(' + v.tx.toFixed(1) + ' ' + v.ty.toFixed(1) + ') scale(' + v.k.toFixed(3) + ')');
+  }
+
+  function bindShadowGraphEvents() {
+    const svg = $('#shadow-tree-graph');
+    if (!svg || svg.dataset.bound === '1') return;
+    svg.dataset.bound = '1';
+    svg.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      const v = state.shadow.graphView || { k: 1, tx: 0, ty: 0 };
+      const factor = ev.deltaY < 0 ? 1.12 : (1 / 1.12);
+      v.k = Math.max(0.35, Math.min(3.5, v.k * factor));
+      state.shadow.graphView = v;
+      applyShadowGraphTransform();
+    }, { passive: false });
+    svg.addEventListener('mousedown', (ev) => {
+      if (ev.button !== 0) return;
+      const gNode = ev.target.closest ? ev.target.closest('.sgnode[data-shadow-node-id]') : null;
+      if (gNode) {
+        const nid = gNode.getAttribute('data-shadow-node-id');
+        const p = (((state.shadow.layout || {}).positions) || []).find(x => x.nid === nid);
+        if (!p) return;
+        state.shadow.selectedNodeId = nid;
+        state.shadow.drag = {
+          mode: 'node', nodeId: nid, startClientX: ev.clientX, startClientY: ev.clientY,
+          startX: p.x, startY: p.y
+        };
+        state.shadow.dragMoved = false;
+        markShadowSelected(nid);
+        renderShadowNodeInspector();
+        ev.preventDefault();
+        return;
+      }
+      const v = state.shadow.graphView || { k: 1, tx: 0, ty: 0 };
+      state.shadow.drag = { mode: 'pan', x: ev.clientX, y: ev.clientY, tx: v.tx, ty: v.ty };
+      state.shadow.dragMoved = false;
+      const wrap = $('#shadow-graph-wrap');
+      if (wrap) wrap.classList.add('dragging');
+    });
+    svg.addEventListener('click', (ev) => {
+      if (state.shadow.dragMoved) { state.shadow.dragMoved = false; return; }
+      const g = ev.target.closest ? ev.target.closest('.sgnode') : null;
+      if (!g) return;
+      state.shadow.selectedNodeId = g.getAttribute('data-shadow-node-id');
+      renderShadowForest(state.shadow.forest);
+    });
   }
 
   function renderShadowForest(forest) {
     const wrap = $('#shadow-forest');
+    if (!wrap) return;
+    state.shadow.forest = forest;
     const templates = (forest && forest.templates) || [];
     const sel = $('#shadow-template');
     if (sel) {
@@ -3267,34 +3572,72 @@ select.input { padding-right: 6px; }
         '<button class="btn sm" data-shadow-action="use-template" data-template="' + esc(t.key) + '">' +
         esc(t.label || t.key) + '</button>').join('') : '';
     }
-    // 滤波树节点下拉
     const treeSel = $('#shadow-filter-tree');
     if (treeSel) {
       const cur = treeSel.value;
-      const opts = ['<option value="">全部树节点</option>'];
+      const opts = ['<option value="">tree_node_id（全部树节点）</option>'];
       const walk = (node, d) => {
         d = Number(d || 0);
         if (d > 8) return;
         const nid = String(node.id || '');
-        if (nid) opts.push('<option value="' + esc(nid) + '">' + esc((node.label || nid) + ' · ' + nid) + '</option>');
-        (node.children || node.sub_branches || []).forEach(c => walk(c, d + 1));
+        if (nid) opts.push('<option value="' + esc(nid) + '">' + esc((node.label || nid) + ' · ' + nid + ' · ' + shadowZh(node.level || '')) + '</option>');
+        ((node.children || node.sub_branches) || []).forEach(c => walk(c, d + 1));
       };
       ((forest && forest.trunks) || []).forEach(tv => walk(tv, 0));
       treeSel.innerHTML = opts.join('');
       if (cur) treeSel.value = cur;
     }
-    if (!wrap) return;
     const trunks = (forest && forest.trunks) || [];
-    if (!trunks.length) { wrap.innerHTML = '<div class="empty">暂无影子森林节点</div>'; return; }
-    wrap.innerHTML = trunks.map(tv => {
-      const stats = tv.stats || {};
-      const baseline = stats.main_baseline || {};
-      return '<div class="mb8"><div class="row"><span class="badge ok">树干</span> ' +
-        '<b>' + esc(tv.label || tv.id) + '</b> <span class="mono muted">' + esc(tv.id) + '</span> ' +
-        '<span class="badge muted">节点 ' + esc(num(tv.node_count)) + ' · ' + esc(num(tv.child_count)) + ' 个子枝</span>' +
-        '<span class="badge muted">主库基线 ' + esc(num(baseline.delivered)) + ' 已出卡 / ' + esc(num(baseline.sent)) + ' 已发</span>' +
-        '</div>' + shadowNodeHtml(tv, 0) + '</div>';
+    if (!trunks.length) {
+      wrap.innerHTML = '<div class="empty">暂无影子森林节点</div>';
+      return;
+    }
+    if (!shadowFindNode(state.shadow.selectedNodeId)) state.shadow.selectedNodeId = String(trunks[0].id || '');
+    wrap.innerHTML = '<div class="shadow-graph-toolbar"><span class="muted">点击节点查看详情 · 拖拽节点调整位置 · 滚轮缩放 / 拖动空白平移</span><span style="flex:1"></span><button class="btn sm" data-shadow-action="graph-reset">重置节点布局</button><button class="btn sm" data-shadow-action="graph-fit">自适应居中</button></div>' +
+      '<div class="shadow-graph-layout"><div class="graph-wrap shadow-graph-wrap" id="shadow-graph-wrap"><svg id="shadow-tree-graph" role="img" aria-label="影子实验室递归树谱"></svg></div><div class="shadow-inspector" id="shadow-node-inspector"></div></div>' +
+      '<div class="graph-legend" id="shadow-graph-legend"></div>';
+    const svg = $('#shadow-tree-graph');
+    const layout = shadowLayoutForest(forest);
+    state.shadow.layout = layout;
+    let edgesHtml = '', nodesHtml = '';
+    layout.edges.forEach(e => {
+      const fx = e.from.x + e.from.w, fy = e.from.y + e.from.h / 2;
+      const tx = e.to.x, ty = e.to.y + e.to.h / 2;
+      const st = e.to.node ? String(e.to.node.status || 'active') : 'active';
+      const col = shadowStatusColor(st);
+      edgesHtml += '<path data-edge-from="' + esc(e.from.nid || '') + '" data-edge-to="' + esc(e.to.nid || '') + '" d="' + shadowEdgePath(fx, fy, tx, ty) + '" fill="none" stroke="' + col.stroke + '" stroke-width="1.8" opacity="0.78"></path>';
+    });
+    const selected = String(state.shadow.selectedNodeId || '');
+    layout.positions.forEach(p => {
+      if (p.isRoot) {
+        nodesHtml += '<g class="gnode sgnode-root"><rect x="' + p.x + '" y="' + p.y + '" width="' + p.w + '" height="' + p.h + '" rx="12" fill="#0F172A"></rect>' +
+          '<text x="' + (p.x + p.w / 2) + '" y="' + (p.y + 22) + '" text-anchor="middle" class="groot-title">影子实验室</text>' +
+          '<text x="' + (p.x + p.w / 2) + '" y="' + (p.y + 39) + '" text-anchor="middle" class="groot-sub">节点 ' + num((forest.nodes || []).length) + ' · ' + num((forest.trunk_count || 0)) + ' 树干</text></g>';
+        return;
+      }
+      const n = p.node; const st = String(n.status || 'active'); const col = shadowStatusColor(st);
+      const m = n.aggregate_metrics || n.metrics_with_children || n.metrics || n.direct_metrics || {};
+      const live = num(m.live_terminal);
+      const isSel = String(n.id || '') === selected;
+      const tx = p.x - p.bx, ty = p.y - p.by;
+      nodesHtml += '<g class="sgnode' + (isSel ? ' selected' : '') + '" data-shadow-node-id="' + esc(n.id || '') + '"' +
+        ((tx || ty) ? ' transform="translate(' + tx.toFixed(1) + ' ' + ty.toFixed(1) + ')"' : '') + '>' +
+        '<title>' + esc((n.label || n.id) + ' · ' + shadowZh(st) + ' · ' + shadowZh(n.level || '') + ' · 存活 ' + live) + '</title>' +
+        '<rect class="gcard" x="' + p.x + '" y="' + p.y + '" width="' + p.w + '" height="' + p.h + '" rx="9" fill="' + col.fill + '" stroke="' + col.stroke + '" stroke-width="' + (isSel ? 2.6 : 1.3) + '"' + (col.dash ? ' stroke-dasharray="' + col.dash + '"' : '') + '></rect>' +
+        '<text class="gtree-title" x="' + (p.x + 10) + '" y="' + (p.y + 24) + '" style="fill:' + col.text + '">' + esc(_trunc(n.label || n.id, 20)) + '</text></g>';
+    });
+    svg.setAttribute('viewBox', '0 0 ' + layout.contentW + ' ' + layout.contentH);
+    svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    svg.innerHTML = '<g id="shadow-graph-viewport">' + edgesHtml + nodesHtml + '</g>';
+    bindShadowGraphEvents();
+    applyShadowGraphTransform();
+    const legend = ['active', 'sandbox', 'pruned_query', 'pruned_niche'].map(k => {
+      const col = shadowStatusColor(k);
+      return '<span><i style="background:' + col.fill + ';border:1.5px ' + (col.dash ? 'dashed' : 'solid') + ' ' + col.stroke + '"></i>' + esc(shadowZh(k)) + '</span>';
     }).join('');
+    const leg = $('#shadow-graph-legend');
+    if (leg) leg.innerHTML = legend + '<span><i class="dash"></i>点击节点查看详情 / 操作</span>';
+    renderShadowNodeInspector();
   }
 
   function renderShadowBatches(batches) {
@@ -3308,26 +3651,9 @@ select.input { padding-right: 6px; }
       const lone = ev.lone_star_buds || [];
       const bid = b.id;
       const status = String(b.status || '');
-      const bm = (ev.metrics || {});
-      const qrows = qs.map(q => {
-        const qid = q.query_id != null ? q.query_id : q.id;
-        const qtext = String(q.query || '');
-        const qm = q.metrics || {};
-        return '<div class="shadow-query-row" data-qid="' + esc(qid) + '">' +
-          '<span class="badge ' + (q.status === 'done' ? 'ok' : 'muted') + '">' + esc(q.status || '') + '</span>' +
-          '<span class="badge ' + (q.approval_status === 'pending_approval' ? 'warn' : 'muted') + '">' + esc(q.approval_status || '') + '</span>' +
-          '<span class="shadow-query-text">#' + esc(qid) + ' ' + esc(qtext) + '</span>' +
-          '<span class="muted">存活 ' + esc(num(qm.live_terminal)) + ' / 有邮 ' + esc(num(qm.with_email)) + '</span>' +
-          '<button class="btn sm" data-shadow-action="edit-query" data-qid="' + esc(qid) + '" data-query="' + esc(qtext) + '">改词</button>' +
-          '<button class="btn sm danger" data-shadow-action="delete-query" data-qid="' + esc(qid) + '">删词</button>' +
-          '</div>';
-      }).join('');
-      const loneHtml = lone.map(x =>
-        '<div class="shadow-warn"><b>孤星芽高亮：</b>query #' + esc(x.query_id) + ' ' + esc(x.query || '') +
-        ' · 候选 ' + esc(num(x.candidates)) + ' / 存活 ' + esc(num(x.live_terminal)) +
-        ' / 有邮 ' + esc(num(x.with_email)) + ' / 验活 ' + esc(num(x.verified_ok)) +
-        ' <button class="btn sm primary" data-shadow-action="graft" data-query-id="' + esc(x.query_id) +
-        '" data-parent-id="' + esc(b.target_tree_node_id || '') + '">一键嫁接</button></div>').join('');
+      const bm = ev.metrics || {};
+      const keyChips = [['live_terminal', '存活终端'], ['with_email', '有邮箱'], ['verified_ok', '验活通过'], ['drafted', '已出卡']]
+        .map(p => '<span class="shadow-chip">' + esc(p[0] + '（' + p[1] + '）') + ' <b>' + esc(num(bm[p[0]])) + '</b></span>').join('');
       const acts = [];
       if (status === 'proposed') {
         acts.push('<button class="btn sm primary" data-shadow-action="batch-approve" data-batch-id="' + esc(bid) + '">批准并立即执行（run_now）</button>');
@@ -3340,17 +3666,39 @@ select.input { padding-right: 6px; }
         acts.push('<button class="btn sm danger" data-shadow-action="batch-stop" data-batch-id="' + esc(bid) + '" data-prune-type="pruned_query">止损·词路跑偏</button>');
         acts.push('<button class="btn sm danger" data-shadow-action="batch-stop" data-batch-id="' + esc(bid) + '" data-prune-type="pruned_niche">止损·赛道证伪</button>');
       }
+      const loneHtml = lone.map(x =>
+        '<div class="shadow-warn"><b>lone_star_buds（孤星芽）：</b>query（查询词）#' + esc(x.query_id) + ' ' + esc(x.query || '') +
+        ' · candidates（候选）' + esc(num(x.candidates)) + ' · live_terminal（存活）' + esc(num(x.live_terminal)) +
+        ' · with_email（有邮）' + esc(num(x.with_email)) + ' · verified_ok（验活）' + esc(num(x.verified_ok)) +
+        ' <button class="btn sm primary" data-shadow-action="graft" data-query-id="' + esc(x.query_id) +
+        '" data-parent-id="' + esc(b.target_tree_node_id || '') + '">一键嫁接</button></div>').join('');
+      const qrows = qs.map(q => {
+        const qid = q.query_id != null ? q.query_id : q.id;
+        const qtext = String(q.query || '');
+        const qm = q.metrics || {};
+        return '<div class="shadow-query-row" data-qid="' + esc(qid) + '">' +
+          '<span class="badge ' + (q.status === 'done' ? 'ok' : 'muted') + '">' + esc(shadowZh(q.status || '')) + '</span>' +
+          '<span class="badge ' + (q.approval_status === 'pending_approval' ? 'warn' : 'muted') + '">' + esc(shadowZh(q.approval_status || '')) + '</span>' +
+          '<span class="shadow-query-text"><b>query（查询词）</b> #' + esc(qid) + ' ' + esc(qtext) + '</span>' +
+          '<span class="muted">live_terminal（存活）' + esc(num(qm.live_terminal)) + ' · with_email（有邮）' + esc(num(qm.with_email)) + '</span>' +
+          '<button class="btn sm" data-shadow-action="edit-query" data-qid="' + esc(qid) + '" data-query="' + esc(qtext) + '">改词</button>' +
+          '<button class="btn sm danger" data-shadow-action="delete-query" data-qid="' + esc(qid) + '">删词</button>' +
+          '</div>';
+      }).join('');
+      const diag = Array.isArray(ev.diagnostic_codes) ? ev.diagnostic_codes.map(x => shadowZh(x)).join(', ') : String(ev.diagnostic_codes || '');
       return '<div class="shadow-batch" data-batch-id="' + esc(bid) + '">' +
-        '<div class="shadow-card-title">' + esc(b.code || ('#' + bid)) + ' ' +
-          '<span class="badge ' + (status === 'proposed' ? 'warn' : (status === 'promoted' ? 'ok' : 'muted')) + '">' + esc(status) + '</span>' +
-          '<span class="badge info">' + esc(b.mode || '') + '</span>' +
-          '<span class="mono muted">' + esc(b.target_tree_node_id || '') + '</span>' +
-          ' <span class="muted">' + esc(b.hypothesis || '') + '</span></div>' +
-        '<div class="shadow-node-meta"><span>批次指标：' + esc(shadowMetricText({ candidates: bm.candidates, new_domains: bm.new_domains, live_terminal: bm.live_terminal, live_rate: bm.live_rate, with_email: bm.with_email, verified_ok: bm.verified_ok, drafted: bm.drafted, replied: bm.replied, queries_total: bm.queries_total, queries_done: bm.queries_done })) + '</span>' +
-          '<span>诊断：' + esc((Array.isArray(ev.diagnostic_codes) ? ev.diagnostic_codes.join(', ') : String(ev.diagnostic_codes || '')) || '无') + '</span></div>' +
-        loneHtml +
-        '<div class="shadow-node-actions">' + acts.join(' ') + '</div>' +
-        '<div style="margin-top:6px">' + (qrows || '<div class="empty">该批次无查询词</div>') + '</div>' +
+        '<div class="shadow-card-title"><b>' + esc(b.code || ('#' + bid)) + '</b>' +
+          ' <span class="badge ' + (status === 'proposed' ? 'warn' : (status === 'promoted' ? 'ok' : 'muted')) + '">' + esc(shadowZh(status)) + '</span>' +
+          ' <span class="badge info">' + esc(shadowZh(b.mode || '')) + '</span>' +
+          ' <span class="mono muted">target_tree_node_id（目标树节点）' + esc(b.target_tree_node_id || '—') + '</span></div>' +
+        '<div class="row mt8">' + acts.join(' ') + '</div>' +
+        '<div class="shadow-chips">' + keyChips + '</div>' + loneHtml +
+        '<details class="shadow-fold"><summary>展开批次详情（hypothesis（假设）/ diagnostic_codes（诊断码）/ query（查询词）列表）</summary>' +
+          '<div class="shadow-fold-body">' +
+            (b.hypothesis ? '<div class="shadow-card-full"><b>hypothesis（假设）：</b>' + esc(b.hypothesis) + '</div>' : '') +
+            '<div class="shadow-card-full"><b>diagnostic_codes（诊断码）：</b>' + esc(diag || '无') + '</div>' +
+            '<div style="margin-top:6px">' + (qrows || '<div class="empty">该批次无查询词</div>') + '</div>' +
+          '</div></details>' +
       '</div>';
     }).join('');
   }
@@ -3374,16 +3722,17 @@ select.input { padding-right: 6px; }
     if (!list.length) { wrap.innerHTML = '<div class="empty">暂无外部情报信号；点击「立即巡检雷达」入队</div>'; return; }
     wrap.innerHTML = list.map(s => {
       const url = shadowSafeHttpUrl(s.url);
-      const src = SHADOW_SOURCE_LABELS[s.source_type] || s.source_type || '';
+      const src = shadowZh(s.source_type || '');
       const isProposed = String(s.status || '') === 'proposed';
+      const stText = isProposed ? 'proposed（已生成提案）' : shadowZh(s.status || 'new');
       return '<div class="shadow-signal">' +
         '<div class="shadow-card-title"><span class="badge info">' + esc(src) + '</span>' +
-          '<span class="badge ' + (isProposed ? 'ok' : 'warn') + '">' + esc(s.status || 'new') + '</span>' +
+          '<span class="badge ' + (isProposed ? 'ok' : 'warn') + '">' + esc(stText) + '</span>' +
           '<b>' + esc(s.title || '') + '</b></div>' +
-        '<div class="shadow-card-full">' + esc(s.summary || '') + '</div>' +
-        '<div class="shadow-node-meta"><span>国家/地区：' + esc(s.country || '—') + '</span>' +
-          '<span>建议：' + esc(s.suggested_trunk || '') + (s.suggested_node ? ' / ' + esc(s.suggested_node) : '') + '</span>' +
-          '<span>创建：' + esc(s.created_at || '') + '</span>' +
+        '<div class="shadow-card-full"><b>summary（摘要）：</b>' + esc(s.summary || '—') + '</div>' +
+        '<div class="shadow-node-meta"><span>country（国家/地区）：' + esc(s.country || '—') + '</span>' +
+          '<span>suggested（建议）：' + esc(s.suggested_trunk || '') + (s.suggested_node ? ' / ' + esc(s.suggested_node) : '') + '</span>' +
+          '<span>created_at（创建时间）：' + esc(s.created_at || '') + '</span>' +
           (url ? '<span><a class="shadow-link" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">来源原文</a></span>' : '<span class="badge muted">无安全外链</span>') +
         '</div>' +
         '<div class="shadow-node-actions">' +
@@ -3404,36 +3753,47 @@ select.input { padding-right: 6px; }
     const disabled = !!(c.already_in_main || c.promoted);
     const emails = (c.public_emails && c.public_emails.length) ? c.public_emails.join(', ') : (c.emails || '—');
     const title = c.company || c.name || c.root_domain || c.domain || ('#' + c.id);
-    const badge = c.promoted ? '<span class="badge ok">已由影子晋升</span>' :
-      (c.already_in_main ? '<span class="badge muted">已在主库</span>' : '<span class="badge info">影子模拟卡</span>');
+    const badge = c.promoted ? '<span class="badge ok">promoted（已晋升）</span>' :
+      (c.already_in_main ? '<span class="badge muted">already_in_main（已在主库）</span>' : '<span class="badge info">影子模拟卡</span>');
     const warn = c.block_reason ? '<div class="shadow-warn">晋升前检查：' + esc(c.block_reason) + '</div>' : '';
     const btn = disabled
       ? '<button class="btn sm" disabled>' + (c.promoted ? '已晋升' : '已在主库') + '</button>'
       : '<button class="btn sm primary" data-shadow-action="promote-card" data-cid="' + esc(c.id) +
         '" data-company="' + esc(title) + '" data-domain="' + esc(c.root_domain || '') + '">晋升入主库</button>';
+    const verifyText = c.verify_status ? shadowZh(c.verify_status) : '未验';
+    const verifyClass = ['safe', 'valid', 'role_account'].includes(String(c.verify_status || '')) ? 'ok' : 'muted';
     return '<div class="shadow-card ' + (disabled ? 'disabled' : '') + '" data-card-id="' + esc(c.id) + '">' +
       '<div class="shadow-card-title">' + badge + '<b>' + esc(title) + '</b>' +
         '<span class="mono muted">' + esc(c.root_domain || c.domain || '') + '</span>' +
-        '<span class="badge ' + (['safe', 'valid', 'role_account'].includes(String(c.verify_status || '')) ? 'ok' : 'muted') + '">' +
-          esc(c.verify_status || '未验') + '</span>' +
-        (c.bucket ? '<span class="badge muted">' + esc(c.bucket) + '</span>' : '') +
-        '<span class="badge info">score ' + esc(num(c.score)) + '</span>' + btn + '</div>' +
+        '<span class="badge ' + verifyClass + '">' + esc(verifyText) + '</span>' +
+        (c.bucket ? '<span class="badge muted">' + esc(shadowZh(c.bucket)) + '</span>' : '') +
+        '<span class="badge info">score（评分）' + esc(num(c.score)) + '</span>' + btn + '</div>' +
       '<div class="shadow-card-grid">' +
-        '<div><b>公司/名称：</b>' + esc(c.company || c.name || '—') + '</div>' +
-        '<div><b>国家：</b>' + esc(c.country || c.location || '—') + '</div>' +
-        '<div><b>树谱血缘：</b>' + esc((c.tree_label || '—') + ' · ' + (c.trunk_label || '—') + ' · ' + (c.tree_node_id || '未分节点')) + '</div>' +
-        '<div><b>公开邮箱：</b>' + esc(emails) + '</div>' +
-        '<div><b>联系人/职位：</b>' + esc((c.f_contact || '—') + ' / ' + (c.f_contact_title || '—')) + '</div>' +
-        '<div><b>Reoon 验活：</b>' + esc(c.verify_status || '未验') + ' · ' + esc(c.verified_email || '—') + (c.verified_on ? ' · ' + esc(c.verified_on) : '') + '</div>' +
-        '<div><b>主库状态：</b>' + (c.already_in_main ? ('已在主库' + (c.main_candidate_id ? '（#' + esc(c.main_candidate_id) + '）' : '')) : '未在 main') +
-          (c.promoted ? ' · 晋升于 ' + esc(c.promoted_at || '') : '') + '</div>' +
-        '<div><b>发现/背调：</b>' + esc(c.found_on || '—') + ' / ' + esc(c.enriched_on || '—') + '</div>' +
-      '</div>' +
-      '<div class="shadow-card-full"><b>做什么（f_what）：</b>' + esc(c.f_what || '—') + '</div>' +
-      '<div class="shadow-card-full"><b>切入钩子（f_hook）：</b>' + esc(c.f_hook || '—') + '</div>' +
-      '<div class="shadow-card-full"><b>痛点（f_pain）：</b>' + esc(c.f_pain || '—') + '</div>' +
-      '<div class="shadow-card-full"><b>注意（f_caution）：</b>' + esc(c.f_caution || '—') + '</div>' +
-      warn + '</div>';
+        '<div><b>country（国家）：</b>' + esc(c.country || c.location || '—') + '</div>' +
+        '<div><b>tree_label（树节点）：</b>' + esc((c.tree_label || '—') + ' · ' + (c.trunk_label || '—') + ' · ' + (c.tree_node_id || '未分节点')) + '</div>' +
+        '<div><b>verify_status（验活状态）：</b>' + esc(verifyText) + ' · verified_email（验活邮箱） ' + esc(c.verified_email || '—') + '</div>' +
+        '<div><b>already_in_main（已在主库）：</b>' + (c.already_in_main ? ('是' + (c.main_candidate_id ? '（#' + esc(c.main_candidate_id) + '）' : '')) : '否') +
+          ' · promoted（已晋升）：' + (c.promoted ? ('是 · ' + esc(c.promoted_at || '')) : '否') + '</div>' +
+      '</div>' + warn +
+      '<details class="shadow-fold"><summary>展开完整客户卡字段（f_what（做什么）/ f_hook（切入钩子）/ f_pain（痛点）/ f_caution（注意事项）/ 联系方式 / emails（公开邮箱））</summary>' +
+        '<div class="shadow-fold-body">' +
+          '<div class="shadow-kv-grid">' +
+            '<div class="full"><b>f_what（做什么）：</b>' + esc(c.f_what || '—') + '</div>' +
+            '<div class="full"><b>f_hook（切入钩子）：</b>' + esc(c.f_hook || '—') + '</div>' +
+            '<div class="full"><b>f_pain（痛点）：</b>' + esc(c.f_pain || '—') + '</div>' +
+            '<div class="full"><b>f_caution（注意事项）：</b>' + esc(c.f_caution || '—') + '</div>' +
+            '<div><b>f_contact（联系人）：</b>' + esc(c.f_contact || '—') + '</div>' +
+            '<div><b>f_contact_title（职位）：</b>' + esc(c.f_contact_title || '—') + '</div>' +
+            '<div><b>emails（公开邮箱）：</b>' + esc(emails) + '</div>' +
+            '<div><b>bucket（桶位）：</b>' + esc(c.bucket ? shadowZh(c.bucket) : '—') + '</div>' +
+            '<div><b>root_domain（主域）：</b>' + esc(c.root_domain || c.domain || '—') + '</div>' +
+            '<div><b>tree_node_id（树节点 ID）：</b>' + esc(c.tree_node_id || '—') + '</div>' +
+            '<div><b>found_on（发现日期）：</b>' + esc(c.found_on || '—') + '</div>' +
+            '<div><b>enriched_on（背调完成日期）：</b>' + esc(c.enriched_on || '—') + '</div>' +
+            '<div><b>verify_note（验活备注）：</b>' + esc(c.verify_note || '—') + '</div>' +
+            '<div><b>verified_on（验活日期）：</b>' + esc(c.verified_on || '—') + '</div>' +
+            '<div class="full"><b>note（备注）：</b>' + esc(c.note || '—') + '</div>' +
+          '</div></div></details></div>';
   }
 
   function renderShadowCards(items) {
@@ -3466,10 +3826,10 @@ select.input { padding-right: 6px; }
     const wrap = $('#shadow-activity');
     if (!wrap) return;
     if (!list.length) { wrap.innerHTML = '<div class="empty">暂无影子审计记录</div>'; return; }
-    wrap.innerHTML = '<div class="table-wrap table-scroll"><table class="table"><thead><tr><th>时间</th><th>动作</th><th>实体</th><th>公司</th><th>详情</th><th>操作员</th></tr></thead><tbody>' +
-      list.map(r => '<tr><td class="mono">' + esc(r.time || '') + '</td><td>' + esc(r.action || r.type || '') + '</td>' +
+    wrap.innerHTML = '<div class="table-wrap table-scroll"><table class="table"><thead><tr><th>time（时间）</th><th>action（动作）</th><th>entity_id（实体 ID）</th><th>company（公司）</th><th>new_val（详情）</th><th>actor（操作员）</th></tr></thead><tbody>' +
+      list.map(r => '<tr><td class="mono">' + esc(r.time || '') + '</td><td>' + esc(shadowActionZh(r.action || r.type || '')) + '</td>' +
         '<td class="mono">' + esc(r.entity_id == null ? '' : r.entity_id) + '</td><td>' + esc(r.company || '') + '</td>' +
-        '<td>' + esc((r.new_val || '') + (r.field ? ' · ' + r.field : '')) + '</td><td>' + esc(r.actor || '') + '</td></tr>').join('') +
+        '<td>' + esc((r.new_val || '') + (r.field ? ' · ' + shadowFieldZh(r.field) : '')) + '</td><td>' + esc(r.actor || '') + '</td></tr>').join('') +
       '</tbody></table></div>';
   }
 
@@ -3489,13 +3849,13 @@ select.input { padding-right: 6px; }
   async function shadowHandleConfirm(action, id, extra) {
     // 统一二次确认；返回 true 才继续
     if (action === 'prune-node') {
-      return confirmDialog({ title: '确认剪枝', html: '将把节点 <b>' + esc(id) + '</b> 标记为 <b>' + esc(extra || '') + '</b>，进入对应避坑上下文。', confirmText: '确认剪枝', danger: true });
+      return confirmDialog({ title: '确认剪枝', html: '将把节点 <b>' + esc(id) + '</b> 标记为 <b>' + esc(shadowZh(extra || '')) + '</b>，进入对应避坑上下文。', confirmText: '确认剪枝', danger: true });
     }
     if (action === 'delete-query') {
-      return confirmDialog({ title: '确认删除查询词', html: '删除影子词 #' + esc(id) + '（仅 proposed 批次的 pending 词可删）。', confirmText: '确认删除', danger: true });
+      return confirmDialog({ title: '确认删除查询词', html: '删除影子词 #' + esc(id) + '（仅 proposed（待审批）批次的 pending_approval（待人工批准）词可删）。', confirmText: '确认删除', danger: true });
     }
     if (action === 'batch-stop') {
-      return confirmDialog({ title: '确认止损', html: '将止损批次 #' + esc(id) + '，剪枝类型 <b>' + esc(extra || 'pruned_niche') + '</b>；pending_approval 词会双写作废，不会继续消耗采集额度。', confirmText: '确认止损', danger: true });
+      return confirmDialog({ title: '确认止损', html: '将止损批次 #' + esc(id) + '，剪枝类型 <b>' + esc(shadowZh(extra || 'pruned_niche')) + '</b>；pending_approval（待人工批准）词会双写作废，不会继续消耗采集额度。', confirmText: '确认止损', danger: true });
     }
     if (action === 'graft') {
       return confirmDialog({ title: '确认一键嫁接孤星芽', html: '将 query #' + esc(id) + ' 嫁接为父节点 <b>' + esc(extra || '') + '</b> 下的新 sandbox 子枝，并附带原候选种子。', confirmText: '确认嫁接', danger: false });
@@ -3523,12 +3883,29 @@ select.input { padding-right: 6px; }
     return Promise.resolve(true);
   }
 
+  function openShadowProposalBox() {
+    const box = $('#shadow-propose-box');
+    if (box) box.open = true;
+  }
+
   async function shadowClick(ev) {
     const btn = ev.target.closest('[data-shadow-action]');
     if (!btn) return;
     const act = btn.getAttribute('data-shadow-action');
     try {
+      if (act === 'graph-reset') {
+        state.shadow.nodePositions = {};
+        state.shadow.graphView = { k: 1, tx: 0, ty: 0 };
+        renderShadowForest(state.shadow.forest);
+        return;
+      }
+      if (act === 'graph-fit') {
+        state.shadow.graphView = { k: 1, tx: 0, ty: 0 };
+        applyShadowGraphTransform();
+        return;
+      }
       if (act === 'use-template') {
+        openShadowProposalBox();
         const key = btn.getAttribute('data-template');
         const ts = ((state.shadow.forest || {}).templates) || [];
         const tmpl = ts.find(t => t.key === key);
@@ -3544,6 +3921,7 @@ select.input { padding-right: 6px; }
         return;
       }
       if (act === 'fill-child') {
+        openShadowProposalBox();
         const nid = btn.getAttribute('data-node-id') || '';
         if ($('#shadow-propose-mode')) $('#shadow-propose-mode').value = 'new_branch';
         if ($('#shadow-target-node')) $('#shadow-target-node').value = nid;
@@ -3552,6 +3930,7 @@ select.input { padding-right: 6px; }
         return;
       }
       if (act === 'fill-fission') {
+        openShadowProposalBox();
         const nid = btn.getAttribute('data-node-id') || '';
         if ($('#shadow-propose-mode')) $('#shadow-propose-mode').value = 'fission';
         if ($('#shadow-target-node')) $('#shadow-target-node').value = nid;
@@ -3999,6 +4378,47 @@ select.input { padding-right: 6px; }
     filterEls.forEach(sel => { const el = $(sel); if (el) el.addEventListener('change', () => loadShadowCards().catch(e => showErrorModal('加载模拟卡失败', e))); });
     const bucketEl = $('#shadow-filter-bucket');
     if (bucketEl) bucketEl.addEventListener('change', () => loadShadowCards().catch(e => showErrorModal('加载模拟卡失败', e)));
+    window.addEventListener('mousemove', (ev) => {
+      const d = state.shadow.drag;
+      if (!d) return;
+      if (d.mode === 'node') {
+        const svg = $('#shadow-tree-graph');
+        const vp = svg && svg.querySelector('#shadow-graph-viewport');
+        if (!svg || !vp) return;
+        const dx = ev.clientX - d.startClientX;
+        const dy = ev.clientY - d.startClientY;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) state.shadow.dragMoved = true;
+        const ctm = vp.getScreenCTM();
+        if (!ctm) return;
+        const inv = ctm.inverse();
+        const p1 = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(inv);
+        const p0 = new DOMPoint(d.startClientX, d.startClientY).matrixTransform(inv);
+        const nx = d.startX + (p1.x - p0.x);
+        const ny = d.startY + (p1.y - p0.y);
+        state.shadow.nodePositions[d.nodeId] = { x: nx, y: ny };
+        const layout = state.shadow.layout;
+        if (layout) {
+          const p = layout.positions.find(x => x.nid === d.nodeId);
+          if (p) { p.x = nx; p.y = ny; }
+        }
+        updateShadowGraphPositions();
+        return;
+      }
+      const v = state.shadow.graphView || { k: 1, tx: 0, ty: 0 };
+      if (Math.abs(ev.clientX - d.x) > 4 || Math.abs(ev.clientY - d.y) > 4) state.shadow.dragMoved = true;
+      v.tx = d.tx + (ev.clientX - d.x);
+      v.ty = d.ty + (ev.clientY - d.y);
+      state.shadow.graphView = v;
+      applyShadowGraphTransform();
+    });
+    window.addEventListener('mouseup', () => {
+      if (!state.shadow.drag) return;
+      const wasNode = state.shadow.drag.mode === 'node';
+      state.shadow.drag = null;
+      const wrap = $('#shadow-graph-wrap');
+      if (wrap) wrap.classList.remove('dragging');
+      if (wasNode) markShadowSelected(state.shadow.selectedNodeId);
+    });
 
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeDrawer(); openSideDrawer(null); } });
   }
