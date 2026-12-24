@@ -2013,11 +2013,14 @@ def main():
     """)
     _eh32_conn.commit(); _eh32_conn.close()
     _orig_keys32 = _eh32.load_keys
+    _orig_deep32 = _eh32.wsc.has_deepseek_key
     _eh32.load_keys = lambda: []
+    _eh32.wsc.has_deepseek_key = lambda: False     # 本断言只测 --db 隔离；无 key 直接退出
     try:
         _rc_eh32 = _eh32.run_infer_dm(limit=5, db_path=_ehdb32)
     finally:
         _eh32.load_keys = _orig_keys32
+        _eh32.wsc.has_deepseek_key = _orig_deep32
     _eh32_conn = _sq31.connect(str(_ehdb32))
     _eh_cols32 = {r[1] for r in _eh32_conn.execute("PRAGMA table_info(candidates)")}
     _eh32_conn.close()
@@ -2041,6 +2044,210 @@ def main():
           f"rc={_r_va32.returncode} out={((_r_va32.stdout or '')+(_r_va32.stderr or ''))[:160]}")
 
     _sh32.rmtree(_td32, ignore_errors=True)
+
+    # ── [33] 2026-12-24 全库 Tavily → DeepSeek Search 兜底 + Hunter restricted_account 熔断 ──
+    print()
+    print("[33] 12-24 web_search 兜底 / harvest 兜底落 websearch / 双源失败 rc=3 / Hunter 受限熔断")
+    import web_search_client as _wsc33
+    import harvest_tavily as _ht33
+    import hunter as _hu33
+    import company_info as _ci33
+    import urllib.error as _ue33
+    import io as _io33
+    import contextlib as _ctx33
+    import tempfile as _tf33
+    import shutil as _sh33
+
+    _td33 = Path(_tf33.mkdtemp(prefix="ws33_"))
+
+    # 1) search_with_fallback：Tavily 全失败/无 Key → DeepSeek Search；allow_fallback=False 仍抛错
+    _o_ts33, _o_ds33 = _wsc33._tavily_search, _wsc33.deepseek_search
+    _seen33 = []
+    try:
+        def _bad_tav33(q, k, limit=10):
+            _seen33.append(k)
+            raise _wsc33.TavilyHTTPError(432, "quota")
+        _wsc33._tavily_search = _bad_tav33
+        _wsc33.deepseek_search = lambda q, limit=10: [
+            {"title": "DS", "url": "https://ds.example/a", "content": "ok"}]
+        _items33, _bk33 = _wsc33.search_with_fallback("q", tavily_keys=["k1", "k2"], limit=5)
+        _ok33a = (_bk33 == "deepseek_search" and _seen33 == ["k1", "k2"]
+                  and _items33 == [{"title": "DS", "url": "https://ds.example/a", "content": "ok"}])
+        _seen33.clear()
+        _items33b, _bk33b = _wsc33.search_with_fallback("q", tavily_keys=[], limit=5)
+        _ok33b = _bk33b == "deepseek_search" and _items33b and _items33b[0]["url"] == "https://ds.example/a"
+        _raised33 = False
+        try:
+            _wsc33.search_with_fallback("q", tavily_keys=[], allow_fallback=False)
+        except _wsc33.WebSearchError:
+            _raised33 = True
+        _wsc33._tavily_search = lambda q, k, limit=10: [
+            {"title": "TV", "url": "https://tv.example", "content": "tv"}]
+        _items33c, _bk33c = _wsc33.search_with_fallback("q", tavily_keys=["k"], allow_fallback=False)
+        _ok33c = _bk33c == "tavily" and _items33c[0]["url"] == "https://tv.example"
+    finally:
+        _wsc33._tavily_search, _wsc33.deepseek_search = _o_ts33, _o_ds33
+    check("12-24: search_with_fallback Tavily 失败/无 Key 降级 DeepSeek，allow_fallback=False 不降级",
+          _ok33a and _ok33b and _raised33 and _ok33c,
+          f"a={_ok33a} b={_ok33b} raised={_raised33} c={_ok33c}")
+
+    def _mk_htdb33(name):
+        p = _td33 / name
+        c = _sq31.connect(str(p))
+        c.executescript("""
+            CREATE TABLE query_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, tree_node_id TEXT NOT NULL,
+                bucket_hint TEXT NOT NULL, query TEXT NOT NULL UNIQUE,
+                status TEXT DEFAULT 'pending', used_on TEXT, found_cnt INTEGER DEFAULT 0,
+                created_on TEXT DEFAULT (date('now')), batch_id INTEGER,
+                approval_status TEXT DEFAULT 'approved');
+            CREATE TABLE candidates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, handle TEXT, repo TEXT,
+                name TEXT, domain TEXT, website TEXT, company TEXT, location TEXT,
+                gh_email TEXT, bio TEXT, stars INTEGER DEFAULT 0, status TEXT DEFAULT 'new',
+                found_on TEXT, fetched INTEGER DEFAULT 0, emails TEXT, servo_hits INTEGER DEFAULT 0,
+                contact_url TEXT, tree_node_id TEXT, bucket TEXT, root_domain TEXT);
+            CREATE TABLE candidate_nodes (
+                candidate_id INTEGER, tree_node_id TEXT, query_id INTEGER, hit_on TEXT);
+            INSERT INTO query_queue (tree_node_id,bucket_hint,query,status,batch_id,approval_status)
+                VALUES ('t/1','terminal','q fallback test','pending',1,'approved');
+        """)
+        c.commit(); c.close()
+        return p
+
+    # 2) harvest_tavily：Tavily 432 → DeepSeek Search 兜底落库 source=websearch
+    _db33a = _mk_htdb33("ht_fallback.db")
+    _o_ht33 = (_ht33.keys, _ht33.tv, _ht33.time.sleep, _wsc33.search_with_fallback)
+    _old_argv33 = sys.argv
+    try:
+        _ht33.keys = lambda: ["k432"]
+        def _tv432_33(q, k, n=15):
+            raise _ue33.HTTPError("https://api.tavily.com/search", 432, "quota", {}, _io33.BytesIO(b""))
+        _ht33.tv = _tv432_33
+        _ht33.time.sleep = lambda *a, **k: None
+        _wsc33.search_with_fallback = lambda q, tavily_keys=None, limit=10, allow_fallback=True: (
+            [{"title": "Fallback", "url": "https://fallback-new.com/x", "content": "ok"}], "deepseek_search")
+        sys.argv = ["harvest_tavily.py", "--db", str(_db33a), "--batch-id", "1"]
+        _rc33a = _ht33.main()
+    finally:
+        sys.argv = _old_argv33
+        _ht33.keys, _ht33.tv, _ht33.time.sleep, _wsc33.search_with_fallback = _o_ht33
+    _c33a = _sq31.connect(str(_db33a)); _c33a.row_factory = _sq31.Row
+    _row33a = _c33a.execute("SELECT source, domain, root_domain FROM candidates").fetchone()
+    _q33a = _c33a.execute("SELECT status FROM query_queue WHERE id=1").fetchone()[0]
+    _c33a.close()
+    check("12-24: harvest_tavily Tavily 432 自动降级 DeepSeek 并落库 source=websearch",
+          _rc33a == 0 and _row33a is not None and _row33a["source"] == "websearch"
+          and _row33a["domain"] == "fallback-new.com" and _q33a == "done",
+          f"rc={_rc33a} row={tuple(_row33a) if _row33a else None} q={_q33a}")
+
+    # 3) harvest_tavily：Tavily + DeepSeek 双失败，保持原提示并返回 rc=3
+    _db33b = _mk_htdb33("ht_bothfail.db")
+    _o_ht33b = (_ht33.keys, _ht33.tv, _ht33.time.sleep, _wsc33.search_with_fallback)
+    _buf33 = _io33.StringIO()
+    _old_argv33b = sys.argv
+    try:
+        _ht33.keys = lambda: ["k432"]
+        def _tv432_33b(q, k, n=15):
+            raise _ue33.HTTPError("https://api.tavily.com/search", 432, "quota", {}, _io33.BytesIO(b""))
+        _ht33.tv = _tv432_33b
+        _ht33.time.sleep = lambda *a, **k: None
+        def _bothfail33(*a, **k):
+            raise _wsc33.WebSearchError("both failed")
+        _wsc33.search_with_fallback = _bothfail33
+        sys.argv = ["harvest_tavily.py", "--db", str(_db33b), "--batch-id", "1"]
+        with _ctx33.redirect_stdout(_buf33):
+            _rc33b = _ht33.main()
+    finally:
+        sys.argv = _old_argv33b
+        _ht33.keys, _ht33.tv, _ht33.time.sleep, _wsc33.search_with_fallback = _o_ht33b
+    _c33b = _sq31.connect(str(_db33b))
+    _q33b = _c33b.execute("SELECT status FROM query_queue WHERE id=1").fetchone()[0]
+    _c33b.close()
+    _out33b = _buf33.getvalue()
+    check("12-24: harvest_tavily 双源失败仍打印原提示并 return rc=3（队列不动）",
+          _rc33b == 3 and "请切 Agent web_search 兜底补采" in _out33b and _q33b == "pending",
+          f"rc={_rc33b} q={_q33b} out={_out33b[-120:]!r}")
+
+    # 4) hunter.py / company_info.py：429 restricted_account 立刻熔断，不重试
+    def _restricted_http33(url, code=429):
+        body = b'{"errors":[{"id":"restricted_account","code":429}]}'
+        return _ue33.HTTPError(url, code, "Too Many Requests", {}, _io33.BytesIO(body))
+    _hu_calls33, _ci_calls33 = [0], [0]
+    _o_open33 = _hu33.urllib.request.urlopen
+    try:
+        def _fake_open_hu33(*a, **k):
+            _hu_calls33[0] += 1
+            raise _restricted_http33("https://api.hunter.io/v2/email-count")
+        _hu33.urllib.request.urlopen = _fake_open_hu33
+        _err_hu33 = _io33.StringIO()
+        _exit_hu33 = None
+        with _ctx33.redirect_stderr(_err_hu33):
+            try:
+                _hu33.api("email-count", domain="norirobotics.com")
+            except SystemExit as _e33:
+                _exit_hu33 = _e33.code
+    finally:
+        _hu33.urllib.request.urlopen = _o_open33
+    _o_open33b = _ci33.urllib.request.urlopen
+    try:
+        def _fake_open_ci33(*a, **k):
+            _ci_calls33[0] += 1
+            raise _restricted_http33("https://api.hunter.io/v2/companies/find")
+        _ci33.urllib.request.urlopen = _fake_open_ci33
+        _err_ci33 = _io33.StringIO()
+        _exit_ci33 = None
+        with _ctx33.redirect_stderr(_err_ci33):
+            try:
+                _ci33.api("companies/find", domain="norirobotics.com")
+            except SystemExit as _e33:
+                _exit_ci33 = _e33.code
+    finally:
+        _ci33.urllib.request.urlopen = _o_open33b
+    check("12-24: hunter/company_info 遇 429 restricted_account 立即熔断（各只请求 1 次）",
+          _exit_hu33 not in (None, 0) and _hu_calls33[0] == 1
+          and "restricted_account" in _err_hu33.getvalue()
+          and _exit_ci33 not in (None, 0) and _ci_calls33[0] == 1
+          and "restricted_account" in _err_ci33.getvalue(),
+          f"hu={_exit_hu33}/{_hu_calls33} ci={_exit_ci33}/{_ci_calls33} "
+          f"errs={( _err_hu33.getvalue()+_err_ci33.getvalue() )[:160]!r}")
+
+    # 5) usage_log 写入：显式本地 day/ts，不依赖 SQLite 默认值（UTC）
+    import verify_api as _va34
+    from datetime import date as _date34
+    _db34 = _td33 / "usage34.db"
+    _c34 = _sq31.connect(str(_db34))
+    _c34.execute("""CREATE TABLE usage_log (
+        ts TEXT DEFAULT '1970-01-01 00:00:00',
+        day TEXT DEFAULT '1970-01-01',
+        email TEXT, domain TEXT, key_idx INTEGER, status TEXT)""")
+    _c34.commit(); _c34.close()
+    _orig34 = (_va34.KEYS, dict(_va34.DAILY_LEFT), dict(_va34.INSTANT_LEFT),
+               _va34._open, _va34.used, _va34.DB, _va34.time.sleep)
+    _row34 = None
+    try:
+        _va34.KEYS, _va34.DAILY_LEFT, _va34.INSTANT_LEFT = ["k1"], {"k1": 5}, {}
+        _va34.used, _va34.DB = 0, _db34
+        _va34.time.sleep = lambda *a: None
+        _va34.reset_runtime_state()
+        class _OkOpen34:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"status":"safe"}'
+        _va34._open = lambda *a, **k: _OkOpen34()
+        _st34, _ = _va34.verify("localday@example.com", 5)
+        _c34 = _sq31.connect(str(_db34))
+        _row34 = _c34.execute("SELECT day, ts FROM usage_log").fetchone()
+        _c34.close()
+        _ok34 = (_st34 == "safe" and _row34 is not None
+                 and _row34[0] == _date34.today().isoformat()
+                 and str(_row34[1]).startswith(_date34.today().isoformat() + " "))
+    finally:
+        _va34.KEYS, _va34.DAILY_LEFT, _va34.INSTANT_LEFT, _va34._open, _va34.used, _va34.DB, _va34.time.sleep = _orig34
+    check("12-24: usage_log 显式写本地 day/ts（不依赖 SQLite UTC 默认值）",
+          _ok34, f"row={_row34} expected={_date34.today().isoformat()}")
+
+    _sh33.rmtree(_td33, ignore_errors=True)
     return 1 if FAILED else 0
 
 

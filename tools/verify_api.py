@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -328,10 +328,26 @@ def verify(email, budget):
             DAILY_LEFT[k] = DAILY_LEFT.get(k, 0) - 1
             try:
                 dom = email.split("@")[-1] if "@" in email else ""
+                now = datetime.now()                 # 本地时间（北京时间）：显式写 ts/day，避免 UTC 跨日
+                ts = now.strftime("%Y-%m-%d %H:%M:%S")
+                day = now.strftime("%Y-%m-%d")
                 _con = sqlite3.connect(DB, timeout=30)
                 try:
-                    _con.execute("INSERT INTO usage_log (email,domain,key_idx,status) VALUES (?,?,?,?)",
-                                 (email, dom, KEYS.index(k) + 1, d.get("status", "unknown")))
+                    _cols = {r[1] for r in _con.execute("PRAGMA table_info(usage_log)")}
+                    _base = (email, dom, KEYS.index(k) + 1, d.get("status", "unknown"))
+                    if "day" in _cols and "ts" in _cols:
+                        _con.execute("INSERT INTO usage_log (email,domain,key_idx,status,day,ts) "
+                                     "VALUES (?,?,?,?,?,?)", _base + (day, ts))
+                    elif "day" in _cols:
+                        _con.execute("INSERT INTO usage_log (email,domain,key_idx,status,day) "
+                                     "VALUES (?,?,?,?,?)", _base + (day,))
+                    elif "ts" in _cols:
+                        _con.execute("INSERT INTO usage_log (email,domain,key_idx,status,ts) "
+                                     "VALUES (?,?,?,?,?)", _base + (ts,))
+                    else:
+                        # 老测试表只有 4 列（email/domain/key_idx/status）
+                        _con.execute("INSERT INTO usage_log (email,domain,key_idx,status) VALUES (?,?,?,?)",
+                                     _base)
                     _con.commit()
                 finally:
                     _con.close()
