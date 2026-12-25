@@ -17,7 +17,7 @@ import sqlite3
 import sys
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -50,6 +50,7 @@ from workbench import shadow_cards            # noqa: E402
 from workbench import shadow_db                 # noqa: E402
 from workbench import shadow_trees              # noqa: E402
 from workbench import shadow_worker             # noqa: E402
+from workbench import task_center               # noqa: E402
 import intel_radar                              # noqa: E402
 from workbench.db import (                      # noqa: E402
     backup_db, feedback_attribution, file_lock, get_conn, migrate_customer_chat,
@@ -71,6 +72,8 @@ SHADOW_ACTIVITY_FILE = OUT_DIR / "_shadow_activity.jsonl"
 ENV_FILE = ROOT / ".env"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_INDEX = STATIC_DIR / "index.html"
+TASK_CENTER_HERMES_ROOT_ENV = "JIANBING_HERMES_ROOT"
+TASK_CENTER_SHANGHAI = timezone(timedelta(hours=8))
 
 SCHEDULE_NOTE = "写操作请避开 07:00 / 08:15 / 13:00 定时任务窗口"
 QUOTA_CACHE_TTL = 60.0
@@ -571,6 +574,195 @@ def _drafts_pending_review_count(con):
             "SELECT COUNT(*) FROM outreach_drafts WHERE COALESCE(status,'')<>'sent'").fetchone()[0])
     except sqlite3.Error:
         return 0
+
+
+# ─────────────────────────── v4.3-H1 只读任务中心 ───────────────────────────
+def _task_center_hermes_root():
+    """服务端固定 Hermes 根目录；支持环境变量覆盖，前端不可传路径。"""
+    raw = str(os.environ.get(TASK_CENTER_HERMES_ROOT_ENV) or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    raw_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    if raw_home:
+        return Path(raw_home).expanduser()
+    local = str(os.environ.get("LOCALAPPDATA") or "").strip()
+    if local:
+        candidate = Path(local) / "hermes"
+        if candidate.exists():
+            return candidate
+    return Path.home() / "AppData" / "Local" / "hermes"
+
+
+def _task_center_now():
+    return datetime.now(TASK_CENTER_SHANGHAI)
+
+
+def _task_center_local_iso(value):
+    """把本地时间字符串/ISO 转成带 +08:00 的 ISO；无法解析返回 None。"""
+    if value is None or value == "":
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TASK_CENTER_SHANGHAI)
+    return dt.astimezone(TASK_CENTER_SHANGHAI).replace(microsecond=0).isoformat()
+
+
+def _task_center_reply_service():
+    """工作台内置服务：回信自动同步（仅内存状态精简投影，不返回原始错误）。"""
+    st = reply_scheduler_status()
+    enabled = bool(st.get("enabled"))
+    running = bool(st.get("running")) or bool(st.get("busy"))
+    last_run_at = _task_center_local_iso(st.get("last_run_at"))
+    last_ok = st.get("last_ok")
+    last_run = None
+    if last_run_at is not None:
+        if last_ok is True:
+            status = business = "completed"
+            summary = "上次同步成功"
+            error_code = None
+        elif last_ok is False:
+            status = business = "failed"
+            summary = "上次同步失败"
+            error_code = "sync_failed"
+        else:
+            status = business = "unknown"
+            summary = "上次执行结果待核实"
+            error_code = None
+        last_run = {
+            "run_id": None,
+            "source": "scheduler",
+            "scheduled_at": None,
+            "started_at": last_run_at,
+            "finished_at": None,
+            "duration_seconds": None,
+            "status": status,
+            "business_status": business,
+            "delivery_outcome": None,
+            "summary": summary,
+            "error_code": error_code,
+        }
+    try:
+        minute = int(st.get("minute")) if st.get("minute") is not None else REPLY_SYNC_MINUTE
+    except Exception:
+        minute = REPLY_SYNC_MINUTE
+    return {
+        "service_id": "reply_auto_sync",
+        "name": "回信自动同步",
+        "owner": "workbench",
+        "kind": "builtin_service",
+        "lifecycle": "随工作台进程启停",
+        "enabled": enabled,
+        "state": "running" if running else ("scheduled" if enabled else "disabled"),
+        "executor": "工作台内置线程",
+        "schedule": "每小时第 %d 分 · 回溯 %d 天" % (minute, REPLY_SYNC_DAYS),
+        "next_run_at": _task_center_local_iso(st.get("next_run_at")),
+        "last_run": last_run,
+        "busy": bool(st.get("busy")),
+        "access": "readonly",
+        "source": "workbench_memory",
+        "warnings": [] if enabled else ["service_disabled"],
+    }
+
+
+def _task_center_shadow_service():
+    """工作台内置服务：影子 Worker（只看内存状态和本地文件存在性，不建库/不查余额）。"""
+    shadow_path = Path(SHADOW_DB)
+    initialized = False
+    try:
+        if shadow_path.is_file():
+            initialized = shadow_path.stat().st_size > 0
+    except OSError:
+        initialized = False
+    stt = shadow_worker.get_worker_state()
+    enabled = bool(stt.get("enabled")) or bool(shadow_worker.shadow_worker_enabled())
+    running = bool(stt.get("running"))
+    busy = bool(stt.get("busy"))
+    warnings = []
+    last_run = None
+    if not initialized:
+        state = "uninitialized"
+        warnings.append("shadow_db_uninitialized")
+    else:
+        state = "running" if (running or busy) else ("disabled" if not enabled else "idle")
+        last_run_at = _task_center_local_iso(stt.get("last_run_at"))
+        has_error = bool(stt.get("last_error"))
+        if last_run_at is None:
+            status = business = "unknown"
+            summary = "暂无运行记录"
+            error_code = None
+        elif has_error:
+            status = business = "failed"
+            summary = "Worker 最近执行失败"
+            error_code = "worker_error"
+        else:
+            status = business = "completed"
+            summary = "Worker 最近运行完成"
+            error_code = None
+        if last_run_at is not None:
+            last_run = {
+                "run_id": None,
+                "source": "worker",
+                "scheduled_at": None,
+                "started_at": last_run_at,
+                "finished_at": None,
+                "duration_seconds": None,
+                "status": status,
+                "business_status": business,
+                "delivery_outcome": None,
+                "summary": summary,
+                "error_code": error_code,
+            }
+    return {
+        "service_id": "shadow_worker",
+        "name": "影子实验室 Worker",
+        "owner": "workbench",
+        "kind": "builtin_service",
+        "lifecycle": "随工作台进程启停",
+        "initialized": initialized,
+        "enabled": enabled,
+        "state": state,
+        "executor": "工作台内置线程",
+        "schedule": "常驻轮询（每 5 秒）",
+        "next_run_at": None,
+        "last_run": last_run,
+        "busy": busy,
+        "access": "readonly",
+        "source": "workbench_memory",
+        "warnings": warnings,
+    }
+
+
+@app.get("/api/tasks")
+def api_tasks():
+    """H1 只读任务中心：6 项尖兵 Hermes 任务 + 2 项工作台内置服务。"""
+    try:
+        data = task_center.list_tasks(
+            hermes_root=_task_center_hermes_root(), project_root=ROOT, now=_task_center_now())
+    except Exception:  # noqa: BLE001
+        raise HTTPException(500, detail="任务中心读取失败")
+    out = dict(data)
+    out["services"] = [_task_center_reply_service(), _task_center_shadow_service()]
+    return out
+
+
+@app.get("/api/tasks/{task_id}/runs")
+def api_task_runs(task_id: str, limit: int = Query(20, ge=1, le=50),
+                  offset: int = Query(0, ge=0)):
+    """H1 只读任务运行历史（最近优先，分页，脱敏）。"""
+    try:
+        return task_center.list_runs(
+            task_id, hermes_root=_task_center_hermes_root(), project_root=ROOT,
+            now=_task_center_now(), limit=limit, offset=offset)
+    except task_center.UnknownTaskError:
+        raise HTTPException(404, detail="未知任务 ID")
+    except ValueError:
+        raise HTTPException(422, detail="分页参数非法：limit 1–50，offset ≥ 0")
 
 
 @app.get("/api/overview")

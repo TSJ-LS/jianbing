@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
@@ -8691,6 +8691,383 @@ def test_shadow_review_fixes_m29():
           html.count("job_queued:") == 1, "count=%d" % html.count("job_queued:"))
 
 
+def test_v43_2a_h1_task_center():
+    print("\n[M-H1-2A] H1 只读任务中心：/api/tasks + /runs + 设置页两栏 + C07/C08 隔离")
+    SH = timezone(timedelta(hours=8))
+
+    def _job(job_id, name, schedule, *, enabled=True, state="scheduled",
+             next_run="2026-12-26T07:00:00+08:00", last_status="ok",
+             last_run="2026-12-25T07:28:36+08:00"):
+        return {
+            "id": job_id, "name": name, "enabled": enabled, "state": state,
+            "schedule": schedule, "next_run_at": next_run,
+            "last_status": last_status, "last_run_at": last_run,
+            "prompt": "PROMPT_SECRET_TEXT", "last_error": "RAW_ERROR_SECRET_TEXT",
+            "command": "COMMAND_SECRET_TEXT",
+        }
+
+    def _base_jobs():
+        return [
+            _job("b23aa7028c58", "外贸日更线索", {"kind": "cron", "expr": "0 7 * * *", "display": "0 7 * * *"}),
+            _job("ac4229ead977", "尖兵开发信草稿", {"kind": "cron", "expr": "15 8 * * 1-5", "display": "15 8 * * 1-5"},
+                 next_run="2026-12-28T08:15:00+08:00", last_run="2026-12-25T08:24:16+08:00"),
+            _job("97c0d3eaa287", "尖兵下午加工蓄水班", {"kind": "cron", "expr": "0 13 * * *", "display": "every day at 1:00pm"},
+                 next_run="2026-12-26T13:00:00+08:00", last_run="2026-12-25T14:22:27+08:00"),
+            _job("c24f01d2e7fe", "尖兵三日复盘报告", {"kind": "cron", "expr": "0 20 * * *", "display": "every day at 8:00pm"},
+                 next_run="2026-12-26T20:00:00+08:00", last_run="2026-12-25T20:00:46+08:00"),
+            _job("9adcdfca5a4c", "外贸每周缺货巡检", {"kind": "cron", "expr": "0 9 * * 1", "display": "every monday 9am"},
+                 next_run="2026-12-28T09:00:00+08:00", last_run="2026-12-21T09:08:01+08:00"),
+            _job("4803197790f2", "Reoon额度采样", {"kind": "interval", "minutes": 60, "display": "every 60m"},
+                 next_run="2026-12-25T22:43:45+08:00", last_run="2026-12-25T20:42:50+08:00"),
+        ]
+
+    def _other_jobs():
+        out = []
+        for i in range(10):
+            out.append({
+                "id": "otherjob%02d" % i,
+                "name": "OTHERPROJECTNAME %d sk-secret-1234567890 secret@example.com" % i,
+                "enabled": True, "state": "scheduled",
+                "schedule": {"kind": "cron", "expr": "0 1 * * *", "display": "0 1 * * *"},
+                "next_run_at": "2026-12-26T01:00:00+08:00", "last_status": "error",
+                "last_run_at": "2026-12-25T01:00:05+08:00",
+                "prompt": "PROMPT_SECRET_TEXT", "last_error": "RAW_ERROR_SECRET_TEXT",
+                "command": "COMMAND_SECRET_TEXT",
+            })
+        return out
+
+    def _write_exec(db_path, rows):
+        con = sqlite3.connect(str(db_path))
+        con.execute("""
+            CREATE TABLE executions (
+              id TEXT, job_id TEXT, source TEXT, process_id TEXT, pid INTEGER,
+              process_started_at INTEGER, status TEXT, claimed_at TEXT,
+              started_at TEXT, finished_at TEXT, error TEXT,
+              handoff_pending INTEGER, handoff_started_at TEXT,
+              delivery_outcome TEXT, scheduled_instant TEXT, progress_at TEXT)""")
+        for r in rows:
+            con.execute(
+                "INSERT INTO executions (id,job_id,source,status,scheduled_instant,"
+                "started_at,finished_at,delivery_outcome,error) VALUES (?,?,?,?,?,?,?,?,?)",
+                (r["id"], r["job_id"], r.get("source", "builtin"), r.get("status", "completed"),
+                 r.get("scheduled_instant"), r.get("started_at"), r.get("finished_at"),
+                 r.get("delivery_outcome"), r.get("error")))
+        con.commit()
+        con.close()
+
+    def _make_root(base, *, duplicate=True, with_history=True):
+        hermes = base / "hermes"
+        project = base / "project"
+        (hermes / "cron" / "output" / "c24f01d2e7fe").mkdir(parents=True, exist_ok=True)
+        (project / "02-线索").mkdir(parents=True, exist_ok=True)
+        (project / "04-报告").mkdir(parents=True, exist_ok=True)
+        (hermes / "config.yaml").write_text("timezone: Asia/Shanghai\n", encoding="utf-8")
+        (hermes / "cron" / "ticker_last_success").write_text(
+            str(datetime.now().timestamp() - 5), encoding="utf-8")
+        jobs = _base_jobs()
+        if duplicate:
+            dup = _job("b23aa7028c58", "DUP_SECRET_NAME", {"kind": "cron", "expr": "0 0 * * *"},
+                       enabled=False, state="paused")
+            jobs.append(dup)
+        jobs.extend(_other_jobs())
+        (hermes / "cron" / "jobs.json").write_text(
+            json.dumps({"jobs": jobs, "updated_at": "2026-12-25T21:43:25+08:00"}, ensure_ascii=False),
+            encoding="utf-8")
+        if with_history:
+            _write_exec(hermes / "cron" / "executions.db", [
+                {"id": "run-b23", "job_id": "b23aa7028c58", "status": "completed",
+                 "scheduled_instant": "2026-12-24T23:00:00+00:00",
+                 "started_at": "2026-12-25T07:00:06.420705+08:00",
+                 "finished_at": "2026-12-25T07:28:36.309422+08:00", "delivery_outcome": "delivered"},
+                {"id": "run-b23-nostart", "job_id": "b23aa7028c58", "status": "completed",
+                 "scheduled_instant": "2026-12-23T23:00:00+00:00", "started_at": None,
+                 "finished_at": "2026-12-24T07:05:00+08:00", "delivery_outcome": "suppressed"},
+                {"id": "run-c24f-skip", "job_id": "c24f01d2e7fe", "status": "completed",
+                 "scheduled_instant": "2026-12-25T12:00:00+00:00",
+                 "started_at": "2026-12-25T20:00:45+08:00",
+                 "finished_at": "2026-12-25T20:00:46+08:00", "delivery_outcome": "suppressed"},
+                {"id": "run-c24f-orphan", "job_id": "c24f01d2e7fe", "status": "completed",
+                 "scheduled_instant": "2026-12-24T12:00:00+00:00",
+                 "started_at": "2026-12-24T20:00:06+08:00",
+                 "finished_at": "2026-12-24T20:00:07+08:00", "delivery_outcome": "suppressed"},
+                {"id": "run-c24f-done", "job_id": "c24f01d2e7fe", "status": "completed",
+                 "scheduled_instant": "2026-12-23T12:00:00+00:00",
+                 "started_at": "2026-12-23T20:00:58+08:00",
+                 "finished_at": "2026-12-23T20:01:00+08:00", "delivery_outcome": "delivered"},
+                {"id": "run-stock", "job_id": "9adcdfca5a4c", "status": "completed",
+                 "scheduled_instant": "2026-12-21T01:00:00+00:00",
+                 "started_at": "2026-12-21T09:00:54+08:00",
+                 "finished_at": "2026-12-21T09:08:01+08:00", "delivery_outcome": "delivered"},
+                {"id": "run-reoon", "job_id": "4803197790f2", "status": "completed",
+                 "scheduled_instant": "2026-12-25T12:41:50+00:00",
+                 "started_at": "2026-12-25T20:42:45+08:00",
+                 "finished_at": "2026-12-25T20:42:50+08:00", "delivery_outcome": "suppressed"},
+                {"id": "run-fail", "job_id": "97c0d3eaa287", "status": "failed",
+                 "scheduled_instant": "2026-12-25T05:00:00+00:00",
+                 "started_at": "2026-12-25T13:00:00+08:00",
+                 "finished_at": "2026-12-25T13:00:03+08:00", "delivery_outcome": "failed",
+                 "error": "RuntimeError: sk-secret-1234567890 secret@example.com SECRET_RAW_ERROR"},
+            ])
+        (hermes / "cron" / "output" / "c24f01d2e7fe" / "2026-12-25_20-00-46.md").write_text(
+            "距上次报告 1 天，未满 3 天，本次跳过。PROMPT_SECRET_TEXT", encoding="utf-8")
+        (project / "04-报告" / "报告-2026-12-23-近3天.md").write_text(
+            "复盘正文 secret@example.com SECRET_RAW_ERROR", encoding="utf-8")
+        marker_ts = datetime(2026, 12, 20, 20, 0, tzinfo=SH).timestamp()
+        (project / "04-报告" / ".last_report").write_text(str(int(marker_ts)), encoding="utf-8")
+        con = sqlite3.connect(str(project / "02-线索" / "leads.db"))
+        con.execute("CREATE TABLE stock_runs (id INTEGER PRIMARY KEY, run_on TEXT, stores_ok INTEGER, stores_err INTEGER, items INTEGER, flips INTEGER, errors TEXT)")
+        con.execute("INSERT INTO stock_runs (run_on,stores_ok,stores_err,items,flips,errors) VALUES ('2026-12-21',3,2,134,0,?)",
+                    ("Robot Italy 429 secret@example.com",))
+        con.commit(); con.close()
+        (project / "02-线索" / "balance_log.csv").write_text(
+            "ts,daily_key1,instant_key1,daily_key2,instant_key2,daily_key3,instant_key3\n"
+            "2026-12-25 20:42,0,2,NA,95,20,100\n", encoding="utf-8")
+        return hermes, project
+
+    def _snap(base):
+        out = {}
+        for pth in sorted(Path(base).rglob("*")):
+            if pth.is_file():
+                out[str(pth.relative_to(base))] = (pth.stat().st_mtime_ns, pth.stat().st_size, pth.read_bytes())
+        return out
+
+    with tempfile.TemporaryDirectory(prefix="wb_h1_2a_") as tmp_s:
+        tmp = Path(tmp_s)
+        hermes, project = _make_root(tmp)
+        shadow_path = project / "02-线索" / "shadow_leads.db"
+        jobs_initial = (hermes / "cron" / "jobs.json").read_bytes()
+        env_patch = {"JIANBING_HERMES_ROOT": str(hermes), "JIANBING_SHADOW_WORKER": "0",
+                     "JIANBING_REPLY_AUTO_SYNC": "0"}
+        forbidden = AssertionError("H1 只读路径不得触发外部/写操作")
+
+        def _no(*a, **k):
+            raise forbidden
+
+        with patch.dict(os.environ, env_patch), \
+                patch.object(wbapp, "ROOT", project), \
+                patch.object(wbapp, "SHADOW_DB", shadow_path), \
+                patch.object(wbapp, "_get_quota", side_effect=_no), \
+                patch.object(wbapp, "_ensure_shadow_db", side_effect=_no), \
+                patch.object(wbapp.shadow_worker, "status_payload", side_effect=_no), \
+                patch.object(wbapp.shadow_worker, "enqueue_job", side_effect=_no), \
+                patch.object(wbapp.shadow_db, "init_shadow_db", side_effect=_no), \
+                patch.object(wbapp.reply_sync_cron, "run_once", side_effect=_no), \
+                patch.object(llm_client, "chat_json", side_effect=_no), \
+                patch("subprocess.Popen", side_effect=_no), \
+                patch("subprocess.run", side_effect=_no), \
+                patch("urllib.request.urlopen", side_effect=_no), \
+                TestClient(wbapp.app) as client:
+            r = client.get("/api/tasks", params={"hermes_root": "/etc/passwd"})
+            check("H1-01 GET /api/tasks 200（服务端路径，忽略前端路径参数）", r.status_code == 200, r.text[:160])
+            data = r.json()
+            items = data.get("items") or []
+            items_by = {x.get("task_id"): x for x in items}
+            check("H1-01 items 仅含 6 项尖兵 Hermes 任务且顺序/属主/只读正确",
+                  [x.get("task_id") for x in items] == ["b23aa7028c58", "ac4229ead977", "97c0d3eaa287",
+                                                       "c24f01d2e7fe", "9adcdfca5a4c", "4803197790f2"]
+                  and len(items) == 6 and all(x.get("owner") == "hermes" and x.get("access") == "readonly" for x in items),
+                  str([x.get("task_id") for x in items]))
+            check("H1-01 services 单列 2 项内置服务（回信同步 + 影子 Worker）",
+                  [x.get("service_id") for x in (data.get("services") or [])] == ["reply_auto_sync", "shadow_worker"]
+                  and len(data.get("services") or []) == 2)
+            svc_by = {x.get("service_id"): x for x in (data.get("services") or [])}
+            reply_svc = svc_by.get("reply_auto_sync") or {}
+            shadow_svc = svc_by.get("shadow_worker") or {}
+            check("H1-01/04 未初始化影子库显示未初始化且零建库",
+                  shadow_svc.get("initialized") is False and shadow_svc.get("state") == "uninitialized"
+                  and "shadow_db_uninitialized" in (shadow_svc.get("warnings") or [])
+                  and not shadow_path.exists(), str(shadow_svc))
+            check("H1-01 回信服务精简投影 / 计划含 35 分与 30 天",
+                  "每小时第 35 分" in (reply_svc.get("schedule") or "") and "30 天" in (reply_svc.get("schedule") or "")
+                  and reply_svc.get("lifecycle") == "随工作台进程启停"
+                  and "last_error" not in json.dumps(reply_svc, ensure_ascii=False))
+            dumped = json.dumps(data, ensure_ascii=False)
+            check("H1-01 其他项目任务/伪造密钥/原始错误均不可见",
+                  all(x not in dumped for x in ("otherjob", "OTHERPROJECTNAME", "145a088aebec",
+                                                "sk-secret-1234567890", "secret@example.com",
+                                                "SECRET_RAW_ERROR", "PROMPT_SECRET_TEXT", "DUP_SECRET_NAME", "prompt"))
+                  and '"last_error"' not in dumped and "COMMAND_SECRET_TEXT" not in dumped)
+            check("H1-02/04 观测时间/来源时间带 +08:00，freshness 与来源冲突告警正确",
+                  str(data.get("observed_at") or "").endswith("+08:00")
+                  and str(data.get("source_updated_at") or "").endswith("+08:00")
+                  and data.get("freshness") == "fresh"
+                  and "source_conflict" in (data.get("warnings") or []))
+            b23 = items_by.get("b23aa7028c58") or {}
+            lr = b23.get("last_run") or {}
+            check("H1-02 前一日 23:00 UTC 转为上海 07:00，时长按秒可算",
+                  lr.get("scheduled_at") == "2026-12-25T07:00:00+08:00"
+                  and lr.get("started_at") == "2026-12-25T07:00:06+08:00"
+                  and lr.get("finished_at") == "2026-12-25T07:28:36+08:00"
+                  and abs(float(lr.get("duration_seconds") or 0) - 1709.889) < 0.01,
+                  str(lr))
+            check("H1-01/02 周末/跨日：全部 6 项仍列出，08:15 任务的 next_run 为周一",
+                  len(items) == 6 and (items_by.get("ac4229ead977") or {}).get("next_run_at") == "2026-12-28T08:15:00+08:00")
+            check("C08 原调度保持：07:00 / 08:15 / 13:00 与内置回信同步均不变",
+                  (items_by.get("b23aa7028c58", {}).get("schedule") or {}).get("expr") == "0 7 * * *"
+                  and (items_by.get("ac4229ead977", {}).get("schedule") or {}).get("expr") == "15 8 * * 1-5"
+                  and (items_by.get("97c0d3eaa287", {}).get("schedule") or {}).get("expr") == "0 13 * * *"
+                  and "每小时第 35 分" in (reply_svc.get("schedule") or ""))
+
+            # 运行历史 / 分页 / 三层状态 / 业务状态
+            rb = client.get("/api/tasks/b23aa7028c58/runs", params={"limit": 20, "offset": 0})
+            check("H1-02 GET /runs 200 且最近优先", rb.status_code == 200 and
+                  [x.get("run_id") for x in rb.json().get("items", [])] == ["run-b23", "run-b23-nostart"], rb.text[:160])
+            b_items = {x.get("run_id"): x for x in rb.json().get("items", [])}
+            check("H1-02 缺开始时间不编造：started_at/duration_seconds 为 null",
+                  b_items.get("run-b23-nostart", {}).get("started_at") is None
+                  and b_items.get("run-b23-nostart", {}).get("duration_seconds") is None)
+            p1 = client.get("/api/tasks/b23aa7028c58/runs", params={"limit": 1, "offset": 0}).json()
+            p2 = client.get("/api/tasks/b23aa7028c58/runs", params={"limit": 1, "offset": 1}).json()
+            check("H1-02 历史分页: limit/offset/has_more", len(p1.get("items", [])) == 1 and p1.get("has_more") is True
+                  and [x.get("run_id") for x in p2.get("items", [])] == ["run-b23-nostart"] and p2.get("has_more") is False)
+            rc = client.get("/api/tasks/c24f01d2e7fe/runs", params={"limit": 20}).json()
+            cby = {x.get("run_id"): x for x in rc.get("items", [])}
+            skip_run = cby.get("run-c24f-skip") or {}
+            orphan = cby.get("run-c24f-orphan") or {}
+            done = cby.get("run-c24f-done") or {}
+            check("H1-03 三层分列：调度 completed / 业务 skipped / 通知 suppressed",
+                  skip_run.get("status") == "completed" and skip_run.get("business_status") == "skipped"
+                  and skip_run.get("delivery_outcome") == "suppressed" and "跳过" in (skip_run.get("summary") or ""),
+                  str(skip_run))
+            check("H1-03 报告标记孤立、报告完成、巡检部分完成、采样 NA、执行失败/未知可区分",
+                  orphan.get("business_status") == "unknown" and orphan.get("error_code") == "report_marker_orphan"
+                  and done.get("business_status") == "completed"
+                  and (client.get("/api/tasks/9adcdfca5a4c/runs").json().get("items") or [{}])[0].get("business_status") == "partial"
+                  and "成功 3" in ((client.get("/api/tasks/9adcdfca5a4c/runs").json().get("items") or [{}])[0].get("summary") or "")
+                  and "失败 2" in ((client.get("/api/tasks/9adcdfca5a4c/runs").json().get("items") or [{}])[0].get("summary") or "")
+                  and (client.get("/api/tasks/4803197790f2/runs").json().get("items") or [{}])[0].get("business_status") == "partial"
+                  and "NA" in ((client.get("/api/tasks/4803197790f2/runs").json().get("items") or [{}])[0].get("summary") or "")
+                  and (client.get("/api/tasks/97c0d3eaa287/runs").json().get("items") or [{}])[0].get("business_status") == "failed")
+            all_runs_dump = json.dumps([rb.json(), rc, client.get("/api/tasks/9adcdfca5a4c/runs").json(),
+                                        client.get("/api/tasks/4803197790f2/runs").json(),
+                                        client.get("/api/tasks/97c0d3eaa287/runs").json()], ensure_ascii=False)
+            check("H1-03/05 runs 响应脱敏：无邮箱/密钥/原始错误/命令/prompt/他项目",
+                  all(x not in all_runs_dump for x in ("secret@example.com", "sk-secret-1234567890",
+                                                       "SECRET_RAW_ERROR", "Robot Italy", "PROMPT_SECRET_TEXT",
+                                                       "COMMAND_SECRET_TEXT", "otherjob", "OTHERPROJECTNAME"))
+                  and '"prompt"' not in all_runs_dump.lower())
+
+            # 404 / 422
+            check("H1-01 未知任务 ID 返回 404", client.get("/api/tasks/145a088aebec/runs").status_code == 404
+                  and client.get("/api/tasks/otherjob00/runs").status_code == 404)
+            bad_codes = [client.get("/api/tasks/b23aa7028c58/runs", params=p).status_code
+                         for p in ({"limit": 0}, {"limit": 51}, {"limit": "abc"}, {"offset": -1}, {"offset": "abc"})]
+            check("H1-01 分页越界/非法返回 422", bad_codes == [422, 422, 422, 422, 422], str(bad_codes))
+
+            # 路由只读方法
+            task_methods = {r.path: tuple(sorted(r.methods - {"HEAD", "OPTIONS"}))
+                            for r in wbapp.app.routes if getattr(r, "methods", None)
+                            and r.path in ("/api/tasks", "/api/tasks/{task_id}/runs")}
+            check("H1/C07 任务中心两条路由仅 GET（无启动/暂停/重跑/修改调度入口）",
+                  task_methods == {"/api/tasks": ("GET",), "/api/tasks/{task_id}/runs": ("GET",)}, str(task_methods))
+
+            # 历史库缺失 / 降级
+            nohist = tmp / "hermes_nohist"
+            (nohist / "cron").mkdir(parents=True)
+            (nohist / "config.yaml").write_text("timezone: Asia/Shanghai\n", encoding="utf-8")
+            (nohist / "cron" / "ticker_last_success").write_text(str(datetime.now().timestamp() - 5), encoding="utf-8")
+            (nohist / "cron" / "jobs.json").write_text(
+                json.dumps({"jobs": _base_jobs(), "updated_at": "2026-12-25T21:43:25+08:00"}, ensure_ascii=False),
+                encoding="utf-8")
+            with patch.dict(os.environ, {"JIANBING_HERMES_ROOT": str(nohist)}):
+                rn = client.get("/api/tasks")
+                rj = rn.json() if rn.status_code == 200 else {}
+                lrr = (rj.get("items") or [{}])[0].get("last_run") or {}
+                nr = client.get("/api/tasks/b23aa7028c58/runs")
+                check("H1-04/C07 历史库缺失：注册表仍展示 + history_unavailable + registry 最近状态不作开始时间",
+                      rn.status_code == 200 and len(rj.get("items") or []) == 6
+                      and "history_unavailable" in (rj.get("warnings") or [])
+                      and lrr.get("source") == "registry" and lrr.get("started_at") is None
+                      and lrr.get("duration_seconds") is None
+                      and nr.status_code == 200 and nr.json().get("items") == []
+                      and "history_unavailable" in (nr.json().get("warnings") or [])
+                      and nr.json().get("freshness") == "unknown", str(rj.get("warnings")))
+
+            # 连续刷新零副作用（文件快照 / 无影子库 / 无外部调用）
+            refresh_before = _snap(tmp)
+            snaps = []
+            for _ in range(3):
+                rt = client.get("/api/tasks")
+                rr = client.get("/api/tasks/b23aa7028c58/runs")
+                snaps.append((rt.status_code, rr.status_code))
+            after = _snap(tmp)
+            check("H1-05/C08 连续刷新零写库、零外部余额/模型/邮件/调度调用、不建影子库",
+                  snaps == [(200, 200)] * 3 and refresh_before == after and not shadow_path.exists(),
+                  "changed=%s" % [k for k in set(refresh_before) | set(after) if refresh_before.get(k) != after.get(k)])
+
+            # 已存在影子库（只 stat，不打开/不建表）与未初始化区分
+            shadow_path.write_bytes(b"placeholder-not-opened")
+            rt2 = client.get("/api/tasks")
+            svc2 = {x.get("service_id"): x for x in rt2.json().get("services", [])}.get("shadow_worker") or {}
+            check("H1-04 已有影子库显示 initialized=true 且不触发任何写库/外部调用",
+                  rt2.status_code == 200 and svc2.get("initialized") is True
+                  and svc2.get("state") in ("disabled", "idle", "running")
+                  and shadow_path.read_bytes() == b"placeholder-not-opened", str(svc2))
+
+            # C07/C08 隔离：无自动补跑、同时间槽只有一个属主、文件未被改写
+            check("C07/C08 无自动补跑/无新写入：jobs.json/调度快照保持原字节",
+                  (hermes / "cron" / "jobs.json").read_bytes() == jobs_initial)
+            check("C08 同一任务重复登记只有一个属主（6 项、无重复 ID）",
+                  len(items) == 6 and len({x.get("task_id") for x in items}) == 6
+                  and "DUP_SECRET_NAME" not in dumped)
+
+    # 前端静态与动态渲染约定（设置页两栏、行字段/展开历史/分页/无调度操作）
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("H1 前端：设置页任务中心读只读区块 + 6 项/2 项两栏 + 随工作台进程启停提示",
+          all(x in html for x in ('id="task-center-panel"', 'id="task-center-refresh"',
+                                  'id="tasks-prod-list"', 'id="tasks-services-list"',
+                                  "Hermes 生产任务（6 项）", "工作台内置服务（2 项）",
+                                  "随本工作台进程启停", "仅查看与刷新", "任务中心（只读）")))
+    js_start = html.index("8b. 只读任务中心")
+    js_end = html.index("async function loadSettingsTab", js_start)
+    task_js = html[js_start:js_end]
+    check("H1 前端：任务中心只调用 /api/tasks 与 /runs，不调用会建库/查余额的旧接口",
+          "/api/tasks" in task_js and "/api/tasks/" in task_js
+          and "/api/overview" not in task_js and "/api/shadow/status" not in task_js
+          and "/api/shadow/autopilot" not in task_js and "/api/shadow/verify-surplus" not in task_js
+          and "hermes_root" not in task_js and "project_root" not in task_js)
+    check("H1 前端：行字段齐全（任务名/执行器/计划/最近执行区间/调度/业务/通知/下次）+ 可读耗时 + 缺开始不编造",
+          all(x in task_js for x in ("任务名", "执行器", "计划", "最近执行区间", "调度状态",
+                                     "业务结果", "通知结果", "下次执行", "taskFmtDuration",
+                                     "开始时间未知", "耗时待核实", "暂无执行记录")))
+    check("H1 前端：三层状态独立映射 + 业务 completed/skipped/partial/failed/unknown + 告警/降级提示",
+          all(x in html for x in ("TASK_STATE_ZH", "TASK_BIZ_ZH", "TASK_DELIVERY_ZH", "TASK_WARN_ZH",
+                                  "completed: '完成'", "skipped: '跳过'", "partial: '部分完成'",
+                                  "failed: '失败'", "unknown: '待核实'", "taskWarnBadges",
+                                  'id="task-center-warnings"')))
+    check("H1 前端：展开历史/分页加载/手动刷新，且无启动/暂停/重跑/修改调度按钮",
+          all(x in task_js for x in ("data-task-expand", "data-task-more", "loadTaskRuns",
+                                     "展开历史", "加载更多", "没有更多记录"))
+          and not any(x in task_js for x in ("data-task-action", "task-center-start",
+                                              "task-center-stop", "task-center-rerun",
+                                              "task-center-pause", "startTask", "stopTask", "rerunTask")))
+    # 静态控件计数保持 55（核对基线.py 的 API 77 属跨版本旧值，任务中心新增 2 条路由应增量到 79）
+    class _StaticControls(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.n = 0
+            self.ids = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("input", "select", "textarea"):
+                self.n += 1
+                self.ids.append(dict(attrs).get("id", ""))
+
+    sc = _StaticControls()
+    sc.feed(html)
+    task_panel_html = html.split('id="task-center-panel"', 1)[1].split("</section>", 1)[0]
+    check("H1 前端：未新增静态 input/select/textarea（保持 55 基线，任务中心零静态控件）",
+          sc.n == 55 and len(sc.ids) == len(set(sc.ids)) == 55
+          and not any(t in task_panel_html for t in ("<input", "<select", "<textarea")))
+    check("H1 前端：任务中心 API 与新增路由增量（/api/tasks + /api/tasks/{task_id}/runs，合计 79）",
+          sum(1 for r in wbapp.app.routes if getattr(r, "methods", None) and any(
+              str(m).upper() == "GET" for m in (r.methods or set())) and r.path in (
+              "/api/tasks", "/api/tasks/{task_id}/runs")) == 2
+          and len([r for r in wbapp.app.routes if getattr(r, "methods", None)
+                   and any(str(m) in ("GET", "POST", "PUT", "PATCH", "DELETE") for m in (r.methods or set()))
+                   and r.path.startswith("/api")]) >= 79)
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -8777,6 +9154,7 @@ def test_static_page_and_api_alignment():
     routes = {(tuple(sorted(r.methods - {"HEAD", "OPTIONS"})), r.path)
               for r in wbapp.app.routes if getattr(r, "methods", None) and r.path.startswith("/api")}
     expected = [("GET", "/api/overview"), ("GET", "/api/activity"), ("GET", "/api/preview-card"),
+                ("GET", "/api/tasks"), ("GET", "/api/tasks/{task_id}/runs"),
                 ("GET", "/api/tree-and-sources"), ("GET", "/api/candidates"),
                 ("GET", "/api/candidates/{candidate_id}"), ("PATCH", "/api/candidates/{candidate_id}"),
                 ("GET", "/api/drafts"), ("PUT", "/api/drafts/{draft_id}"),
@@ -8796,7 +9174,8 @@ def test_static_page_and_api_alignment():
                 ("POST", "/api/followups/{followup_id}/skip")]
     missing = [x for x in expected if (tuple(sorted([x[0]])), x[1]) not in routes]
     check("API 对齐: app.py 提供前端用到的全部 %d 条路由" % len(expected), not missing, str(missing))
-    needles = ["/api/overview", "/api/activity", "/api/preview-card", "/api/tree-and-sources",
+    needles = ["/api/overview", "/api/activity", "/api/preview-card", "/api/tasks", "/api/tasks/",
+               "/api/tree-and-sources",
                "/api/tree-graph", "/api/followups/eligible", "/api/followups/generate",
                "/api/candidates", "/api/candidates/' + id", "/api/drafts", "/api/drafts?date=",
                "/api/replies/sync", "/api/replies?status=pending&limit=200", "/api/drafts/' + d.id + '/qa'",
@@ -10185,7 +10564,7 @@ def main():
                test_shadow_autopilot_chain_and_prune,
                test_shadow_review_fixes_m29,
                test_overview_lazy_fold_report_quota,
-               test_v43_s1_acceptance, test_static_page_and_api_alignment, test_launcher_m4):
+               test_v43_s1_acceptance, test_v43_2a_h1_task_center, test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

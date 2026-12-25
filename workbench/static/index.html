@@ -833,6 +833,24 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
 .setting button{flex-shrink:0}
 .setting details{margin:18px 0;border-top:1px solid var(--border-default);padding-top:15px}
 .setting summary{cursor:pointer;color:var(--text-secondary);font-size:13px}
+/* v4.3-H1 任务中心（只读） */
+.task-center-panel{max-width:1100px}
+.task-center-cols{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:18px;margin-top:14px}
+.task-center-list{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.task-row{border:1px solid var(--border-default);border-radius:10px;background:var(--bg-surface);padding:10px 12px}
+.task-row-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 12px}
+.task-field{min-width:0}
+.task-field .muted{display:block;font-size:11px;margin-bottom:2px}
+.task-field .val{font-size:12.5px;overflow-wrap:anywhere;line-height:1.55}
+.task-row-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap}
+.task-run{display:grid;grid-template-columns:120px minmax(0,1fr) auto;gap:8px;align-items:start;padding:7px 0;border-top:1px solid var(--border-default);font-size:12px}
+.task-run:first-child{border-top:0}
+.task-run-time{font-size:11.5px;color:var(--text-secondary);overflow-wrap:anywhere}
+.task-run-summary{font-size:12px;overflow-wrap:anywhere}
+.task-runs{margin-top:8px;border-top:1px dashed var(--border-default);padding-top:6px}
+.task-warnings{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap}
+.task-center-meta{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;align-items:center}
+@media(max-width:980px){.task-center-cols{grid-template-columns:1fr}.task-row-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .header-page-action{display:inline-flex;align-items:center;gap:8px;flex:none}
 .report-cards{display:flex;flex-direction:column;gap:14px}
 /* 点阵画布：主库浅实线点阵 / 影子库虚线圆角边界（装饰层，不阻挡点击） */
@@ -1576,7 +1594,30 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
         <div class="keyval"><span>影子抽验时段</span><strong>15:00 – 23:30</strong></div>
         <div class="keyval"><span>真实邮件与生产库</span><strong>未连接（只读）</strong></div>
       </details>
-      <div class="keyval"><div class="stack"><strong>影子实验室</strong><small>运行设置 / Autopilot / 手动抽验</small></div><button class="btn" id="btn-settings-shadow" type="button">前往影子实验室</button></div>
+      <div class="keyval"><div class="stack"><strong>影子实验室</strong><small>运行设置 / Autopilot</small></div><button class="btn" id="btn-settings-shadow" type="button">前往影子实验室</button></div>
+    </section>
+    <section class="panel setting task-center-panel" id="task-center-panel">
+      <div class="between">
+        <div class="stack">
+          <h2>任务中心（只读）</h2>
+          <small class="muted">仅查看与刷新，不启动、不暂停、不重跑、不修改调度</small>
+        </div>
+        <button class="btn" id="task-center-refresh" type="button">刷新</button>
+      </div>
+      <div class="task-center-meta" id="task-center-meta"><span class="muted">加载中…</span></div>
+      <div class="task-warnings hidden" id="task-center-warnings"></div>
+      <div class="task-center-cols">
+        <div class="stack">
+          <h3>Hermes 生产任务（6 项）</h3>
+          <small class="muted">调度与执行记录来自本机 Hermes cron（只读快照）；通知结果仅表示 Hermes 通知投递，不代表开发信已发送</small>
+          <div class="task-center-list" id="tasks-prod-list"><div class="empty">加载中…</div></div>
+        </div>
+        <div class="stack">
+          <h3>工作台内置服务（2 项）</h3>
+          <small class="muted">内置服务随本工作台进程启停；关闭或重启工作台不会改动 Hermes 计划</small>
+          <div class="task-center-list" id="tasks-services-list"><div class="empty">加载中…</div></div>
+        </div>
+      </div>
     </section>
   </section>
 </main>
@@ -1920,7 +1961,8 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     shadow: { status: null, jobs: [], forest: null, batches: [], signals: [], cards: [],
               activity: [], expanded: {}, timer: null, selectedNodeId: null,
               graphView: { k: 1, tx: 0, ty: 0 }, drag: null, dragMoved: false,
-              nodePositions: {}, layout: null, autopilot: null, maxDepth: 4, showNodeIndex: false }
+              nodePositions: {}, layout: null, autopilot: null, maxDepth: 4, showNodeIndex: false },
+    tasks: { data: null, loading: false, seq: 0, expanded: {}, runs: {}, loadingRuns: {} }
   };
 
   function toast(msg, kind) {
@@ -6470,6 +6512,229 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     }
   }
 
+  // ═════════════════════════ 8b. 只读任务中心（H1） ═════════════════════════
+  const TASK_STATE_ZH = { scheduled: '已排程', paused: '已暂停', running: '执行中', disabled: '已停用', unknown: '待核实', uninitialized: '未初始化', idle: '空闲' };
+  const TASK_BIZ_ZH = { completed: '完成', skipped: '跳过', partial: '部分完成', failed: '失败', unknown: '待核实' };
+  const TASK_DELIVERY_ZH = { delivered: '已通知', suppressed: '已抑制', failed: '通知失败', pending: '待通知', not_requested: '无需通知', unknown: '待核实' };
+  const TASK_FRESH_ZH = { fresh: '新鲜', stale: '过期', unknown: '未知' };
+  const TASK_WARN_ZH = {
+    registry_unavailable: '注册表不可用', registry_snapshot_used: '使用上次成功快照',
+    history_unavailable: '执行历史不可用', heartbeat_stale: '调度心跳过旧',
+    heartbeat_unavailable: '调度心跳缺失', source_conflict: '任务来源冲突（已保留一个属主）',
+    run_overlap: '与关联任务执行区间重叠（仅提示）', shadow_db_uninitialized: '影子库未初始化（不建库）',
+    service_disabled: '服务未启用', sync_failed: '上次回信同步失败', worker_error: 'Worker 最近运行失败',
+    rate_limited: '执行被限流', timeout: '执行超时', execution_error: '执行异常',
+    interrupted: '执行被中断', report_marker_orphan: '报告标记孤立（缺对应报告）',
+    evidence_missing: '业务证据缺失', insufficient_balance: '余额不足', auth_error: '鉴权失败',
+    bad_request: '外部返回 400'
+  };
+
+  function taskFmtTime(iso) {
+    if (!iso) return '—';
+    const s = String(iso);
+    const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
+    return m ? (m[1] + ' ' + m[2]) : s;
+  }
+
+  function taskFmtDuration(sec) {
+    if (sec == null || sec === '' || Number.isNaN(Number(sec)) || Number(sec) < 0) return '—';
+    const total = Math.round(Number(sec));
+    const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+    if (h > 0) return h + '小时' + (m ? m + '分' : '') + (s ? s + '秒' : '');
+    if (m > 0) return m + '分' + (s ? s + '秒' : '');
+    return s + '秒';
+  }
+
+  function taskInterval(run) {
+    if (!run) return '暂无执行记录';
+    const started = run.started_at ? taskFmtTime(run.started_at) : '开始时间未知';
+    let ended = '结束时间未知';
+    if (run.finished_at) ended = taskFmtTime(run.finished_at);
+    else if (run.status === 'running') ended = '运行中';
+    const dur = (run.started_at && run.duration_seconds != null) ? ('耗时 ' + taskFmtDuration(run.duration_seconds)) : '耗时待核实';
+    return started + ' → ' + ended + ' · ' + dur;
+  }
+
+  function taskBadge(text, kind) { return '<span class="badge ' + kind + '">' + esc(text) + '</span>'; }
+  function taskStateKind(state) {
+    if (state === 'scheduled') return 'info';
+    if (state === 'running') return 'ok';
+    if (state === 'paused' || state === 'uninitialized') return 'warn';
+    return 'muted';
+  }
+  function taskBizKind(status) {
+    if (status === 'completed') return 'ok';
+    if (status === 'partial') return 'warn';
+    if (status === 'failed') return 'err';
+    if (status === 'skipped') return 'info';
+    return 'muted';
+  }
+  function taskDeliveryText(v) {
+    if (!v) return '—';
+    return TASK_DELIVERY_ZH[v] || v;
+  }
+  function taskWarnBadges(codes) {
+    const uniq = [];
+    (codes || []).forEach(c => { if (c && uniq.indexOf(c) < 0) uniq.push(c); });
+    if (!uniq.length) return '';
+    return uniq.map(c => '<span class="badge warn" title="' + esc(c) + '">' + esc(TASK_WARN_ZH[c] || c) + '</span>').join('');
+  }
+  function taskField(label, html) {
+    return '<div class="task-field"><span class="muted">' + esc(label) + '</span><div class="val">' + html + '</div></div>';
+  }
+
+  function taskRunHtml(r) {
+    const biz = r.business_status || 'unknown';
+    const delivery = taskDeliveryText(r.delivery_outcome);
+    const err = r.error_code ? ' · 异常码 ' + esc(r.error_code) : '';
+    return '<div class="task-run">' +
+      '<div class="task-run-time">' + (r.started_at ? esc(taskFmtTime(r.started_at)) : '开始未知') +
+      '<br>' + esc(r.source || 'unknown') + ' · ' + esc(r.status || 'unknown') + '</div>' +
+      '<div class="task-run-summary">' + esc(taskInterval(r)) + '<br>' + esc(r.summary || '待核实') + err + '</div>' +
+      '<div>' + taskBadge(TASK_BIZ_ZH[biz] || biz, taskBizKind(biz)) +
+      '<br><span class="muted">通知 ' + esc(delivery) + '</span></div>' +
+      '</div>';
+  }
+
+  function taskRunsHtml(taskId) {
+    if (!state.tasks.expanded[taskId]) return '';
+    const rs = state.tasks.runs[taskId];
+    if (!rs) return '<div class="task-runs"><div class="muted">历史运行记录加载中…</div></div>';
+    if (rs.error) return '<div class="task-runs"><div class="muted">历史加载失败：' + esc(rs.error) + '</div></div>';
+    const items = rs.items || [];
+    const body = items.length ? items.map(taskRunHtml).join('') : '<div class="empty">暂无历史运行记录</div>';
+    const more = rs.has_more
+      ? '<div style="margin-top:6px"><button class="btn ghost sm" type="button" data-task-more="' + esc(taskId) + '">加载更多</button></div>'
+      : (items.length ? '<div class="muted" style="margin-top:6px">没有更多记录</div>' : '');
+    const warn = taskWarnBadges(rs.warnings || []);
+    return '<div class="task-runs">' + (warn ? '<div class="task-warnings">' + warn + '</div>' : '') + body + more + '</div>';
+  }
+
+  function taskRowHtml(item, isService) {
+    const lr = item.last_run || null;
+    const biz = (lr && lr.business_status) || 'unknown';
+    const stateCode = item.state || 'unknown';
+    const stateLabel = TASK_STATE_ZH[stateCode] || stateCode;
+    const schedule = (item.schedule && (item.schedule.display || item.schedule.expr)) || item.schedule || '—';
+    const id = isService ? (item.service_id || '') : (item.task_id || '');
+    const name = item.name || id || '未命名';
+    const executor = item.executor || (isService ? '工作台内置线程' : 'Hermes cron（只读）');
+    const fields = [
+      taskField('任务名', '<strong>' + esc(name) + '</strong>' + (id ? '<br><span class="muted mono">' + esc(id) + '</span>' : '')),
+      taskField('执行器', esc(executor)),
+      taskField('计划', esc(schedule)),
+      taskField('最近执行区间', esc(lr ? taskInterval(lr) : (item.initialized === false ? '未初始化' : '暂无执行记录'))),
+      taskField('调度状态', taskBadge(stateLabel, taskStateKind(stateCode))),
+      taskField('业务结果', taskBadge(TASK_BIZ_ZH[biz] || biz, taskBizKind(biz))),
+      taskField('通知结果', esc(taskDeliveryText(lr ? lr.delivery_outcome : null))),
+      taskField('下次执行', esc(taskFmtTime(item.next_run_at)))
+    ].join('');
+    const warnCodes = (item.warnings || []).slice();
+    if (lr && lr.error_code) warnCodes.push(lr.error_code);
+    const warnHtml = taskWarnBadges(warnCodes);
+    let actions;
+    if (isService) {
+      actions = '<span class="muted">' + esc(item.lifecycle || '随工作台进程启停') + ' · 仅内存运行快照</span>';
+    } else {
+      const open = !!state.tasks.expanded[id];
+      actions = '<button class="btn ghost sm" type="button" data-task-expand="' + esc(id) + '">' + (open ? '收起历史' : '展开历史') + '</button>' +
+        '<span class="muted">证据来源：Hermes cron 只读</span>';
+    }
+    return '<div class="task-row" data-task-id="' + esc(id) + '">' +
+      '<div class="task-row-grid">' + fields + '</div>' +
+      (warnHtml ? '<div class="task-warnings">' + warnHtml + '</div>' : '') +
+      (lr && lr.summary ? '<div class="muted" style="margin-top:6px">' + esc(lr.summary) + '</div>' : '') +
+      '<div class="task-row-actions">' + actions + '</div>' +
+      (isService ? '' : taskRunsHtml(id)) +
+      '</div>';
+  }
+
+  function renderTaskCenter() {
+    const data = state.tasks.data;
+    if (!data) return;
+    const items = data.items || [];
+    const services = data.services || [];
+    const meta = $('#task-center-meta');
+    if (meta) {
+      const freshCls = data.freshness === 'fresh' ? 'ok' : (data.freshness === 'stale' ? 'warn' : 'muted');
+      meta.innerHTML = '<span class="badge info">只读</span>' +
+        '<span class="muted">观测时间 ' + esc(taskFmtTime(data.observed_at)) + '（上海时区）</span>' +
+        '<span class="muted">来源更新 ' + esc(taskFmtTime(data.source_updated_at)) + '</span>' +
+        '<span class="badge ' + freshCls + '">数据新鲜度：' + esc(TASK_FRESH_ZH[data.freshness] || data.freshness || '未知') + '</span>' +
+        '<span class="muted">Hermes 任务 ' + items.length + ' 项 · 内置服务 ' + services.length + ' 项</span>';
+    }
+    const warnEl = $('#task-center-warnings');
+    if (warnEl) {
+      const warns = data.warnings || [];
+      warnEl.innerHTML = warns.length ? taskWarnBadges(warns) : '<span class="muted">无告警 / 降级</span>';
+      warnEl.classList.remove('hidden');
+    }
+    const prodEl = $('#tasks-prod-list');
+    if (prodEl) prodEl.innerHTML = items.length ? items.map(x => taskRowHtml(x, false)).join('') : '<div class="empty">未找到尖兵 Hermes 任务</div>';
+    const svcEl = $('#tasks-services-list');
+    if (svcEl) svcEl.innerHTML = services.length ? services.map(x => taskRowHtml(x, true)).join('') : '<div class="empty">无工作台内置服务</div>';
+  }
+
+  async function loadTaskCenter(force) {
+    const st = state.tasks;
+    if (!st || !$('#task-center-panel') || st.loading) return;
+    st.loading = true;
+    const seq = ++st.seq;
+    const btn = $('#task-center-refresh');
+    if (btn) btn.disabled = true;
+    try {
+      const data = await api('/api/tasks');
+      if (seq !== st.seq) return;
+      st.data = data;
+      if (force) { st.expanded = {}; st.runs = {}; st.loadingRuns = {}; }
+      renderTaskCenter();
+    } catch (e) {
+      if (seq !== st.seq) return;
+      if ($('#task-center-meta')) $('#task-center-meta').innerHTML = '<span class="badge err">加载失败</span>';
+      if ($('#tasks-prod-list')) $('#tasks-prod-list').innerHTML = '<div class="empty">任务中心加载失败：' + esc(e.message) + '</div>';
+      if ($('#tasks-services-list')) $('#tasks-services-list').innerHTML = '<div class="empty">—</div>';
+      if ($('#task-center-warnings')) {
+        $('#task-center-warnings').classList.remove('hidden');
+        $('#task-center-warnings').innerHTML = '<span class="badge err">' + esc(e.message) + '</span>';
+      }
+    } finally {
+      if (seq === st.seq) {
+        st.loading = false;
+        if (btn) btn.disabled = false;
+      }
+    }
+  }
+
+  async function loadTaskRuns(taskId, append) {
+    const st = state.tasks;
+    if (!st || st.loadingRuns[taskId]) return;
+    const prior = st.runs[taskId];
+    const offset = (append && prior && !prior.error) ? (prior.items || []).length : 0;
+    st.loadingRuns[taskId] = true;
+    if (!append) {
+      st.expanded[taskId] = true;
+      st.runs[taskId] = null;
+      renderTaskCenter();
+    }
+    try {
+      const res = await api('/api/tasks/' + encodeURIComponent(taskId) + '/runs?limit=20&offset=' + offset);
+      const oldItems = (append && prior && !prior.error) ? (prior.items || []) : [];
+      st.runs[taskId] = {
+        items: oldItems.concat(res.items || []),
+        has_more: !!res.has_more,
+        warnings: res.warnings || [],
+        freshness: res.freshness,
+        observed_at: res.observed_at
+      };
+    } catch (e) {
+      if (!append || !prior || prior.error) st.runs[taskId] = { error: e.message || '加载失败' };
+      else { prior.error_more = e.message || '加载失败'; st.runs[taskId] = prior; }
+    } finally {
+      st.loadingRuns[taskId] = false;
+      renderTaskCenter();
+    }
+  }
+
   // ═════════════════════════ 8. 工作台设置（复用现有抽屉与只读状态） ═════════════════════════
   async function loadSettingsTab() {
     try {
@@ -6514,6 +6779,7 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     } catch (e) {
       $('#settings-shadow-summary').innerHTML = '<span class="muted">影子运行参数读取失败：' + esc(e.message) + '</span>';
     }
+    try { await loadTaskCenter(); } catch (e) { /* loadTaskCenter 内部已渲染错误 */ }
   }
 
   // ═════════════════════════ 事件绑定 ═════════════════════════
@@ -6535,6 +6801,30 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
       openSideDrawer('strategy-drawer');
     });
     $('#btn-settings-shadow').addEventListener('click', () => goTab('shadow'));
+    // 任务中心（只读）：刷新 / 展开历史 / 分页加载
+    const taskRefresh = $('#task-center-refresh');
+    if (taskRefresh) taskRefresh.addEventListener('click', () => {
+      loadTaskCenter(true).catch(e => toast('任务中心刷新失败：' + e.message, 'err'));
+    });
+    const taskPanel = $('#task-center-panel');
+    if (taskPanel) taskPanel.addEventListener('click', (ev) => {
+      const exp = ev.target.closest('[data-task-expand]');
+      if (exp) {
+        const tid = exp.getAttribute('data-task-expand');
+        if (state.tasks.expanded[tid]) {
+          delete state.tasks.expanded[tid];
+          renderTaskCenter();
+        } else if (state.tasks.runs[tid] && !state.tasks.runs[tid].error) {
+          state.tasks.expanded[tid] = true;
+          renderTaskCenter();
+        } else {
+          loadTaskRuns(tid, false);
+        }
+        return;
+      }
+      const more = ev.target.closest('[data-task-more]');
+      if (more) loadTaskRuns(more.getAttribute('data-task-more'), true);
+    });
     const btnCompactSeg = $('#btn-compact-seg');
     if (btnCompactSeg) btnCompactSeg.addEventListener('click', (ev) => {
       const b = ev.target.closest('[data-density]');
