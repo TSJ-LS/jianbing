@@ -960,6 +960,239 @@ def report(con):
     funnel_board(con)
 
 
+def _gap_mode_cfg(mode_name=None):
+    """只读加载 mode.json 的某档配置（不写文件）。"""
+    try:
+        d = json.loads((Path(__file__).resolve().parent / "mode.json").read_text(encoding="utf-8"))
+        name = mode_name or d.get("active_mode") or "fill"
+        return name, (d.get("modes") or {}).get(name) or {}
+    except Exception:
+        return (mode_name or "fill"), {}
+
+
+def _gap_preferred_email(r):
+    """只读取该候选的一个最高可信公开地址（rank_emails 同口径，不猜、不验）。"""
+    addrs = [a.strip() for a in (r["emails"] or "").split(",") if a.strip()]
+    named = []
+    for _k in ("hunter_email", "hunter_email2"):
+        try:
+            _v = r[_k]
+        except Exception:
+            _v = ""
+        if _v:
+            named.append(_v)
+    try:
+        if r["inferred_dm"]:
+            _idm = json.loads(r["inferred_dm"])
+            named += [x.strip().lower() for x in (_idm.get("emails") or []) if x]
+            if _idm.get("email"):
+                named.append(str(_idm["email"]).strip().lower())
+    except Exception:
+        pass
+    ranked = rank_emails(addrs, named=named)
+    return ranked[0] if ranked else ""
+
+
+def recent_no_gain_rounds(con):
+    """只读观察最近最多 2 个有验证流水的本地日：若都验过但无新增可出卡记录 → 返回 2。"""
+    try:
+        tables = {x[0] for x in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "usage_log" not in tables:
+            return 0
+        cols = {x[1] for x in con.execute("PRAGMA table_info(usage_log)")}
+        day_col = "day" if "day" in cols else ("ts" if "ts" in cols else "")
+        if not day_col:
+            return 0
+        days = [str(r[0])[:10] for r in con.execute(
+            f"SELECT DISTINCT substr({day_col},1,10) d FROM usage_log "
+            f"WHERE {day_col} IS NOT NULL AND TRIM({day_col})<>'' ORDER BY d DESC LIMIT 2")]
+        if len(days) < 2:
+            return 0
+        no_gain = 0
+        for d in days:
+            try:
+                n = con.execute("""
+                    SELECT COUNT(*) FROM candidates
+                    WHERE verified_on=?
+                      AND verify_status IN ('valid','safe','role_account')
+                      AND COALESCE(emails,'')<>'' AND COALESCE(domain,'')<>''
+                      AND COALESCE(bucket,'') IN ('terminal','channel_parked')
+                      AND status NOT IN ('rejected','parked_qdd')
+                      AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
+                """, (d,)).fetchone()[0]
+            except Exception:
+                n = 0
+            if n == 0:
+                no_gain += 1
+        return 2 if no_gain >= 2 else (1 if no_gain == 1 else 0)
+    except Exception:
+        return 0
+
+
+def gap_verify_plan(con, mode_name=None, mode_cfg=None, inventory=None, sim=None,
+                    daily=0, instant=0, ok=True, key_count=1, reserve_daily=0,
+                    max_domains=5, today=None, prior_no_gain=None):
+    """P2 主轨缺口验证建议（默认 observe 只读，不调用 verify / 不写库 / 不猜邮）。
+
+    返回 dict：policy/observe/gap 方向与缺口、优先候选（最多 max_domains 个主域，
+    每域一个公开地址）、request_cap、stop_reason / stop_detail。
+    """
+    if con.row_factory is None:
+        con.row_factory = sqlite3.Row
+    if mode_cfg is None:
+        mode_name, mode_cfg = _gap_mode_cfg(mode_name)
+    mode_name = mode_name or "fill"
+    try:
+        import daily_card as _dc
+    except Exception as e:  # pragma: no cover
+        return {"policy": "observe", "observe": True, "mode": mode_name,
+                "gap": {}, "candidates": [], "request_cap": 0,
+                "stop_reason": "inventory_unavailable",
+                "stop_detail": "库存函数不可用：%s" % type(e).__name__}
+    card_cfg = mode_cfg.get("card", {}) if isinstance(mode_cfg, dict) else {}
+    if inventory is None:
+        inventory = _dc.eligible_inventory(con, min_score=0, card_date=today)
+    if sim is None:
+        sim = _dc.simulate_delivery_days(inventory, card_cfg, 5)
+    non_anim_gap = max(0, int(sim.get("non_anim_gap_5d", 0) or 0))
+    full_days = int(sim.get("full_days", 0) or 0)
+    gap = {
+        "direction": "terminal_non_anim" if non_anim_gap else "",
+        "non_anim_gap_5d": non_anim_gap,
+        "full_days": full_days,
+        "inventory": inventory,
+        "simulated": sim,
+    }
+    base = {
+        "policy": "observe", "observe": True, "auto_verify": False,
+        "mode": mode_name, "gap": gap, "candidates": [],
+        "max_domains": int(max_domains or 5), "request_cap": 0,
+        "daily": int(daily or 0), "reserve_daily": int(reserve_daily or 0),
+        "observe_only": True, "allow_instant": False, "allow_guess": False,
+        "stop_reason": "", "stop_detail": "",
+        "prior_no_gain": int(prior_no_gain or 0),
+    }
+    if non_anim_gap <= 0:
+        base.update(stop_reason="inventory_sufficient",
+                    stop_detail="当前配额下未来 5 批无常规非特效终端缺口，停止追验")
+        return base
+
+    rows = []
+    try:
+        rows = list(_phase_a_pool(con, today=today))
+    except Exception:
+        rows = []
+    try:
+        from doms import root_domain as _root_domain
+    except Exception:
+        def _root_domain(d):
+            d = (d or "").lower().strip().strip(".")
+            return ".".join(d.split(".")[-2:]) if d else ""
+    blocked_emails, blocked_domains = set(), set()
+    try:
+        _btables = {x[0] for x in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "unsubscribe_blacklist" in _btables:
+            for _br in con.execute(
+                    "SELECT COALESCE(email,''), COALESCE(root_domain,'') "
+                    "FROM unsubscribe_blacklist"):
+                if (_br[0] or "").strip():
+                    blocked_emails.add(_br[0].strip().lower())
+                if (_br[1] or "").strip():
+                    blocked_domains.add(_br[1].strip().lower())
+    except Exception:
+        pass
+    filtered = []
+    for r in rows:
+        try:
+            if is_banned_location(r["location"] or ""):
+                continue
+            if (r["bucket"] or "") != "terminal":
+                continue
+            if _is_animatronics(r):
+                continue
+            if (r["verify_status"] or "") == "catch_all":
+                continue
+            if not (r["emails"] or "").strip():
+                continue
+            _emails_l = [x.strip().lower() for x in (r["emails"] or "").split(",") if x.strip()]
+            _roots_l = {(str(r["root_domain"] or r["domain"] or "")).strip().lower()}
+            if any(x in blocked_emails for x in _emails_l):
+                continue
+            if _roots_l & blocked_domains:
+                continue
+        except Exception:
+            continue
+        filtered.append(r)
+    filtered.sort(key=lambda r: (_source_rank_row(r), phase_a_key(r),
+                                 -(r["servo_hits"] or 0), r["id"]))
+    seen_domains, picked = set(), []
+    for r in filtered:
+        dom = _root_domain(r["root_domain"] or r["domain"] or "")
+        if not dom or dom in seen_domains:
+            continue
+        email = _gap_preferred_email(r)
+        if not email:
+            continue
+        seen_domains.add(dom)
+        picked.append({
+            "candidate_id": r["id"],
+            "domain": r["domain"],
+            "root_domain": dom,
+            "name": r["name"],
+            "bucket": r["bucket"],
+            "location": r["location"],
+            "servo_hits": int(r["servo_hits"] or 0),
+            "priority_email": email,
+            "reason": "补常规非特效终端缺口（5 批缺 %d 家）" % non_anim_gap,
+        })
+        if len(picked) >= max(0, int(max_domains or 5)):
+            break
+    base["candidates"] = picked
+    base["gap"]["qualified_candidates_total"] = len(picked)
+    if not picked:
+        base.update(stop_reason="no_qualified_candidates",
+                    stop_detail="缺口明确但无合格待验候选（需补采/补背调，不猜邮）")
+        return base
+    if prior_no_gain is None:
+        prior_no_gain = recent_no_gain_rounds(con)
+        base["prior_no_gain"] = prior_no_gain
+    if int(prior_no_gain or 0) >= 2:
+        base.update(stop_reason="two_rounds_no_gain",
+                    stop_detail="连续两轮验证无新增可出卡记录，暂停追验等待人工排查")
+        return base
+    if not ok:
+        base.update(stop_reason="quota_unreadable",
+                    stop_detail="余额不可读，不发起验证；仅保留只读建议")
+        return base
+    remaining = effective_budget(daily, instant, False, reserve_daily, 0)
+    base["remaining_budget"] = remaining
+    if remaining <= 0:
+        base.update(stop_reason="budget_unavailable",
+                    stop_detail="可用日额扣除保留量后为 0，不发送验证请求")
+        return base
+    cap = min(int(max_domains or 5), remaining, len(picked))
+    base["candidates"] = picked[:cap]
+    base["request_cap"] = cap
+    base.update(stop_reason="observe_only",
+                stop_detail="observe 只读建议（最多 %d 个主域/请求）；未自动送验、不动 instant、不猜邮，待人工确认" % cap)
+    return base
+
+
+def format_gap_hint(g):
+    """把 gap_verify_plan 压成一行，供 plan.py 第④行展示。"""
+    if not g:
+        return ""
+    gap = g.get("gap") or {}
+    n_gap = int(gap.get("non_anim_gap_5d", 0) or 0)
+    cands = g.get("candidates") or []
+    ctxt = "、".join("#%s %s" % (c.get("candidate_id"), c.get("domain")) for c in cands[:5]) or "无"
+    return ("验证缺口建议(observe)：非特效终端缺口 %d 家｜优先候选 %s"
+            "｜request_cap=%d｜停止原因=%s（%s）"
+            % (n_gap, ctxt, int(g.get("request_cap", 0) or 0),
+               g.get("stop_reason") or "unknown", g.get("stop_detail") or ""))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", choices=["a", "b", "all"], default="a",
@@ -976,7 +1209,12 @@ def main():
     ap.add_argument("--upgrade-role", action="store_true",
                     help="2026-12-21 独立流程：只对 role_account + inferred_dm 的终端验证升级候选")
     ap.add_argument("--report", action="store_true")
-    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
+    ap.add_argument("--gap-suggest", "--suggest-gap", "--observe-gap", dest="gap_suggest",
+                    action="store_true",
+                    help="P2 observe 只读：按库存缺口输出优先验证候选与停止原因（不发送验证/不猜邮/不动 instant）")
+    ap.add_argument("--max-domains", type=int, default=5,
+                    help="配合 --gap-suggest：最多建议的主域数（默认 5）")
+    ap.add_argument("--db", default=None, help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
     ap.add_argument("--reserve-daily", type=int, default=0,
                     help="保留全 Key 合计 N 条日额底仓，cap=max(0,daily-N)；低于/等于底仓直接 0 消耗退出")
     ap.add_argument("--daily-only", action="store_true",
@@ -988,8 +1226,38 @@ def main():
         ap.error("--reserve-daily 不能为负数")
 
     global DB
-    if a.db:
+    if a.db is not None:
+        if not str(a.db).strip():
+            ap.error("--db 不能为空路径")
         DB = Path(a.db)
+    if a.gap_suggest:
+        if not DB.exists():
+            print(f"❌ 数据库不存在：{DB}")
+            return 2
+        con_g = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True)
+        con_g.row_factory = sqlite3.Row
+        try:
+            daily_g, instant_g, ok_g = quota()
+            g = gap_verify_plan(
+                con_g, daily=daily_g, instant=instant_g, ok=ok_g,
+                key_count=len(KEYS), reserve_daily=a.reserve_daily,
+                max_domains=a.max_domains)
+            print("【验证缺口建议 · observe 只读模式】")
+            print(format_gap_hint(g))
+            for c in g.get("candidates") or []:
+                print("  #%s %-28s %-22s 优先地址 %-34s %s"
+                      % (c.get("candidate_id"), (c.get("name") or "")[:26],
+                         c.get("domain") or "", c.get("priority_email") or "",
+                         c.get("reason") or ""))
+            print("policy=%s  auto_verify=%s  allow_instant=%s  allow_guess=%s"
+                  % (g.get("policy"), g.get("auto_verify"),
+                     g.get("allow_instant"), g.get("allow_guess")))
+            if g.get("request_cap", 0) > 0:
+                print("（仅建议：人工确认后可用 --phase a --budget %d，默认未执行）"
+                      % int(g.get("request_cap") or 0))
+        finally:
+            con_g.close()
+        return 0
     con = sqlite3.connect(DB, timeout=30)
     con.row_factory = sqlite3.Row
     ensure(con)

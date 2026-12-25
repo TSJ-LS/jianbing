@@ -30,6 +30,7 @@ import json
 import re
 import sqlite3
 import sys
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -97,12 +98,140 @@ def _email_ok(email):
     return labels[-1] in _VALID_TLDS
 
 
+_NET_USAGE = {"total": 0, "by_kind": {}}
+_NET_LOCK = threading.Lock()
+
+
+def reset_net_usage():
+    with _NET_LOCK:
+        _NET_USAGE["total"] = 0
+        _NET_USAGE["by_kind"] = {}
+
+
+def _net_tick(usage, kind, provider="", on_request=None, meta=None):
+    payload = {"kind": kind, "provider": provider, "n": 1}
+    if meta:
+        payload.update(meta)
+    with _NET_LOCK:
+        target = usage if isinstance(usage, dict) else _NET_USAGE
+        target["total"] = int(target.get("total", 0) or 0) + 1
+        by = target.setdefault("by_kind", {})
+        by[kind] = int(by.get(kind, 0) or 0) + 1
+        if usage is not None and usage is not _NET_USAGE:
+            _NET_USAGE["total"] = int(_NET_USAGE.get("total", 0) or 0) + 1
+            nb = _NET_USAGE.setdefault("by_kind", {})
+            nb[kind] = int(nb.get(kind, 0) or 0) + 1
+    if on_request is not None:
+        try:
+            on_request(payload)
+        except TypeError:
+            try:
+                on_request(kind, provider)
+            except TypeError:
+                on_request(kind)
+
+
+def _dump_usage(path, usage=None):
+    if not path:
+        return
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps(
+            usage if isinstance(usage, dict) else _NET_USAGE,
+            ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _scope_ids_arg(v):
+    if v is None:
+        return None
+    out = []
+    for x in (v if isinstance(v, (list, tuple, set)) else str(v).split(",")):
+        s = str(x).strip()
+        if s:
+            try:
+                out.append(int(s))
+            except ValueError:
+                pass
+    return list(dict.fromkeys(out))
+
+
+def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id=None):
+    if only_ids is None and batch_id is None and query_ids is None and run_id is None:
+        return None
+    sets = []
+    if only_ids is not None:
+        sets.append(set(_scope_ids_arg(only_ids) or []))
+    try:
+        tables = {x[0] for x in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    except Exception:
+        tables = set()
+    if batch_id is not None:
+        ids = set()
+        try:
+            if "candidate_nodes" in tables and "query_queue" in tables:
+                qcols = {x[1] for x in con.execute("PRAGMA table_info(query_queue)")}
+                if "batch_id" in qcols:
+                    ids |= {int(x[0]) for x in con.execute(
+                        "SELECT DISTINCT cn.candidate_id FROM candidate_nodes cn "
+                        "JOIN query_queue qq ON qq.id=cn.query_id "
+                        "WHERE qq.batch_id=? AND cn.candidate_id IS NOT NULL",
+                        (int(batch_id),))}
+            if "shadow_boost_hits" in tables:
+                hcols = {x[1] for x in con.execute("PRAGMA table_info(shadow_boost_hits)")}
+                if {"batch_id", "candidate_id"} <= hcols:
+                    if run_id is not None and "run_id" in hcols:
+                        rows = con.execute(
+                            "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
+                            "WHERE batch_id=? AND run_id=? AND candidate_id IS NOT NULL",
+                            (int(batch_id), run_id))
+                    else:
+                        rows = con.execute(
+                            "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
+                            "WHERE batch_id=? AND candidate_id IS NOT NULL", (int(batch_id),))
+                    ids |= {int(x[0]) for x in rows}
+        except Exception:
+            pass
+        sets.append(ids)
+    if query_ids is not None:
+        qids = _scope_ids_arg(query_ids) or []
+        ids = set()
+        try:
+            if qids and "candidate_nodes" in tables:
+                ph = ",".join("?" * len(qids))
+                ids = {int(x[0]) for x in con.execute(
+                    f"SELECT DISTINCT candidate_id FROM candidate_nodes "
+                    f"WHERE query_id IN ({ph}) AND candidate_id IS NOT NULL", tuple(qids))}
+        except Exception:
+            pass
+        sets.append(ids)
+    if run_id is not None:
+        ids = set()
+        try:
+            if "shadow_boost_hits" in tables:
+                hcols = {x[1] for x in con.execute("PRAGMA table_info(shadow_boost_hits)")}
+                if {"run_id", "candidate_id"} <= hcols:
+                    ids = {int(x[0]) for x in con.execute(
+                        "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
+                        "WHERE run_id=? AND candidate_id IS NOT NULL", (run_id,))}
+        except Exception:
+            pass
+        sets.append(ids)
+    out = set(sets[0])
+    for s in sets[1:]:
+        out &= s
+    return sorted(out)
+
+
 def load_keys():
     """Tavily keys（复用 harvest_tavily.keys() 的 config.yaml + .env 轮换源）"""
     return ht.keys()
 
 
-def tv(q, key, n=6):
+def tv(q, key, n=6, on_request=None, usage=None):
+    _net_tick(usage, "search", "tavily", on_request=on_request, meta={"n_results": n})
     body = json.dumps({"query": q, "max_results": n, "search_depth": "basic",
                        "include_answer": False}).encode()
     req = urllib.request.Request("https://api.tavily.com/search", data=body,
@@ -118,8 +247,10 @@ def tv(q, key, n=6):
     return "\n".join(chunks)
 
 
-def tv_rot(q, keys, n=6):
+def tv_rot(q, keys, n=6, on_request=None, usage=None):
     """Tavily 多 key 轮询，全部受限/异常时由 web_search_client 降级 DeepSeek Search。"""
+    _net_tick(usage, "search", "search_with_fallback", on_request=on_request,
+              meta={"query": str(q)[:80]})
     items, _backend = wsc.search_with_fallback(
         q,
         tavily_keys=(None if keys is None else list(keys)),
@@ -134,7 +265,8 @@ def tv_rot(q, keys, n=6):
     return "\n".join(chunks)
 
 
-def fetch(url, timeout=15):
+def fetch(url, timeout=15, on_request=None, usage=None):
+    _net_tick(usage, "page", "http", on_request=on_request)
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "ignore")
@@ -202,14 +334,15 @@ def extract_registry_emails(text, dom):
     return out
 
 
-def hunt_registry_emails(dom, keys):
+def hunt_registry_emails(dom, keys, on_request=None, usage=None):
     """聚合查 app store / GitHub / PyPI 公开页；命中同域非通用邮返回带 source_proof 的 dict。"""
     base = _registry_base(dom)
     if not base:
         return None
     q = '("@{base}" OR "{base}") {sites}'.format(base=base, sites=REGISTRY_SITE_FILTER)
     try:
-        txt = tv_rot(q, keys, n=6)
+        txt = (tv_rot(q, keys) if on_request is None and usage is None
+               else tv_rot(q, keys, on_request=on_request, usage=usage))
     except Exception:                  # noqa: BLE001
         return None
     found = extract_registry_emails(txt, base)
@@ -227,7 +360,7 @@ def text_of(html):
     return "\n".join(x.strip() for x in t.splitlines() if x.strip())
 
 
-def hunt(dom, name, keys):
+def hunt(dom, name, keys, on_request=None, usage=None):
     base = dom.replace("www.", "")
     queries = [
         f'"@{base}" email contact',
@@ -238,7 +371,8 @@ def hunt(dom, name, keys):
     found, fmt = set(), ""
     for q in queries:
         try:
-            txt = tv_rot(q, keys)
+            txt = (tv_rot(q, keys) if on_request is None and usage is None
+                   else tv_rot(q, keys, on_request=on_request, usage=usage))
         except Exception as e:          # noqa: BLE001
             print(f"     查询失败 {type(e).__name__}")
             continue
@@ -478,7 +612,7 @@ def _extract_github_repo(row):
     return repo
 
 
-def github_dm(row):
+def github_dm(row, on_request=None, usage=None):
     """公开 commit 作者同域邮箱：不限 source='github'；仅高优非鬼屋终端有 GitHub 链接才查。"""
     try:
         _bucket = (row["bucket"] or "").strip()
@@ -497,6 +631,7 @@ def github_dm(row):
         return None
     url = f"https://api.github.com/repos/{repo}/commits?per_page=50"
     try:
+        _net_tick(usage, "page", "github_api", on_request=on_request, meta={"repo": repo})
         req = urllib.request.Request(url, headers={**UA, "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=20) as r:
             arr = json.loads(r.read())
@@ -538,7 +673,7 @@ def _norm_company(s):
     return re.sub(r"[^a-z0-9]", "", s)
 
 
-def french_company_dm(dom, company):
+def french_company_dm(dom, company, on_request=None, usage=None):
     """法国政府免 Key 开放 API（2026-12-21）：按公司名查 dirigeants。
     只做确认匹配的 fallback；超时/无结果/公司名不匹配一律返回 None（不抛错）。"""
     co = (company or "").strip()
@@ -547,7 +682,8 @@ def french_company_dm(dom, company):
     try:
         url = "https://recherche-entreprises.api.gouv.fr/search?" + urllib.parse.urlencode(
             {"q": co, "page": 1, "per_page": 5})
-        raw = fetch(url, timeout=12)
+        raw = (fetch(url, timeout=12) if on_request is None and usage is None
+               else fetch(url, timeout=12, on_request=on_request, usage=usage))
         data = json.loads(raw)
     except Exception as e:               # noqa: BLE001
         print(f"  · 法国 API 查询失败：{type(e).__name__}", file=sys.stderr)
@@ -569,19 +705,22 @@ def french_company_dm(dom, company):
     return None
 
 
-def infer_dm_one(row, keys):
+def infer_dm_one(row, keys, on_request=None, usage=None):
     """Step A：0 Hunter 积分找 1 位决策人（返回 dict{name,title,email?} 或 None）"""
     dom = (row["domain"] or "").strip().lower().replace("www.", "")
     co = (row["name"] or row["company"] or dom.split(".")[0]).strip()
     if dom.endswith(".fr") or "法国" in (row["location"] if "location" in row.keys() else ""):
-        dm = french_company_dm(dom, co)
+        dm = (french_company_dm(dom, co) if on_request is None and usage is None
+              else french_company_dm(dom, co, on_request=on_request, usage=usage))
         if dm:
             return dm
-    dm = github_dm(row)
+    dm = (github_dm(row) if on_request is None and usage is None
+          else github_dm(row, on_request=on_request, usage=usage))
     if dm:
         return dm
     if _needs_registry_hunt(row):
-        dm = hunt_registry_emails(dom, keys)
+        dm = (hunt_registry_emails(dom, keys) if on_request is None and usage is None
+              else hunt_registry_emails(dom, keys, on_request=on_request, usage=usage))
         if dm:
             return dm
     best = None
@@ -590,7 +729,9 @@ def infer_dm_one(row, keys):
                  "/qui-sommes-nous", "/chi-siamo", "/o-nas",
                  "/staff", "/contact", "/contact-us", "/people"):
         try:
-            html = fetch("https://" + dom.rstrip("/") + path, timeout=12)
+            _u = "https://" + dom.rstrip("/") + path
+            html = (fetch(_u, timeout=12) if on_request is None and usage is None
+                    else fetch(_u, timeout=12, on_request=on_request, usage=usage))
         except Exception:               # noqa: BLE001
             continue
         dm = extract_dm_from_text(text_of(html), co)
@@ -604,7 +745,8 @@ def infer_dm_one(row, keys):
     q = (f'site:linkedin.com/in "{co}" (purchasing OR procurement OR "supply chain" '
          f'OR hardware OR mechatronics OR founder OR CTO)')
     try:
-        txt = tv_rot(q, keys)
+        txt = (tv_rot(q, keys) if on_request is None and usage is None
+               else tv_rot(q, keys, on_request=on_request, usage=usage))
     except Exception:                   # noqa: BLE001
         return None
     dm = extract_dm_from_text(txt, co, strict_company=True)
@@ -868,14 +1010,41 @@ def merge_learned_emails(old_emails, cand_list, source):
 
 
 def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_domains=None,
-                 db_path=None):
+                 db_path=None, only_ids=None, batch_id=None, query_ids=None,
+                 run_id=None, strict_scope=False, on_request=None, usage=None):
+    if db_path is not None and not str(db_path).strip():
+        print("❌ db_path 不能为空路径")
+        return 2
+    if strict_scope and all(x is None for x in (domains, only_ids, batch_id, query_ids, run_id)):
+        print("❌ --strict-scope 必须提供范围参数")
+        return 2
+    if domains is not None:
+        if isinstance(domains, str):
+            domains = [d.strip().lower().replace("www.", "")
+                       for d in domains.split(",") if d.strip()]
+        else:
+            domains = [str(d).strip().lower().replace("www.", "")
+                       for d in domains if str(d).strip()]
+        if not domains:
+            print("范围为空（domains 为空集），直接返回，不扫全库")
+            return 0
     con = sqlite3.connect(Path(db_path) if db_path else DB, timeout=30)
     con.row_factory = sqlite3.Row
     ensure_inferred_col(con)
+    scope_ids = _resolve_scope_ids(con, only_ids=only_ids, batch_id=batch_id,
+                                   query_ids=query_ids, run_id=run_id)
+    if scope_ids is not None and not scope_ids:
+        print("范围为空（批内/指定候选为空集），直接返回，不扫全库")
+        con.close()
+        return 0
     keys = load_keys()
     rows = select_infer_targets(con, upgrade=upgrade)
     _reg_rows = [] if upgrade else select_registry_targets(con, limit=limit or 0)
-    if domains:
+    if scope_ids is not None:
+        _sid = set(scope_ids)
+        rows = [r for r in rows if r["id"] in _sid]
+        _reg_rows = [r for r in _reg_rows if r["id"] in _sid]
+    if domains is not None:
         ds = {d.lower().replace("www.", "") for d in domains}
         def _dom_ok(r):
             return any((r[k] or "").lower().replace("www.", "") in ds
@@ -889,12 +1058,15 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
         return 2
     print(f"【--{'upgrade-role' if upgrade else 'infer-dm'}】目标 {len(rows)} 家（dry-run={dry_run}）\n")
     hit = 0
+    _kw = {}
+    if on_request is not None or usage is not None:
+        _kw = {"on_request": on_request, "usage": usage}
     for r in rows:
         dm = None
         if upgrade:
             dm = direct_upgrade_dm(r, extra_domains=extra_domains)
         if dm is None:
-            dm = infer_dm_one(r, keys)
+            dm = infer_dm_one(r, keys, **_kw) if _kw else infer_dm_one(r, keys)
         if not dm:
             print(f"  · {r['name'][:24]:<26}{(r['domain'] or '')[:26]:<28}未找到决策人")
             continue
@@ -934,7 +1106,8 @@ def run_infer_dm(domains=None, dry_run=False, limit=20, upgrade=False, extra_dom
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--domains", default="")
+    ap.add_argument("--domains", "--only-domains", "--scope-domains", dest="domains",
+                    default=None)
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--infer-dm", action="store_true", help="免费定人（0 Hunter 积分）")
     ap.add_argument("--upgrade-role", action="store_true",
@@ -942,18 +1115,45 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="配合 --infer-dm/--upgrade-role：只打印不写库")
     ap.add_argument("--limit", type=int, default=20,
                     help="默认 20 家；显式 --limit 0 全量")
-    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
+    ap.add_argument("--db", default=None, help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
     ap.add_argument("--extra-domains", default="",
                     help="配合 --upgrade-role：额外推导域名（逗号分隔，如 isento.de）")
+    ap.add_argument("--only-ids", "--candidate-ids", "--scope-ids", dest="only_ids",
+                    default=None, help="批内/指定候选 ID 白名单（逗号分隔；空集直接返回）")
+    ap.add_argument("--batch-id", default=None, help="按批内命中集合限定候选范围")
+    ap.add_argument("--query-ids", default=None, help="按查询词 ID 反查候选范围")
+    ap.add_argument("--run-id", default=None, help="按加速 run_id 限定本场命中候选")
+    ap.add_argument("--strict-scope", action="store_true",
+                    help="加速路径必须传范围参数，否则报错退出")
+    ap.add_argument("--usage-json", default=None, help="外部请求计数 JSON 输出路径")
     a = ap.parse_args()
 
+    if a.db is not None and not str(a.db).strip():
+        print("❌ --db 不能为空路径")
+        return 2
+    if a.strict_scope and all(x is None for x in
+                              (a.domains, a.only_ids, a.batch_id, a.query_ids, a.run_id)):
+        print("❌ --strict-scope 必须提供范围参数")
+        return 2
     db_path = Path(a.db) if a.db else DB
+    reset_net_usage()
     if a.infer_dm or a.upgrade_role:
-        doms = [d.strip() for d in a.domains.split(",") if d.strip()] if a.domains else None
+        if a.domains is not None:
+            doms = [d.strip() for d in a.domains.split(",") if d.strip()]
+            if not doms:
+                print("范围为空（domains 为空集），直接返回，不扫全库")
+                _dump_usage(a.usage_json, _NET_USAGE)
+                return 0
+        else:
+            doms = None
         extra = [x.strip() for x in a.extra_domains.split(",") if x.strip()]
-        return run_infer_dm(domains=doms, dry_run=a.dry_run, limit=a.limit,
-                            upgrade=a.upgrade_role, extra_domains=extra,
-                            db_path=db_path)
+        rc = run_infer_dm(domains=doms, dry_run=a.dry_run, limit=a.limit,
+                          upgrade=a.upgrade_role, extra_domains=extra,
+                          db_path=db_path, only_ids=a.only_ids, batch_id=a.batch_id,
+                          query_ids=a.query_ids, run_id=a.run_id,
+                          strict_scope=a.strict_scope)
+        _dump_usage(a.usage_json, _NET_USAGE)
+        return rc
 
     con = sqlite3.connect(db_path, timeout=30)
     con.row_factory = sqlite3.Row
@@ -967,49 +1167,92 @@ def main():
         con.close()
         return 0
 
+    doms_explicit = None
+    if a.domains is not None:
+        doms_explicit = [d.strip().lower() for d in a.domains.split(",") if d.strip()]
+        if not doms_explicit:
+            print("范围为空（domains 为空集），直接返回，不扫全库")
+            con.close()
+            _dump_usage(a.usage_json, _NET_USAGE)
+            return 0
+    scope_ids = _resolve_scope_ids(con, only_ids=a.only_ids, batch_id=a.batch_id,
+                                   query_ids=a.query_ids, run_id=a.run_id)
+    if scope_ids is not None and not scope_ids:
+        print("范围为空（批内/指定候选为空集），直接返回，不扫全库")
+        con.close()
+        _dump_usage(a.usage_json, _NET_USAGE)
+        return 0
     cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
     if "email_format" not in cols:
         con.execute("ALTER TABLE candidates ADD COLUMN email_format TEXT")
         con.commit()
 
-    keys = load_keys()
-    if not keys and not wsc.has_deepseek_key():
-        print("❌ 没有 Tavily key，也没有 DeepSeek Search 配置")
-        con.close()
-        return 2
-
-    if a.domains:
-        doms = [(d.strip().lower(), "") for d in a.domains.split(",") if d.strip()]
+    targets = []          # (domain, name, candidate_id_or_None)
+    if scope_ids is not None:
+        ph = ",".join("?" * len(scope_ids))
+        rows = con.execute(
+            f"SELECT id,domain,company,name FROM candidates WHERE id IN ({ph}) "
+            f"AND domain<>'' AND COALESCE(emails,'')='' "
+            f"AND status NOT IN ('rejected','parked_qdd') ORDER BY id",
+            tuple(scope_ids)).fetchall()
+        targets = [(r["domain"], r["company"] or r["name"] or "", r["id"]) for r in rows]
+        if doms_explicit is not None:
+            ds = set(doms_explicit)
+            targets = [(d, n, cid) for d, n, cid in targets if (d or "").lower() in ds]
+        if not targets:
+            print("范围为空（批内候选均已补齐或为空），直接返回，不扫全库")
+            con.close()
+            _dump_usage(a.usage_json, _NET_USAGE)
+            return 0
+    elif doms_explicit is not None:
+        targets = [(d, "", None) for d in doms_explicit]
     else:
         # 按需触发（2026-12-11 加）：只有 L1 首页 + L2 子页都没拿回
         # 主表级邮箱（safe/valid/role_account）的高分域，才值得花 Tavily 配额。
         # 否则每域 2 次查询 × 20+ 家/天 = 40+ 次/天，免费额度很快打穿。
-        doms = [(r["domain"], r["company"] or r["name"] or "")
-                for r in select_pool(con, limit=20)]
+        targets = [(r["domain"], r["company"] or r["name"] or "", None)
+                   for r in select_pool(con, limit=20)]
+
+    keys = load_keys()
+    if not keys and not wsc.has_deepseek_key():
+        print("❌ 没有 Tavily key，也没有 DeepSeek Search 配置")
+        con.close()
+        _dump_usage(a.usage_json, _NET_USAGE)
+        return 2
 
     hit = 0
-    for dom, name in doms:
+    for dom, name, cid in targets:
         em, fmt = hunt(dom, name or dom.split(".")[0], keys)
         if em:
             hit += 1
             # 格式库只在「非 catch_all 域」才有推断价值：通配域上按格式拼出来的
             # 个人邮箱 Reoon 验不了真，盲发退信率高于官方公开的通用地址。
-            row = con.execute("SELECT COALESCE(verify_status,'') FROM candidates "
-                              "WHERE domain=?", (dom,)).fetchone()
+            if cid is not None:
+                row = con.execute("SELECT COALESCE(verify_status,'') FROM candidates WHERE id=?",
+                                  (cid,)).fetchone()
+            else:
+                row = con.execute("SELECT COALESCE(verify_status,'') FROM candidates "
+                                  "WHERE domain=?", (dom,)).fetchone()
             vs = row[0] if row else ""
             fmt_use = "" if vs == "catch_all" else fmt[:40]
             if vs == "catch_all" and fmt:
                 print(f"     ⚠ {dom} 是 catch_all 域，格式「{fmt}」不作推断依据")
-            con.execute("UPDATE candidates SET emails=?, email_format=?, "
-                        "note=COALESCE(note,'')||' | email_hunt' WHERE domain=?",
-                        (join_emails_fit(em, 200), fmt_use, dom))
+            if cid is not None:
+                con.execute("UPDATE candidates SET emails=?, email_format=?, "
+                            "note=COALESCE(note,'')||' | email_hunt' WHERE id=? AND domain=?",
+                            (join_emails_fit(em, 200), fmt_use, cid, dom))
+            else:
+                con.execute("UPDATE candidates SET emails=?, email_format=?, "
+                            "note=COALESCE(note,'')||' | email_hunt' WHERE domain=?",
+                            (join_emails_fit(em, 200), fmt_use, dom))
             print(f"  ✅ {dom:<26}{','.join(em)[:60]}")
             if fmt:
                 print(f"     {'':26}格式: {fmt}")
         else:
             print(f"  · {dom:<26}未找到")
     con.commit()
-    print(f"\n{hit}/{len(doms)} 个域挖到地址（需再走 verify_api 验证）")
+    print(f"\n{hit}/{len(targets)} 个域挖到地址（需再走 verify_api 验证）")
+    _dump_usage(a.usage_json, _NET_USAGE)
     con.close()
     return 0
 

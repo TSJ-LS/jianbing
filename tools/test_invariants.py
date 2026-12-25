@@ -2561,6 +2561,501 @@ def main():
           _sim37["non_anim_gap_5d"] == 11, str(_sim37))
     con37.close()
 
+    # ── [38] 2026-12-25 V4.3 B线第一枪：P1库存/推演对账 · P2缺口建议 · S2范围隔离 · B06路径守卫 ──
+    print("[38] 12-25 V4.3：P1/P2 主轨建议 + S2 批内范围隔离 + B04 请求计数 + B06 路径守卫")
+    import sqlite3 as _sq38, json as _j38, io as _io38, contextlib as _ctx38
+    import daily_card as _dc38, plan as _pl38, verify_api as _va38
+    import harvest_tavily as _ht38, enrich_candidates as _ec38, classify as _cl38
+    import deep_probe as _dp38, email_hunt as _eh38
+
+    _v43 = _j38.loads(Path(__file__).resolve().parent.parent.joinpath(
+        "00-方案", "尖兵V4.3-影子加速与任务解耦", "基线与验收样例.json").read_text(encoding="utf-8"))
+    _fx38 = _v43["fixture_inventory"]
+    _cfg38 = _pl38.load_mode(active=_fx38["mode"])[1]
+
+    def _newdb38(tag):
+        dstp = _td33 / ("v43_%s.db" % tag)
+        s = _sq38.connect(str(_dc38.DB))
+        d = _sq38.connect(str(dstp))
+        try:
+            s.backup(d)
+            s.close()
+            for t in ("candidates", "candidate_nodes", "query_queue", "usage_log"):
+                try:
+                    d.execute("DELETE FROM %s" % t)
+                except Exception:
+                    pass
+            d.commit()
+        finally:
+            try: d.close()
+            except Exception: pass
+        return dstp
+
+    _COLS38 = ("id,name,handle,domain,root_domain,website,company,status,bucket,location,"
+               "f_what,f_hook,f_pain,emails,verified_email,verify_status,verified_on,"
+               "sent_on,delivered_on,tree_node_id,servo_hits,stars,score,fetched,source,"
+               "summary,note,company_size,employees_count")
+
+    def _mk38(con, cid, domain, **kw):
+        base = dict(id=cid, name="Co%d" % cid, handle="h%d" % cid, domain=domain,
+                    root_domain=domain, website="https://" + domain, company="Co%d" % cid,
+                    status="new", bucket="terminal", location="德国", f_what="robot arm builder",
+                    f_hook="servo joints", f_pain="backlash", emails="",
+                    verified_email="", verify_status="", verified_on="", sent_on="",
+                    delivered_on="", tree_node_id="industry/robotics", servo_hits=5,
+                    stars=10, score=5, fetched=0, source="websearch", summary="",
+                    note="", company_size="", employees_count="")
+        base.update(kw)
+        vals = [base[c] for c in _COLS38.split(",")]
+        con.execute("INSERT INTO candidates (%s) VALUES (%s)"
+                    % (_COLS38, ",".join("?" * len(vals))), tuple(vals))
+
+    def _link38(con, cid, qid, batch_id, tree="industry/robotics"):
+        con.execute("INSERT OR IGNORE INTO query_queue (id,tree_node_id,bucket_hint,query,status,batch_id,approval_status) "
+                    "VALUES (?,?,?,?,?,?,?)", (qid, tree, "terminal", "q%d" % qid, "pending", batch_id, "approved"))
+        con.execute("INSERT INTO candidate_nodes (candidate_id,tree_node_id,query_id,hit_on) VALUES (?,?,?,?)",
+                    (cid, tree, qid, "2026-12-25"))
+
+    # 1) P1 fixture C01
+    _sim38 = _dc38.simulate_delivery_days(_fx38["pools"], _cfg38["card"], 5)
+    check("V4.3-P1: fixture_inventory 稳定输出 满额2批/5批缺3家/非特效2/特效33/渠道68/通配45",
+          _sim38["full_days"] == 2 and _sim38["non_anim_gap_5d"] == 3
+          and _fx38["pools"]["terminal_non_anim"] == 2 and _fx38["pools"]["terminal_anim"] == 33
+          and _fx38["pools"]["channel_regular"] == 68
+          and _fx38["pools"]["terminal_catch_all"] + _fx38["pools"]["channel_catch_all"] == 45,
+          str(_sim38["batch_totals"]))
+    _pl38fixture = _pl38.build_plan("fill", _cfg38, 100, 0, 35, 68, 22, 40, 100, True, 3,
+                                    pools=_fx38["pools"])
+    check("V4.3-P1: plan.py 基线样例第③行 = 非特效2/特效33/渠道68/通配45/满额2天/缺3家",
+          "实际可出卡常规池：非特效终端 2 / 特效终端 33 / 渠道 68｜通配候补 45" in _pl38fixture[3]
+          and "按当前配额满额可出 2 天（连出 5 批缺非特效终端 3 家）" in _pl38fixture[3]
+          and len(_pl38fixture) == 6,
+          _pl38fixture[3])
+
+    # 2) C04 汇总 vs 真实选卡无写入对账
+    _db38c = _newdb38("c04")
+    _c38c = _sq38.connect(str(_db38c)); _c38c.row_factory = _sq38.Row
+    for _i in range(5):
+        _mk38(_c38c, 900 + _i, "anim-c04-%d.com" % _i, emails="info@anim-c04-%d.com" % _i,
+              verified_email="info@anim-c04-%d.com" % _i, verify_status="safe",
+              fetched=1, tree_node_id="industry/animatronics", status="enriched")
+    for _i in range(3):
+        _mk38(_c38c, 910 + _i, "nonanim-c04-%d.com" % _i, emails="info@nonanim-c04-%d.com" % _i,
+              verified_email="info@nonanim-c04-%d.com" % _i, verify_status="safe",
+              fetched=1, status="enriched")
+    for _i in range(4):
+        _mk38(_c38c, 920 + _i, "chan-c04-%d.com" % _i, emails="sales@chan-c04-%d.com" % _i,
+              verified_email="sales@chan-c04-%d.com" % _i, verify_status="safe",
+              fetched=1, bucket="channel_parked", status="enriched",
+              tree_node_id=("industry/animatronics" if _i == 3 else "industry/robotics"))
+    _c38c.commit()
+    _fc38 = _pl38.delivery_forecast(_c38c, mode_cfg=_cfg38)
+    _before38 = [_c38c.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]]
+    _after38 = [_c38c.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]]
+    check("V4.3-P1/C04: compare_delivery_simulation 返回差异明细且标记估算",
+          _fc38["is_estimate"] is True and _fc38["consistent"] is False
+          and isinstance(_fc38["diffs"], list) and len(_fc38["diffs"]) > 0
+          and _fc38["diffs"][0].get("field") in
+              ("terminal", "terminal_anim", "terminal_non_anim", "terminal_catch_all",
+               "channel", "channel_catch_all", "total", "full_days")
+          and _before38 == _after38,
+          str(_fc38["diffs"][:2]))
+    _sim38e = dict(_fc38["simulated"]); _sim38e["is_estimate"] = True; _sim38e["diffs"] = len(_fc38["diffs"])
+    _pl38est = _pl38.build_plan("fill", _cfg38, 100, 0, 35, 68, 22, 40, 100, True, 3,
+                                pools=_fx38["pools"], sim=_sim38e)
+    check("V4.3-P1/C04: 不一致时计划文本只标『估算』不自动阻止补货",
+          "估算：与真实选卡差异" in _pl38est[3] and "不用于自动阻止补货" in _pl38est[3],
+          _pl38est[3])
+    _c38c.close()
+
+    # 3) P2 主轨缺口建议（observe 只读，C02/C03）
+    _db38p = _newdb38("gap")
+    _c38p = _sq38.connect(str(_db38p)); _c38p.row_factory = _sq38.Row
+    _mk38(_c38p, 701, "newco-robotics.com", emails="info@newco-robotics.com", f_what="robot builder")
+    _mk38(_c38p, 702, "anim-robotics.com", emails="info@anim-robotics.com",
+          tree_node_id="industry/animatronics", f_what="animatronic builder")
+    _mk38(_c38p, 703, "catch-robotics.com", emails="info@catch-robotics.com", verify_status="catch_all")
+    _mk38(_c38p, 704, "iran-robotics.com", emails="info@iran-robotics.com", location="伊朗")
+    _mk38(_c38p, 705, "formonly-robotics.com", emails="", verified_email="")
+    _c38p.commit()
+    _orig_verify38 = _va38.verify
+    _va38.verify = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("verify must not run"))
+    try:
+        _gap38 = _va38.gap_verify_plan(
+            _c38p, mode_cfg=_cfg38, inventory=_fx38["pools"], sim=_sim38, daily=40, instant=100,
+            ok=True, reserve_daily=0, max_domains=5)
+        _gap38_b0 = _va38.gap_verify_plan(
+            _c38p, mode_cfg=_cfg38, inventory=_fx38["pools"], sim=_sim38, daily=0, instant=100,
+            ok=True, max_domains=5)
+        _gap38_bad = _va38.gap_verify_plan(
+            _c38p, mode_cfg=_cfg38, inventory=_fx38["pools"], sim=_sim38, daily=40,
+            ok=False, max_domains=5)
+        _gap38_ng = _va38.gap_verify_plan(
+            _c38p, mode_cfg=_cfg38, inventory=_fx38["pools"], sim=_sim38, daily=40,
+            ok=True, max_domains=5, prior_no_gain=2)
+        _sim_ok = dict(_sim38); _sim_ok["non_anim_gap_5d"] = 0
+        _gap38_ok = _va38.gap_verify_plan(
+            _c38p, mode_cfg=_cfg38, inventory=_fx38["pools"], sim=_sim_ok, daily=40,
+            ok=True, max_domains=5)
+    finally:
+        _va38.verify = _orig_verify38
+    check("V4.3-P2/C02: observe 只读建议只选非特效终端、排重主域、不猜邮/不动 instant/不调 verify",
+          _gap38["policy"] == "observe" and _gap38["auto_verify"] is False
+          and _gap38["allow_instant"] is False and _gap38["allow_guess"] is False
+          and _gap38["request_cap"] == 1
+          and [c["candidate_id"] for c in _gap38["candidates"]] == [701]
+          and _gap38["candidates"][0]["priority_email"] == "info@newco-robotics.com"
+          and _gap38["stop_reason"] == "observe_only",
+          str(_gap38)[:500])
+    check("V4.3-P2/C02: 余额0/余额不可读/连续两轮无新增/库存已足 分别给出明确停止原因",
+          _gap38_b0["stop_reason"] == "budget_unavailable"
+          and _gap38_b0["request_cap"] == 0
+          and _gap38_bad["stop_reason"] == "quota_unreadable"
+          and _gap38_ng["stop_reason"] == "two_rounds_no_gain"
+          and _gap38_ok["stop_reason"] == "inventory_sufficient"
+          and _gap38_ok["request_cap"] == 0,
+          "%s/%s/%s/%s" % (_gap38_b0["stop_reason"], _gap38_bad["stop_reason"],
+                           _gap38_ng["stop_reason"], _gap38_ok["stop_reason"]))
+    _c38p.execute("DELETE FROM candidates"); _c38p.commit()
+    _gap38_none = _va38.gap_verify_plan(
+        _c38p, mode_cfg=_cfg38, inventory=_fx38["pools"], sim=_sim38, daily=40, ok=True)
+    check("V4.3-P2/C02: 缺口存在但无合格待验候选 → no_qualified_candidates（不发验证）",
+          _gap38_none["stop_reason"] == "no_qualified_candidates"
+          and _gap38_none["candidates"] == [] and _gap38_none["request_cap"] == 0,
+          _gap38_none["stop_reason"])
+    _c38p.close()
+    # CLI --gap-suggest 只读、绝不输出 --budget 0、不调 verify
+    _db38cli = _newdb38("gapcli")
+    _c38cli = _sq38.connect(str(_db38cli)); _c38cli.row_factory = _sq38.Row
+    _mk38(_c38cli, 801, "cli-robotics.com", emails="info@cli-robotics.com", f_what="robot builder")
+    _c38cli.commit(); _c38cli.close()
+    _orig_q38, _orig_v38, _orig_argv38, _orig_db38 = _va38.quota, _va38.verify, sys.argv, _va38.DB
+    _called38 = [0]
+    _va38.quota = lambda: (0, 100, True)
+    _va38.verify = lambda *a, **k: (_called38.__setitem__(0, 1) or ("valid", {}))
+    _buf38 = _io38.StringIO()
+    try:
+        _va38.DB = _db38cli
+        sys.argv = ["verify_api.py", "--gap-suggest", "--db", str(_db38cli)]
+        with _ctx38.redirect_stdout(_buf38):
+            _rc38 = _va38.main()
+    finally:
+        _va38.quota, _va38.verify, sys.argv, _va38.DB = _orig_q38, _orig_v38, _orig_argv38, _orig_db38
+    _out38 = _buf38.getvalue()
+    check("V4.3-P2/C02: verify_api --gap-suggest 只读输出观察建议，不传 --budget 0 不触发验证",
+          _rc38 == 0 and "observe" in _out38 and "auto_verify=False" in _out38
+          and "allow_instant=False" in _out38 and "allow_guess=False" in _out38
+          and "--budget 0" not in _out38 and _called38[0] == 0,
+          _out38[:400])
+
+    # 连续两轮无新增（usage_log 两日 + 仅 catch_all 无新增）→ 自动暂停；退订黑名单过滤
+    _db38ng = _newdb38("nogain")
+    _c38ng = _sq38.connect(str(_db38ng)); _c38ng.row_factory = _sq38.Row
+    _mk38(_c38ng, 901, "unsub-robotics.com", emails="info@unsub-robotics.com", f_what="robot builder")
+    _mk38(_c38ng, 902, "catch2-robotics.com", emails="info@catch2-robotics.com", verify_status="catch_all",
+          verified_on="2026-12-24")
+    try:
+        _c38ng.execute("INSERT INTO usage_log (day) VALUES ('2026-12-24'),('2026-12-25')")
+    except Exception:
+        _c38ng.execute("CREATE TABLE usage_log (day TEXT)")
+        _c38ng.execute("INSERT INTO usage_log (day) VALUES ('2026-12-24'),('2026-12-25')")
+    _c38ng.commit()
+    _gap38_ng2 = _va38.gap_verify_plan(
+        _c38ng, mode_cfg=_cfg38, inventory=_fx38["pools"], sim=_sim38, daily=40, ok=True)
+    check("V4.3-P2/C03: usage_log 连续两轮无新增可出卡记录（catch_all 不算新增）→ 自动暂停",
+          _gap38_ng2["stop_reason"] == "two_rounds_no_gain"
+          and _gap38_ng2["prior_no_gain"] == 2 and _gap38_ng2["request_cap"] == 0,
+          "%s prior=%s" % (_gap38_ng2["stop_reason"], _gap38_ng2.get("prior_no_gain")))
+    _c38ng.execute("CREATE TABLE IF NOT EXISTS unsubscribe_blacklist "
+                   "(email TEXT, root_domain TEXT, added_on TEXT, reason TEXT)")
+    _c38ng.execute("INSERT INTO unsubscribe_blacklist (email,root_domain,added_on,reason) "
+                   "VALUES ('info@unsub-robotics.com','unsub-robotics.com','2026-12-25','退订')")
+    _c38ng.commit()
+    _gap38_unsub = _va38.gap_verify_plan(
+        _c38ng, mode_cfg=_cfg38, inventory=_fx38["pools"], sim=_sim38, daily=40,
+        ok=True, prior_no_gain=0)
+    check("V4.3-P2/C03: 退订黑名单候选被排除，不因缺口放松门禁",
+          _gap38_unsub["stop_reason"] == "no_qualified_candidates"
+          and _gap38_unsub["candidates"] == [],
+          _gap38_unsub["stop_reason"])
+    _c38ng.close()
+
+    # 4) B04 外部请求发出前记账（失败也计数）
+    _hooks38 = []
+    _usage38 = {"total": 0, "by_kind": {}}
+    _orig_open38 = _ht38.urllib.request.urlopen
+    def _boom38(*a, **k):
+        raise RuntimeError("net down")
+    _ht38.urllib.request.urlopen = _boom38
+    try:
+        try:
+            _ht38.tv("q", "k", on_request=lambda p: _hooks38.append(p), usage=_usage38)
+        except RuntimeError:
+            pass
+    finally:
+        _ht38.urllib.request.urlopen = _orig_open38
+    check("V4.3-B04: harvest_tv 请求发出前记账（网络失败仍计 1 次并回调）",
+          len(_hooks38) == 1 and _hooks38[0].get("kind") == "search"
+          and _usage38["by_kind"].get("search") == 1 and _usage38["total"] == 1,
+          "%s %s" % (_hooks38, _usage38))
+    _hooks38b = []
+    _usage38b = {"total": 0, "by_kind": {}}
+    _orig_swf38 = _eh38.wsc.search_with_fallback
+    _eh38.wsc.search_with_fallback = _boom38
+    try:
+        try:
+            _eh38.tv_rot("q", ["k"], on_request=lambda p: _hooks38b.append(p), usage=_usage38b)
+        except RuntimeError:
+            pass
+    finally:
+        _eh38.wsc.search_with_fallback = _orig_swf38
+    check("V4.3-B04: email_hunt 备用搜索发出前记账（降级路径同样先计 1 次）",
+          len(_hooks38b) == 1 and _usage38b["by_kind"].get("search") == 1,
+          "%s %s" % (_hooks38b, _usage38b))
+    _hooks38c = []
+    _usage38c = {"total": 0, "by_kind": {}}
+    _orig_open38b = _dp38.urllib.request.urlopen
+    _dp38.urllib.request.urlopen = _boom38
+    try:
+        try:
+            _dp38.get("https://x.test/", on_request=lambda p: _hooks38c.append(p), usage=_usage38c)
+        except Exception:
+            pass
+    finally:
+        _dp38.urllib.request.urlopen = _orig_open38b
+    check("V4.3-B04: deep_probe 页面请求发出前记账（TLS 降级重试各计 1 次）",
+          len(_hooks38c) >= 1 and _usage38c["by_kind"].get("page", 0) >= 1,
+          "%s %s" % (len(_hooks38c), _usage38c))
+
+    # 5) B05 批内隔离/空集保护 + fill_cc_tld/分类/补邮
+    _db38s = _newdb38("scope")
+    _c38s = _sq38.connect(str(_db38s)); _c38s.row_factory = _sq38.Row
+    _mk38(_c38s, 601, "shared-robotics.de", bucket="unknown", location="", f_what="robot builder", summary="Authorized distributor of servo motors")
+    _mk38(_c38s, 602, "alpha-robotics.de", bucket="unknown", location="", f_what="robot builder", summary="robot builder")
+    _mk38(_c38s, 603, "bravo-robotics.de", bucket="unknown", location="", f_what="robot builder", summary="Authorized distributor of servo motors")
+    _mk38(_c38s, 604, "hist-robotics.de", bucket="unknown", location="", f_what="robot builder", summary="Authorized distributor of servo motors")
+    _mk38(_c38s, 605, "delta-robotics.de", bucket="unknown", location="", f_what="robot builder", summary="Authorized distributor of servo motors")
+    for cid, qid, bid in ((601, 91, 1), (602, 91, 1), (603, 92, 2), (604, 93, 3), (605, 92, 2)):
+        _link38(_c38s, cid, qid, bid)
+    _c38s.commit()
+    # enrich: 只 A 批，B/历史逐字段不变；ccTLD 补国也仅 A
+    _calls38 = [0]
+    def _fake_en38(rec):
+        _calls38[0] += 1
+        return {"title": "T", "summary": "S", "servo_hits": 1, "suppliers": "",
+                "emails": "info@" + rec["domain"], "score": 2, "ok_pages": 1}
+    _orig_en38 = _ec38.enrich_one
+    _ec38.enrich_one = _fake_en38
+    try:
+        _rc38e = _ec38.run(limit=10, db_path=_db38s, workers=1, batch_id=1)
+    finally:
+        _ec38.enrich_one = _orig_en38
+    _snap38 = {r["id"]: dict(r) for r in _c38s.execute(
+        "SELECT id,domain,location,fetched,emails,summary,status FROM candidates")}
+    check("V4.3-B05: enrich --batch-id 只处理 A 批（含 ccTLD 补国），B/历史零改动",
+          _rc38e == 0 and _calls38[0] == 2
+          and _snap38[601]["fetched"] == 1 and _snap38[602]["fetched"] == 1
+          and _snap38[601]["location"] == "德国" and _snap38[602]["location"] == "德国"
+          and _snap38[603]["fetched"] == 0 and _snap38[603]["emails"] == "" and _snap38[603]["location"] == ""
+          and _snap38[604]["fetched"] == 0 and _snap38[605]["fetched"] == 0,
+          str({k: (v["fetched"], v["location"], v["emails"]) for k, v in _snap38.items()}))
+    _calls38[0] = 0
+    _orig_en38 = _ec38.enrich_one
+    _ec38.enrich_one = _fake_en38
+    try:
+        _rc38e0 = _ec38.run(limit=10, db_path=_db38s, workers=1, batch_id=999)
+        _rc38e1 = _ec38.run(limit=10, db_path=_db38s, workers=1, domains=[])
+    finally:
+        _ec38.enrich_one = _orig_en38
+    _c38s.execute("UPDATE candidates SET location='' WHERE id=605"); _c38s.commit()
+    _ncc38 = _ec38.fill_cc_tld(_c38s, only_ids=[])
+    check("V4.3-B05: enrich 空批/空域名/fill_cc_tld 空集均直接返回，不回退全库",
+          _rc38e0 == 0 and _rc38e1 == 0 and _calls38[0] == 0 and _ncc38 == 0
+          and _c38s.execute("SELECT location FROM candidates WHERE id=605").fetchone()[0] == "",
+          f"rc={_rc38e0},{_rc38e1} calls={_calls38[0]} ncc={_ncc38}")
+    # classify --write 只改 A 批
+    _c38s.execute("UPDATE candidates SET f_what='', summary=CASE WHEN id=602 THEN 'robot arm manufacturer' ELSE 'Authorized distributor of servo motors' END")
+    _c38s.commit()
+    _orig_argv38 = sys.argv
+    try:
+        sys.argv = ["classify.py", "--write", "--db", str(_db38s), "--batch-id", "1"]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38cl = _cl38.main()
+        _cl38_after = {r["id"]: r["bucket"] for r in _c38s.execute("SELECT id,bucket FROM candidates")}
+        sys.argv = ["classify.py", "--write", "--db", str(_db38s), "--batch-id", "999"]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38cl0 = _cl38.main()
+        sys.argv = ["classify.py", "--write", "--db", str(_db38s), "--domains", ""]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38cl1 = _cl38.main()
+        _cl38_after2 = {r["id"]: r["bucket"] for r in _c38s.execute("SELECT id,bucket FROM candidates")}
+    finally:
+        sys.argv = _orig_argv38
+    check("V4.3-B05: classify --batch-id 只改 A 批 bucket，B/历史不动；空批/空域名不回退全库",
+          _rc38cl == 0 and _rc38cl0 == 0 and _rc38cl1 == 0
+          and _cl38_after[601] == "channel_parked" and _cl38_after[602] != "unknown"
+          and _cl38_after[603] == "unknown" and _cl38_after[604] == "unknown"
+          and _cl38_after[605] == "unknown" and _cl38_after2 == _cl38_after,
+          str(_cl38_after))
+    # deep_probe --batch-id 只写 A 批 id（B 不被连带改写）
+    _c38s.execute("UPDATE candidates SET emails='', fetched=0, status='new', f_what='robot builder' WHERE id IN (601,602,603)"); _c38s.commit()
+    _probe_calls38 = []
+    _orig_probe38 = _dp38.probe
+    _dp38.probe = lambda d: (_probe_calls38.append(d) or {
+        "domain": d, "emails": {"deep@shared-robotics.de"}, "form": None,
+        "context": {}, "pages": 1})
+    _orig_argv38 = sys.argv
+    try:
+        sys.argv = ["deep_probe.py", "--write", "--db", str(_db38s), "--batch-id", "1"]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38dp = _dp38.main()
+        _dp_after = {r["id"]: (r["emails"], r["status"]) for r in
+                     _c38s.execute("SELECT id,emails,status FROM candidates WHERE id IN (601,603)")}
+        _probe_calls38.clear()
+        sys.argv = ["deep_probe.py", "--write", "--db", str(_db38s), "--batch-id", "999"]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38dp0 = _dp38.main()
+        sys.argv = ["deep_probe.py", "--write", "--db", str(_db38s), "--domains", ""]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38dp1 = _dp38.main()
+    finally:
+        sys.argv = _orig_argv38
+        _dp38.probe = _orig_probe38
+    check("V4.3-B05: deep_probe 批内写回按候选 ID 二次约束（B 不被连带改写）；空集不扫全库",
+          _rc38dp == 0 and _rc38dp0 == 0 and _rc38dp1 == 0
+          and _dp_after[601][0] == "deep@shared-robotics.de"
+          and _dp_after[603][0] == "" and _probe_calls38 == [],
+          f"{_dp_after} calls={_probe_calls38}")
+    # email_hunt 补邮与 infer-dm 批内隔离
+    _c38s.execute("UPDATE candidates SET emails='', inferred_dm='' WHERE id IN (601,602,603)"); _c38s.commit()
+    _hunt_calls38 = []
+    _orig_hunt38, _orig_keys38, _orig_inf38 = _eh38.hunt, _eh38.load_keys, _eh38.infer_dm_one
+    _eh38.load_keys = lambda: ["k38"]
+    _eh38.hunt = lambda dom, name, keys: (
+        _hunt_calls38.append(dom) or (["found@" + dom], ""))
+    _orig_argv38 = sys.argv
+    try:
+        sys.argv = ["email_hunt.py", "--db", str(_db38s), "--batch-id", "1"]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38eh = _eh38.main()
+        _eh_after = {r["id"]: r["emails"] for r in
+                     _c38s.execute("SELECT id,emails FROM candidates WHERE id IN (601,602,603)")}
+        _hunt_calls38.clear()
+        sys.argv = ["email_hunt.py", "--db", str(_db38s), "--batch-id", "999"]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38eh0 = _eh38.main()
+        sys.argv = ["email_hunt.py", "--db", str(_db38s), "--domains", ""]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38eh1 = _eh38.main()
+    finally:
+        sys.argv = _orig_argv38
+    check("V4.3-B05: email_hunt 补邮只处理 A 批（同域 B 不动）；空批/空域名不回退全库",
+          _rc38eh == 0 and _rc38eh0 == 0 and _rc38eh1 == 0
+          and _eh_after[602] == "found@alpha-robotics.de"
+          and _eh_after[603] == "" and _hunt_calls38 == [],
+          f"{_eh_after} calls={_hunt_calls38}")
+    _inf_calls38 = []
+    _c38s.execute("UPDATE candidates SET bucket='terminal', location='德国', f_what='robot builder', f_contact='', hunter_name='', verify_status='', verified_on='' WHERE id IN (601,602,603)")
+    _c38s.commit()
+    _eh38.infer_dm_one = lambda row, keys: (_inf_calls38.append(row["id"]) or {
+        "name": "John Doe", "title": "CTO", "email": "john@" + row["domain"],
+        "emails": ["john@" + row["domain"]], "source": "test"})
+    try:
+        _rc38inf = _eh38.run_infer_dm(limit=10, db_path=_db38s, only_ids="601")
+        _rc38inf0 = _eh38.run_infer_dm(limit=10, db_path=_db38s, only_ids="")
+        _rc38inf9 = _eh38.run_infer_dm(limit=10, db_path=_db38s, only_ids="999")
+    finally:
+        _eh38.hunt, _eh38.load_keys, _eh38.infer_dm_one = _orig_hunt38, _orig_keys38, _orig_inf38
+    _inf_after = {r["id"]: bool(r["inferred_dm"]) for r in
+                  _c38s.execute("SELECT id,inferred_dm FROM candidates WHERE id IN (601,602,603)")}
+    check("V4.3-B05: email_hunt --infer-dm 批内隔离（仅 601）+ 空集/不存在 ID 直接返回",
+          _rc38inf == 0 and _rc38inf0 == 0 and _rc38inf9 == 0
+          and _inf_calls38 == [601] and _inf_after[601] is True
+          and _inf_after[602] is False and _inf_after[603] is False,
+          f"calls={_inf_calls38} after={_inf_after}")
+    _c38s.close()
+
+    # 6) harvest 精确 query_ids / 空批不扫全库 / usage-json
+    _db38h = _newdb38("harvest")
+    _c38h = _sq38.connect(str(_db38h)); _c38h.row_factory = _sq38.Row
+    _c38h.execute("INSERT INTO query_queue (id,tree_node_id,bucket_hint,query,status,batch_id,approval_status) VALUES (11,'industry/robotics','terminal','qa','pending',1,'approved')")
+    _c38h.execute("INSERT INTO query_queue (id,tree_node_id,bucket_hint,query,status,batch_id,approval_status) VALUES (12,'industry/robotics','terminal','qb','pending',2,'approved')")
+    _c38h.execute("INSERT INTO query_queue (id,tree_node_id,bucket_hint,query,status,batch_id,approval_status) VALUES (13,'industry/robotics','terminal','qc','pending',1,'pending_approval')")
+    _c38h.commit(); _c38h.close()
+    _tv_calls38 = []
+    _orig_keys38h, _orig_tv38h, _orig_sleep38h = _ht38.keys, _ht38.tv, _ht38.time.sleep
+    _ht38.keys = lambda: ["k"]
+    def _fake_tv38(q, k, n=15):
+        _tv_calls38.append(q)
+        _ht38._usage_tick(None, "search", "tavily")
+        return [{"url": "https://new-v43.com/x", "title": "New"}]
+    _ht38.tv = _fake_tv38
+    _ht38.time.sleep = lambda *a: None
+    _orig_argv38 = sys.argv
+    _u38path = _td33 / "v43_usage.json"
+    try:
+        sys.argv = ["harvest_tavily.py", "--db", str(_db38h), "--batch-id", "999"]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38h0 = _ht38.main()
+        _tv_calls38.clear()
+        sys.argv = ["harvest_tavily.py", "--db", str(_db38h), "--query-ids", "13"]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38h1 = _ht38.main()
+        sys.argv = ["harvest_tavily.py", "--db", str(_db38h), "--query-ids", "11",
+                    "--usage-json", str(_u38path)]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38h2 = _ht38.main()
+    finally:
+        sys.argv = _orig_argv38
+        _ht38.keys, _ht38.tv, _ht38.time.sleep = _orig_keys38h, _orig_tv38h, _orig_sleep38h
+    _c38h = _sq38.connect(str(_db38h)); _c38h.row_factory = _sq38.Row
+    _qstat38 = {r["id"]: r["status"] for r in _c38h.execute("SELECT id,status FROM query_queue")}
+    _c38h.close()
+    _u38 = _j38.loads(_u38path.read_text(encoding="utf-8")) if _u38path.exists() else {}
+    check("V4.3-B05/B04: harvest 空批/仅待审批词零请求；--query-ids 精确只跑 11；usage-json 记账 1 次",
+          _rc38h0 == 0 and _rc38h1 == 0 and _rc38h2 == 0
+          and _tv_calls38 == ["qa"] and _qstat38.get(11) == "done"
+          and _qstat38.get(12) == "pending" and _qstat38.get(13) == "pending"
+          and _u38.get("total") == 1 and _u38.get("by_kind", {}).get("search") == 1,
+          f"rc={_rc38h0},{_rc38h1},{_rc38h2} tv={_tv_calls38} q={_qstat38} usage={_u38}")
+
+    # 7) B06 空路径/主影同路径拒绝，零写零联网
+    _b38same = _newdb38("b06")
+    _orig_argv38 = sys.argv
+    _orig_keys38b, _orig_tv38b = _ht38.keys, _ht38.tv
+    _ht38.keys = lambda: ["k"]; _ht38.tv = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("must not net"))
+    try:
+        sys.argv = ["harvest_tavily.py", "--db", str(_b38same), "--exclude-db", str(_b38same)]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38same = _ht38.main()
+        sys.argv = ["harvest_tavily.py", "--db", ""]
+        with _ctx38.redirect_stdout(_io38.StringIO()):
+            _rc38empty = _ht38.main()
+    finally:
+        sys.argv = _orig_argv38
+        _ht38.keys, _ht38.tv = _orig_keys38b, _orig_tv38b
+    _rc38_ec_empty = _ec38.run(limit=5, db_path="")
+    _rc38_eh_empty = _eh38.run_infer_dm(limit=5, db_path="")
+    _rc38inf_strict = _eh38.run_infer_dm(limit=5, db_path=_b38same, strict_scope=True)
+    check("V4.3-B06: 主影同路径/空库路径拒绝执行；strict-scope 缺范围参数报错；零联网",
+          _rc38same == 2 and _rc38empty == 2 and _rc38_ec_empty == 2
+          and _rc38_eh_empty == 2 and _rc38inf_strict == 2,
+          f"{_rc38same},{_rc38empty},{_rc38_ec_empty},{_rc38_eh_empty},{_rc38inf_strict}")
+    # 8) 旧调用零回归（新参数默认 None / 旧签名行为）
+    import inspect as _ins38
+    _sig38 = _ins38.signature(_ec38.run)
+    check("V4.3-S2: 共享脚本新增范围参数默认均关闭（None/False），旧调用 100% 保持行为",
+          _sig38.parameters["only_ids"].default is None
+          and _sig38.parameters["batch_id"].default is None
+          and _sig38.parameters["query_ids"].default is None
+          and _sig38.parameters["strict_scope"].default is False
+          and _ins38.signature(_eh38.run_infer_dm).parameters["only_ids"].default is None
+          and _ins38.signature(_eh38.run_infer_dm).parameters["strict_scope"].default is False
+          and _ins38.signature(_ht38.take).parameters["query_ids"].default is None
+          and _ins38.signature(_dp38.select_pool).parameters["only_ids"].default is None
+          and _ins38.signature(_dc38.simulate_delivery_days).parameters["max_batches"].default == 5,
+          "ok")
+
     _sh33.rmtree(_td33, ignore_errors=True)
     return 1 if FAILED else 0
 

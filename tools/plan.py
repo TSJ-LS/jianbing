@@ -75,8 +75,19 @@ def inventory_pools(con):
     return _dc.eligible_inventory(con, min_score=0)
 
 
+def delivery_forecast(con, mode_cfg=None, max_batches=5, min_score=0, card_date=None):
+    """P1/C04：库存 + 汇总推演 + 真实选卡无写入连续取样对账（供总控/回归复用）。"""
+    import daily_card as _dc
+    if mode_cfg is None:
+        _name, mode_cfg = load_mode()
+    card_cfg = (mode_cfg or {}).get("card", {})
+    return _dc.compare_delivery_simulation(
+        con, card_cfg, max_batches=max_batches, card_date=card_date, min_score=min_score)
+
+
 def build_plan(mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
-               daily, instant, ok, key_count, pools=None, sim=None, inventory=None):
+               daily, instant, ok, key_count, pools=None, sim=None, inventory=None,
+               gap_plan=None):
     """返回 6 行计划文本；纯函数，方便回归测试。pools 可由 daily_card.eligible_inventory 传入。"""
     card = mode_cfg.get("card", {})
     harvest = mode_cfg.get("harvest", {})
@@ -121,14 +132,24 @@ def build_plan(mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
     _cr = int(pools.get("channel_regular", 0) or 0)
     _ca = int(pools.get("terminal_catch_all", 0) or 0) + int(pools.get("channel_catch_all", 0) or 0)
 
+    _est = ""
+    if sim.get("is_estimate"):
+        _est = "（估算：与真实选卡差异 %s 项，未一致前不用于自动阻止补货）" % int(sim.get("diffs", 0) or 0)
+    _gh = ""
+    if gap_plan:
+        try:
+            import verify_api as _va_g
+            _gh = "｜" + _va_g.format_gap_hint(gap_plan)
+        except Exception:
+            _gh = ""
     return [
         f"模式={mode_name}｜理论日容={key_count}×{DAILY_PER_KEY}={theoretical}",
         f"① 毛坯池 {raw} 家（目标 {raw_low}–{raw_high}）→ {harvest_act}",
         f"② 待验池 {verify_n} 家（目标 {low}–{high}，按理论日容×系数）→ {pool_act}",
         f"③ 实际可出卡常规池：非特效终端 {_nn} / 特效终端 {_na} / 渠道 {_cr}｜通配候补 {_ca}"
         f"｜按当前配额满额可出 {int(sim.get('full_days', 0))} 天"
-        f"（连出 5 批缺非特效终端 {int(sim.get('non_anim_gap_5d', 0))} 家）",
-        f"④ Reoon 实时：daily={daily} instant={instant} ok={ok}｜{verify_act}",
+        f"（连出 5 批缺非特效终端 {int(sim.get('non_anim_gap_5d', 0))} 家）{_est}",
+        f"④ Reoon 实时：daily={daily} instant={instant} ok={ok}｜{verify_act}{_gh}",
         f"⑤ 出卡：终端 {int(card.get('terminal', 6))} / 渠道≤{int(card.get('channel_cap', 4))} "
         f"/ 封顶 {int(card.get('cap', 10))} / catch_all≤{int(card.get('catch_all_cap', 1))}",
     ]
@@ -143,11 +164,29 @@ def main():
     try:
         raw, verify_n, inv_t, inv_c, ca_term = pool_counts(con)
         inv = inventory_pools(con)
+        fc = delivery_forecast(con, mode_cfg=cfg)
     finally:
         con.close()
     daily, instant, ok, key_count = get_quota()
+    gap_plan = None
+    try:
+        import verify_api as _va
+        con_g = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+        try:
+            gap_plan = _va.gap_verify_plan(
+                con_g, mode_name=name, mode_cfg=cfg, inventory=inv,
+                sim=fc.get("simulated"), daily=daily, instant=instant,
+                ok=ok, key_count=key_count)
+        finally:
+            con_g.close()
+    except Exception:
+        gap_plan = None
+    sim_out = dict(fc.get("simulated") or {})
+    sim_out["is_estimate"] = fc.get("is_estimate")
+    sim_out["diffs"] = len(fc.get("diffs") or [])
     for line in build_plan(name, cfg, raw, verify_n, inv_t, inv_c, ca_term,
-                           daily, instant, ok, key_count, pools=inv):
+                           daily, instant, ok, key_count, pools=inv,
+                           sim=sim_out, gap_plan=gap_plan):
         print(line)
 
 

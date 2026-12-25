@@ -18,6 +18,7 @@ import json
 import re
 import sqlite3
 import sys
+import threading
 import time
 import urllib.request
 from datetime import date
@@ -31,6 +32,52 @@ DB = ROOT / "02-线索" / "leads.db"
 CFG = ROOT / "tools" / "sources.json"
 MODE_FILE = ROOT / "tools" / "mode.json"
 LOW_WATERMARK = 12
+
+NET_USAGE = {"total": 0, "by_kind": {}}
+_USAGE_LOCK = threading.Lock()
+
+
+def reset_usage():
+    with _USAGE_LOCK:
+        NET_USAGE["total"] = 0
+        NET_USAGE["by_kind"] = {}
+
+
+def _usage_tick(usage, kind, provider="", on_request=None, meta=None):
+    """外部请求发出前记账（B04）：全局 NET_USAGE + 可选 usage dict + on_request 回调。"""
+    payload = {"kind": kind, "provider": provider, "n": 1}
+    if meta:
+        payload.update(meta)
+    with _USAGE_LOCK:
+        target = usage if isinstance(usage, dict) else NET_USAGE
+        target["total"] = int(target.get("total", 0) or 0) + 1
+        by = target.setdefault("by_kind", {})
+        by[kind] = int(by.get(kind, 0) or 0) + 1
+        if usage is not None and usage is not NET_USAGE:
+            NET_USAGE["total"] = int(NET_USAGE.get("total", 0) or 0) + 1
+            nb = NET_USAGE.setdefault("by_kind", {})
+            nb[kind] = int(nb.get(kind, 0) or 0) + 1
+    if on_request is not None:
+        try:
+            on_request(payload)
+        except TypeError:
+            try:
+                on_request(kind, provider)
+            except TypeError:
+                on_request(kind)
+    return payload
+
+
+def _dump_usage(path, usage=None):
+    if not path:
+        return
+    try:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(usage if isinstance(usage, dict) else NET_USAGE,
+                                ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def load_mode(path=None, active=None):
@@ -68,7 +115,8 @@ def keys():
     return out
 
 
-def tv(q, k, n=15):
+def tv(q, k, n=15, on_request=None, usage=None):
+    _usage_tick(usage, "search", "tavily", on_request=on_request, meta={"n_results": n})
     body = json.dumps({"query": q, "max_results": n,
                        "search_depth": "advanced"}).encode()
     req = urllib.request.Request("https://api.tavily.com/search", data=body,
@@ -132,8 +180,36 @@ def queue_status(con):
     print(f"  pending 合计：{n} 条 → 约 {days:.1f} 天（每天 12 条）{tail}")
 
 
-def take(con, n_term, n_chan, batch_id=None):
+def _query_id_list(v):
+    if v is None:
+        return None
+    out = []
+    for x in (v if isinstance(v, (list, tuple, set)) else str(v).split(",")):
+        s = str(x).strip()
+        if s:
+            try:
+                out.append(int(s))
+            except ValueError:
+                pass
+    return list(dict.fromkeys(out))
+
+
+def take(con, n_term, n_chan, batch_id=None, query_ids=None):
     _ap = _approved_sql(con)
+    if query_ids is not None:
+        ids = _query_id_list(query_ids) or []
+        if not ids:
+            return []
+        ph = ",".join("?" * len(ids))
+        sql = "SELECT * FROM query_queue WHERE status='pending' AND id IN (%s)" % ph + _ap
+        params = list(ids)
+        if batch_id is not None:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
+            if "batch_id" not in cols:
+                return []
+            sql += " AND batch_id=?"
+            params.append(int(batch_id))
+        return list(con.execute(sql + " ORDER BY id", tuple(params)))
     if batch_id is not None:
         cols = {r[1] for r in con.execute("PRAGMA table_info(query_queue)")}
         if "batch_id" not in cols:
@@ -195,14 +271,37 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="不写库、不标记队列")
     ap.add_argument("--queue-status", action="store_true")
     ap.add_argument("--source", default="", help="旧接口：直接跑 sources.json 里的源")
-    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
-    ap.add_argument("--exclude-db", default="",
+    ap.add_argument("--db", default=None, help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
+    ap.add_argument("--exclude-db", default=None,
                     help="只读参考库：其 candidates/leads 的 root_domain 并入 known 去重集")
     ap.add_argument("--batch-id", type=int, default=None,
-                    help="只消费该 batch_id 的 pending 且已审批查询词")
+                    help="只消费该 batch_id 的 pending 且已审批查询词（空批直接返回，不扫全库）")
+    ap.add_argument("--query-ids", "--only-query-ids", dest="query_ids", default=None,
+                    help="批内精确选词：只消费这些 query_queue id（逗号分隔；空集直接返回）")
+    ap.add_argument("--strict-scope", action="store_true",
+                    help="加速路径强校验：必须传 --batch-id 或 --query-ids，否则报错退出")
+    ap.add_argument("--usage-json", default=None,
+                    help="把本次外部请求计数写到指定 JSON 文件（发出前记账）")
     ap.add_argument("--no-fallback", action="store_true",
                     help="Tavily 失败时不降级 DeepSeek Search（保持原 rc=3 外部 relay 链路）")
     a = ap.parse_args()
+
+    if a.db is not None and not str(a.db).strip():
+        print("❌ --db 不能为空路径")
+        return 2
+    if a.exclude_db is not None and not str(a.exclude_db).strip():
+        print("❌ --exclude-db 不能为空路径")
+        return 2
+    if a.db is not None and a.exclude_db is not None:
+        try:
+            if Path(a.db).resolve() == Path(a.exclude_db).resolve():
+                print("❌ --db 与 --exclude-db 指向同一文件，拒绝执行（防止影子/主库混写）")
+                return 2
+        except Exception:
+            pass
+    if a.strict_scope and a.batch_id is None and a.query_ids is None:
+        print("❌ --strict-scope 必须提供 --batch-id 或 --query-ids")
+        return 2
 
     cfg = json.loads(CFG.read_text(encoding="utf-8"))
     db_path = Path(a.db) if a.db else DB
@@ -224,11 +323,21 @@ def main():
     ks = keys()
     if not ks and a.no_fallback:
         print("❌ 缺 Tavily key")
+        con.close()
         return 2
     ki = 0
+    usage = {"total": 0, "by_kind": {}}
+    reset_usage()
+    usage = NET_USAGE
 
-    # 取查询：batch-id 模式 / 旧 --source 模式 / 队列默认模式
-    if a.batch_id is not None:
+    # 取查询：query-ids 精确选词 / batch-id / 旧 --source / 队列默认模式
+    if a.query_ids is not None:
+        tasks = [{"id": r["id"], "query": r["query"],
+                  "tree_node_id": r["tree_node_id"],
+                  "bucket_hint": r["bucket_hint"], "exclude_extra": []}
+                 for r in take(con, a.term, a.chan, batch_id=a.batch_id,
+                               query_ids=a.query_ids)]
+    elif a.batch_id is not None:
         tasks = [{"id": r["id"], "query": r["query"],
                   "tree_node_id": r["tree_node_id"],
                   "bucket_hint": r["bucket_hint"], "exclude_extra": []}
@@ -251,7 +360,13 @@ def main():
                  for r in take(con, a.term, a.chan)]
 
     if not tasks:
+        if a.batch_id is not None or a.query_ids is not None:
+            print("范围为空（本批无 pending/已审批查询词），直接返回，不扫全库")
+            _dump_usage(a.usage_json, usage)
+            con.close()
+            return 0
         print("⛔ 队列里没有 pending 查询，请补词（python tools/seed_queue.py 重置）")
+        _dump_usage(a.usage_json, usage)
         con.close()
         return 1
 
@@ -298,6 +413,8 @@ def main():
         source_val = "tavily"
         if using_fallback:
             try:
+                _usage_tick(usage, "search", "search_with_fallback",
+                            meta={"query": t["query"][:80]})
                 res, _backend = wsc.search_with_fallback(
                     t["query"], tavily_keys=[], limit=15, allow_fallback=True)
                 source_val = "websearch"
@@ -336,6 +453,8 @@ def main():
                         aborted = True
                         break
                     try:
+                        _usage_tick(usage, "search", "search_with_fallback",
+                                    meta={"query": t["query"][:80], "fallback": True})
                         res, _backend = wsc.search_with_fallback(
                             t["query"], tavily_keys=[], limit=15, allow_fallback=True)
                         using_fallback = True
@@ -419,6 +538,7 @@ def main():
             print("   补词方式：python tools/seed_queue.py（重置 60 条）或手工 INSERT 新查询")
         else:
             print(f"   续航估算：约 {days:.1f} 天（按每天 12 条）")
+    _dump_usage(a.usage_json, usage)
     con.close()
     return 3 if aborted else 0
 

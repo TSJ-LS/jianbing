@@ -27,7 +27,7 @@
 """
 
 import argparse
-
+import json
 import re
 
 import sqlite3
@@ -322,74 +322,163 @@ def classify(r):
 
 
 
+def _scope_ids_arg(v):
+    if v is None:
+        return None
+    out = []
+    for x in (v if isinstance(v, (list, tuple, set)) else str(v).split(",")):
+        s = str(x).strip()
+        if s:
+            try:
+                out.append(int(s))
+            except ValueError:
+                pass
+    return list(dict.fromkeys(out))
+
+
+def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id=None):
+    if only_ids is None and batch_id is None and query_ids is None and run_id is None:
+        return None
+    sets = []
+    if only_ids is not None:
+        sets.append(set(_scope_ids_arg(only_ids) or []))
+    try:
+        tables = {x[0] for x in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    except Exception:
+        tables = set()
+    if batch_id is not None:
+        ids = set()
+        try:
+            if "candidate_nodes" in tables and "query_queue" in tables:
+                qcols = {x[1] for x in con.execute("PRAGMA table_info(query_queue)")}
+                if "batch_id" in qcols:
+                    ids |= {int(x[0]) for x in con.execute(
+                        "SELECT DISTINCT cn.candidate_id FROM candidate_nodes cn "
+                        "JOIN query_queue qq ON qq.id=cn.query_id "
+                        "WHERE qq.batch_id=? AND cn.candidate_id IS NOT NULL",
+                        (int(batch_id),))}
+            if "shadow_boost_hits" in tables:
+                hcols = {x[1] for x in con.execute("PRAGMA table_info(shadow_boost_hits)")}
+                if {"batch_id", "candidate_id"} <= hcols:
+                    if run_id is not None and "run_id" in hcols:
+                        rows = con.execute(
+                            "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
+                            "WHERE batch_id=? AND run_id=? AND candidate_id IS NOT NULL",
+                            (int(batch_id), run_id))
+                    else:
+                        rows = con.execute(
+                            "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
+                            "WHERE batch_id=? AND candidate_id IS NOT NULL", (int(batch_id),))
+                    ids |= {int(x[0]) for x in rows}
+        except Exception:
+            pass
+        sets.append(ids)
+    if query_ids is not None:
+        qids = _scope_ids_arg(query_ids) or []
+        ids = set()
+        try:
+            if qids and "candidate_nodes" in tables:
+                ph = ",".join("?" * len(qids))
+                ids = {int(x[0]) for x in con.execute(
+                    f"SELECT DISTINCT candidate_id FROM candidate_nodes "
+                    f"WHERE query_id IN ({ph}) AND candidate_id IS NOT NULL", tuple(qids))}
+        except Exception:
+            pass
+        sets.append(ids)
+    if run_id is not None:
+        ids = set()
+        try:
+            if "shadow_boost_hits" in tables:
+                hcols = {x[1] for x in con.execute("PRAGMA table_info(shadow_boost_hits)")}
+                if {"run_id", "candidate_id"} <= hcols:
+                    ids = {int(x[0]) for x in con.execute(
+                        "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
+                        "WHERE run_id=? AND candidate_id IS NOT NULL", (run_id,))}
+        except Exception:
+            pass
+        sets.append(ids)
+    out = set(sets[0])
+    for s in sets[1:]:
+        out &= s
+    return sorted(out)
+
+
 def main():
-
     ap = argparse.ArgumentParser()
-
     ap.add_argument("--write", action="store_true")
-
     ap.add_argument("--show", default="")
-
-    ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
+    ap.add_argument("--db", default=None, help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
+    ap.add_argument("--only-ids", "--candidate-ids", "--scope-ids", dest="only_ids",
+                    default=None, help="只处理指定候选 ID（逗号分隔；空集直接返回）")
+    ap.add_argument("--batch-id", default=None, help="按批内命中集合限定候选范围")
+    ap.add_argument("--query-ids", default=None, help="按查询词 ID 反查候选范围")
+    ap.add_argument("--run-id", default=None, help="按加速 run_id 限定本场命中候选")
+    ap.add_argument("--domains", "--only-domains", dest="domains", default=None,
+                    help="只处理指定域名（逗号分隔；显式空串=空集直接返回）")
+    ap.add_argument("--strict-scope", action="store_true",
+                    help="加速路径必须传范围参数，否则报错退出")
+    ap.add_argument("--usage-json", default=None, help="兼容共享工具参数（分类无外部请求，写 0）")
     a = ap.parse_args()
 
-
-
+    if a.db is not None and not str(a.db).strip():
+        print("❌ --db 不能为空路径")
+        return 2
+    if a.strict_scope and all(x is None for x in
+                              (a.only_ids, a.batch_id, a.query_ids, a.run_id, a.domains)):
+        print("❌ --strict-scope 必须提供范围参数")
+        return 2
     con = sqlite3.connect(Path(a.db) if a.db else DB, timeout=30)
-
     con.row_factory = sqlite3.Row
 
-
-
     if a.show:
-
         rows = list(con.execute(
-
             "SELECT name,domain,bucket,tree_node_id,servo_hits,emails "
-
             "FROM candidates WHERE bucket=? ORDER BY servo_hits DESC", (a.show,)))
-
         print(f"bucket={a.show} 共 {len(rows)} 条\n")
-
         for r in rows:
-
             print(f"  {(r['domain'] or '')[:30]:<32}{(r['tree_node_id'] or '')[:22]:<24}"
-
                   f"词{r['servo_hits']:<3}{(r['emails'] or '—')[:28]}")
-
         con.close()
-
         return 0
 
-
-
+    doms = None
+    if a.domains is not None:
+        doms = [d.strip().lower().replace("www.", "") for d in a.domains.split(",") if d.strip()]
+        if not doms:
+            print("范围为空（domains 为空集），直接返回，不扫全库")
+            con.close()
+            return 0
+    scope_ids = _resolve_scope_ids(con, only_ids=a.only_ids, batch_id=a.batch_id,
+                                   query_ids=a.query_ids, run_id=a.run_id)
+    if scope_ids is not None and not scope_ids:
+        print("范围为空（批内/指定候选为空集），直接返回，不扫全库")
+        con.close()
+        return 0
+    where, params = [], []
+    if scope_ids is not None:
+        where.append("id IN (%s)" % ",".join("?" * len(scope_ids)))
+        params.extend(scope_ids)
+    if doms is not None:
+        where.append("LOWER(REPLACE(COALESCE(domain,''),'www.','')) IN (%s)" % ",".join("?" * len(doms)))
+        params.extend(doms)
+    _sql = "SELECT * FROM candidates" + (" WHERE " + " AND ".join(where) if where else "")
     stats, updates = {}, []
-
-    for r in con.execute("SELECT * FROM candidates"):
-
+    for r in con.execute(_sql, tuple(params)):
         if (r["status"] or "") == "parked_qdd":
-
             continue          # 2026-12-17：手动隔离区（待关节电机）不参与硬拦截 / 不刷 bucket
-
         bucket, status, why = classify(r)
-
         stats[bucket] = stats.get(bucket, 0) + 1
-
         need = (r["bucket"] or "") != bucket
-
         # 2026-12-17：hard_reject 原本强制同步 status='rejected'；
         # 2026-12-22 保护历史事实：已交付/已发单（delivered_on/sent_on/status=delivered）
         # 只改 bucket + note，不覆盖 status（否则今日实出 10 家会被抹成 9 家）。
         _delivered_fact = bool((r["delivered_on"] or "").strip()
                                or (r["sent_on"] or "").strip()
                                or (r["status"] or "") == "delivered")
-
         if bucket == "hard_reject" and (r["status"] or "") != "rejected" and not _delivered_fact:
-
             need = True
-
         if need:
-
             updates.append((bucket, status, why, r["id"]))
 
 
@@ -472,6 +561,14 @@ def main():
 
         print("\n（未写库，加 --write 落库）")
 
+    if a.usage_json:
+        try:
+            Path(a.usage_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.usage_json).write_text(
+                json.dumps({"total": 0, "by_kind": {}}, ensure_ascii=False, indent=2),
+                encoding="utf-8")
+        except Exception:
+            pass
     con.close()
 
     return 0

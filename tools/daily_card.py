@@ -744,6 +744,124 @@ def simulate_delivery_days(pools, card_cfg, max_batches=5):
     }
 
 
+def simulate_actual_batches(con, card_cfg, max_batches=5, card_date=None, min_score=0):
+    """无写入连续取样：逐批套用 daily_card.main 的真实选卡/pick 顺序，跨批剔除已选 id。
+
+    只用于 C04 与汇总推演对账；绝不 UPDATE / 写 Excel。与 main 的差异仅是
+    这里对每轮池子剔除已选 id（main 正常每天只跑一轮）。
+    """
+    if con.row_factory is None:
+        con.row_factory = sqlite3.Row
+    card_cfg = card_cfg or {}
+    cfg_term = int(card_cfg.get("terminal", 6))
+    cfg_chan = int(card_cfg.get("channel_cap", 4))
+    ca_cap = max(0, int(card_cfg.get("catch_all_cap", 1)))
+    anim_cap = max(0, int(card_cfg.get("animatronics_cap", cfg_term)))
+    cap = int(card_cfg.get("cap", 10))
+    n_batches = max(0, int(max_batches or 0))
+    picked_ids = set()
+    out = []
+    for b in range(1, n_batches + 1):
+        def _fresh(rows):
+            return [r for r in rows
+                    if r["id"] not in picked_ids and not (r["delivered_on"] or "").strip()]
+        term_pool = [r for r in _fresh(select(con, min_score, card_date)) if usable(r)]
+        ca_term = [r for r in _fresh(select_catch_all_terminal(con, min_score, card_date))
+                   if usable(r)]
+        chan_pool = _fresh(select_channel_main(con, card_date))
+        ca_chan = [r for r in chan_pool if (r["verify_status"] or "") == "catch_all"]
+        ca_seats = []
+        if ca_cap > 0:
+            ca_seats = ca_term[:ca_cap]
+            remain = ca_cap - len(ca_seats)
+            if remain > 0:
+                ca_seats += ca_chan[:remain]
+        if ca_seats:
+            term_pool = merge_catch_all_seats(term_pool, ca_seats)
+        chan_seats = [r for r in ca_seats if (r["bucket"] or "") != "terminal"]
+        chan_pool = chan_seats + [r for r in chan_pool
+                                   if (r["verify_status"] or "") != "catch_all"]
+        _an_used = 0
+
+        def _cap_anim(pool):
+            nonlocal _an_used
+            keep = []
+            for r in pool:
+                if is_animatronics(r):
+                    if _an_used >= anim_cap:
+                        continue
+                    _an_used += 1
+                keep.append(r)
+            return keep
+        term_pool = _cap_anim(term_pool)
+        chan_pool = _cap_anim(chan_pool)
+        main_rows, picked_t, picked_c = apply_ratio(
+            term_pool, chan_pool, cfg_term, cfg_chan, cap)
+        picked_ids |= {r["id"] for r in main_rows}
+        out.append({
+            "batch": b,
+            "terminal": len(picked_t),
+            "terminal_anim": sum(1 for r in picked_t if is_animatronics(r)),
+            "terminal_non_anim": sum(1 for r in picked_t if not is_animatronics(r)),
+            "terminal_catch_all": sum(1 for r in picked_t
+                                      if (r["verify_status"] or "") == "catch_all"),
+            "channel": len(picked_c),
+            "channel_catch_all": sum(1 for r in picked_c
+                                     if (r["verify_status"] or "") == "catch_all"),
+            "total": len(main_rows),
+            "shortfall": max(0, cap - len(main_rows)),
+            "ids": [r["id"] for r in main_rows],
+            "domains": [r["domain"] for r in main_rows],
+        })
+    full_days = 0
+    for x in out:
+        if x["total"] >= cap:
+            full_days += 1
+        else:
+            break
+    return {
+        "batches": out,
+        "batch_totals": [x["total"] for x in out],
+        "full_days": full_days,
+        "max_batches": n_batches,
+        "cap": cap,
+    }
+
+
+def compare_delivery_simulation(con, card_cfg, max_batches=5, card_date=None,
+                                min_score=0, pools=None):
+    """C04：汇总推演 vs 真实选卡连续取样，差异逐批逐项列出。
+
+    consistent=False 时 is_estimate=True；调用方只显示「估算」，
+    不得用估算值自动阻止补货或触发自动送验。
+    """
+    if pools is None:
+        pools = eligible_inventory(con, min_score, card_date)
+    sim = simulate_delivery_days(pools, card_cfg, max_batches)
+    act = simulate_actual_batches(con, card_cfg, max_batches, card_date, min_score)
+    diffs = []
+    keys = ("terminal", "terminal_anim", "terminal_non_anim", "terminal_catch_all",
+            "channel", "channel_catch_all", "total")
+    for sb, ab in zip(sim.get("batches", []), act.get("batches", [])):
+        for k in keys:
+            sv, av = int(sb.get(k, 0) or 0), int(ab.get(k, 0) or 0)
+            if sv != av:
+                diffs.append({"batch": sb.get("batch"), "field": k,
+                              "simulated": sv, "actual": av})
+    if sim.get("full_days") != act.get("full_days"):
+        diffs.append({"batch": "summary", "field": "full_days",
+                      "simulated": sim.get("full_days"),
+                      "actual": act.get("full_days")})
+    return {
+        "consistent": not diffs,
+        "is_estimate": bool(diffs),
+        "diffs": diffs,
+        "inventory": pools,
+        "simulated": sim,
+        "actual": act,
+    }
+
+
 def apply_ratio(term, chan, term_quota=6, chan_quota=4, cap=10):
     """终端为主、渠道硬封顶 chan_quota（默认 4），总数硬封顶 cap。
 
