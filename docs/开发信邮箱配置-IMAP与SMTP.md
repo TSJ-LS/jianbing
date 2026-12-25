@@ -349,9 +349,19 @@ MAIL_SMTP_FROM_NAME=Suzhi Ou
 
 实测（2026-12-25）：向 `suzhi@robotreal.cn` 本人发送自检邮件，SMTP 成功、INBOX 收到、`\Sent` 归档确认（测试邮件留在邮箱）。
 
-回归：`python workbench/test_workbench.py` 当前 **838 通过 / 0 失败**（含客户对话 `[M5]` 34 条：筛选/搜索、原文缓存、AI 注入与缺 Key、confirm/白名单/黑名单、完整 In-Reply-To/References、归档失败半成功与幂等、Touch 2 锁）。
+回归：`python workbench/test_workbench.py` 当前 **876 通过 / 0 失败**（含客户对话 `[M5]` 34 条：筛选/搜索、原文缓存、AI 注入与缺 Key、confirm/白名单/黑名单、完整 In-Reply-To/References、归档失败半成功与幂等、Touch 2 锁；以及 reply_sync v2.1 `[M33]` 19 条、企邮手动回复/历史回溯 `[M34]` 13 条、历史引用折叠/展示清洗 `[M35]` 6 条）。
 
-### 3.4 冷开发 / Touch 2 / 影子轨为何仍禁用 SMTP
+### 3.4 企邮外部手动回复同步与单客户历史回溯（M34 / M35）
+
+- **数据来源区分**：`customer_outbound_emails` 新增 `source` 列：`workbench_chat` = 工作台人工确认 SMTP 发送；`imap_sent` = 销售在阿里企邮网页/客户端手动发出后被只读回溯入库。旧表补列先备份 `before-outbound-source`（本次生产备份 `leads-20261225-160015-869241-before-outbound-source.db`）。
+- **`sync_manual_sent(con, env, days=30)`**：全程 `M.select(readonly=True)` + `BODY.PEEK[]` 扫 `\Sent`；按 `message_id` 严格去重（排除 `outreach_drafts.sent_message_id`、`followup_drafts.sent_message_id`、`customer_outbound_emails.message_id`）；`To/Cc` 命中已交付/已发客户已知邮箱（`verified_email / emails / hunter_email / hunter_email2`、`outreach_drafts.recipient_email`、`reply_events.from_email`、`customer_outbound_emails.recipient_email`；单客户回溯额外按该客户 `root_domain`）或 `In-Reply-To / References` 命中该客户既有邮件 Message-ID 即入库真实 `message_id / in_reply_to / sent_at` 与纯文本正文；审计只记收件人+主题，不记正文。
+- **自动同步顺序**：每小时 `:35` 为 `sync_sent → sync_manual_sent → sync_replies`；`reply_sync.sync_replies()` 入口先执行 `sync_manual_sent`，保证手动回复 Message-ID 先入库、紧随其后的回信扫描能立即通过 `customer_outbound_emails.message_id`（`in_reply_to_chat_reply`）挂回原客户。
+- **匹配池扩展**：`reply_sync._find_sent_draft_by_from` 依次匹配 `outreach_drafts.recipient_email`、`reply_events.from_email`（新联系人如 `shannan@tronbots.co.nz`）、`customer_outbound_emails.recipient_email`；`_find_sent_draft_by_mids` 反查 `customer_outbound_emails.message_id` 覆盖两种 source。
+- **单客户历史回溯**：`POST /api/feedback/customers/{candidate_id}/sync-history`（body `{days?:60}`，1–365），不受 `imap_cursors.last_uid` 限制且不更新游标；先 `sync_sent` 识别首封、再 `sync_manual_sent(candidate_id)` 补企邮手动回复、再扫描 `INBOX`/垃圾箱补漏抓来信（`sync_replies_history`，仅该客户、幂等、走 v2.1 意向分级）；前端聊天抽屉「邮件往来（N）」旁有「🔄 同步历史邮件」按钮。实测 #863 Tronbots 补 4 封企邮手动回复，时间线 6 封（首封 + shannan@ 首回 + 4 封手动回复），重复点击 0 新增。
+- **M35 展示层**：对话返回额外附 `body_main / body_quoted`（不改库内 `body`）：阿里企邮 `----------` + 发件人头块、`On...wrote` / 中文「写道」、尾部 `>` 引用块自动折叠；展示清洗去掉重复尖括号 URL / `@url:` / `<mailto:>` 冗余；前端气泡默认只显示 `body_main`，底部「⋯ 展开历史引用」展开浅灰缩进引用；DeepSeek 生成回复上下文优先 `body_main` 回退原 `body`。回归 `[M34]` 13 条、`[M35]` 6 条。
+
+
+### 3.5 冷开发 / Touch 2 / 影子轨为何仍禁用 SMTP
 
 冷开发信是批量外发，一旦没有核验/限频/停发开关，容易把行业判断错误、SKU 错误、称呼错误或不符合客户语气的信直接发给客户；Touch 2 与影子轨同属自动链路，继续坚持 IMAP 草稿箱 + 人工发送。后续若要放开批量自动发送，需要独立 SMTP 通道与人工审核开关、限频、失败停发、退信回流，当前不在本轮范围。
 
