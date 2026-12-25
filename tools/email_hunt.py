@@ -60,7 +60,41 @@ GENERIC_LOCAL = {"info", "infodesk", "sales", "contact", "hello", "admin", "offi
                  "noreply", "no-reply", "postmaster", "webmaster", "processing", "usa", "uk",
                  "us", "eu", "reception", "frontdesk", "legal", "privacy", "dpo", "compliance",
                  "news", "events", "partners", "partnership", "distributors", "dealer", "warranty",
-                 "returns", "technical", "engineering", "purchasing", "procurement", "sales.team"}
+                 "returns", "technical", "engineering", "purchasing", "procurement", "sales.team",
+                 "compras", "customercare", "customer.service", "customer_service", "customer-service",
+                 "shop", "store", "help", "store.team"}
+
+_PLACEHOLDER_LOCALS = {
+    "first.last", "firstname.lastname", "john.doe", "jane.doe",
+    "yourname", "user", "name", "test", "sample", "raspberry.pi",
+}
+_VALID_TLDS = set("""
+com net org edu gov mil int info biz name pro aero coop museum jobs mobi travel tel asia cat post xxx
+online site shop store tech ai io app dev cloud digital agency studio design solutions systems robotics
+hardware parts tools electronics group global world company center support services network academy
+engineering industries events finance capital energy medical health care food home auto cars bike
+gmbh rocks bot test
+us uk de fr it es nl be ch at pl cz sk hu ro bg gr se no dk fi ie pt lu lt lv ee si hr rs ua ru su
+tr il ae sa qa kw bh om eg za ng ke gh in pk bd lk cn hk tw jp kr sg my th vn id ph au nz ca mx br
+ar cl pe ec uy ve co tv me eu
+""".split())
+
+
+def _email_ok(email):
+    """拦截占位假名 local 与非法/粘连 TLD（如 .commost/.comresponse/.en）。"""
+    e = (email or "").strip().lower()
+    if "@" not in e:
+        return False
+    local, _, dom = e.rpartition("@")
+    base = local.split("+")[0]
+    if not base or base in _PLACEHOLDER_LOCALS:
+        return False
+    if "." not in dom or dom.startswith(".") or dom.endswith(".") or ".." in dom:
+        return False
+    labels = dom.split(".")
+    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", lab) for lab in labels):
+        return False
+    return labels[-1] in _VALID_TLDS
 
 
 def load_keys():
@@ -214,6 +248,8 @@ def hunt(dom, name, keys):
                 continue
             # 必须是该域自己的邮箱，不能靠前缀撞（实测 hauntbuy.com 撞出 hauntpay.com）
             el = e.lower()
+            if not _email_ok(el):
+                continue
             if el.endswith("@" + base) or el.endswith("." + base):
                 found.add(el)
         m = FORMAT.search(txt)

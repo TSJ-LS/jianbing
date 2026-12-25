@@ -301,6 +301,27 @@ def qa_check(subject, body, persona="", today=None, country="", require_private_
                 err.append("自述语病：仅可用 I'm Suzhi Ou at 或 Suzhi Ou here at（勿写 Suzhi Ou at/with）")
                 break
 
+    # 5) 防水/IP 等级交叉校验：官方未标明 IP 等级时不得写 IP65/IP67/IP68/IPX\\d
+    _ip_claims = sorted({m.group(0).upper() for m in re.finditer(r"\bIP(?:65|67|68|X\d+)\b", body or "", re.I)})
+    if _ip_claims:
+        _pid = (sku_price_tag or "").split("|")[0].strip()
+        _sku_ids = [_pid] if _pid else []
+        if not _sku_ids:
+            _sku_ids = list(dict.fromkeys(
+                m.group(0) for m in re.finditer(r"\b(?:DS|ST|FS)[A-Za-z0-9][A-Za-z0-9-]*", body or "", re.I)))
+        _sku_blobs = []
+        try:
+            import outreach_route as _or_ip
+            _by_id = {p.get("id"): p for p in _or_ip.load_products() if isinstance(p, dict)}
+            for _sid in _sku_ids:
+                _pr = _by_id.get(_sid) or _by_id.get(_sid.upper())
+                if _pr is not None:
+                    _sku_blobs.append(json.dumps(_pr, ensure_ascii=False).upper())
+        except Exception:
+            _sku_blobs = []
+        if not any(all(_cl in _blob for _cl in _ip_claims) for _blob in _sku_blobs):
+            err.append("所选型号未标明该 IP 防护等级（官方无等级时统一写 waterproof）")
+
     return err
 
 
@@ -313,26 +334,65 @@ _QA_WARNING_PATTERNS = (
 )
 
 
-def qa_warnings(subject, body):
-    """v3.4：独立软提醒（不改变 qa_check 签名/通过逻辑）。命中错配自我否定措辞返回列表。"""
+def qa_warnings(subject, body, sku_price_tag="", context_text="", caution_text=""):
+    """v3.4：独立软提醒（不改变 qa_check 签名/通过逻辑）。
+    包含：型号错配自我否定措辞、1/5 大比例转向尺度、驱动路线存疑。"""
     text = "%s\n%s" % (subject or "", body or "")
     out = []
     for pat, label in _QA_WARNING_PATTERNS:
         if re.search(pat, text, re.I):
             out.append("疑似型号错配：%s" % label)
+
+    # 1/5 大比例 RC 车转向：小扭矩/轻量标准舵机不适合转向位
+    if re.search(r"\b1\s*/\s*5\b", text, re.I) and re.search(r"\bsteering\b", body or "", re.I):
+        _pid = (sku_price_tag or "").split("|")[0].strip()
+        if not _pid:
+            _m = re.search(r"\b(?:DS|ST|FS)[A-Za-z0-9][A-Za-z0-9-]*", body or "", re.I)
+            _pid = _m.group(0) if _m else ""
+        if _pid:
+            try:
+                import outreach_route as _or_w
+                _prod = next((p for p in _or_w.load_products() if p.get("id") == _pid), None)
+                if _prod is not None:
+                    _tr = str((_prod.get("specs") or {}).get("stall_torque") or
+                              (_prod.get("specs") or {}).get("rated_torque") or "")
+                    _nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", _tr)]
+                    _torque = max(_nums) if _nums else None
+                    _weight = _or_w._product_weight(_prod)
+                    if ((_torque is not None and _torque < 40.0)
+                            or (_weight is not None and _weight < 100.0)):
+                        out.append("1/5 大比例车转向需巨型高扭舵机，64g 标准舵机建议改切油门/刹车位")
+            except Exception:
+                pass
+
+    # 驱动路线存疑（无刷/步进/液压/未必换小型舵机）：未用条件句或转介问句则提醒先核实
+    _caution = caution_text or context_text or ""
+    if re.search(r"无刷|步进|液压|未必换小型舵机", _caution):
+        _conditional = re.search(r"\bif\b[^.\n?]{0,160}\buses?\b", body or "", re.I)
+        _referral = re.search(
+            r"\b(?:who\s+handles|point\s+me|right\s+person|forward|pass\s+this|connect\s+me|"
+            r"direct\s+me|refer(?:ral)?)\b", body or "", re.I)
+        if not _conditional and not _referral:
+            out.append("驱动路线存疑，建议先核实是否使用舵机或改转介话术")
     return out
 
 
 def _qa_status_with_warnings(base_status, warns):
     """P2-11：Excel qa_status 保留具体命中短语，与工作台透传明细对齐。"""
     details = []
+    has_mismatch = False
     for w in warns or []:
+        if "疑似型号错配" in str(w):
+            has_mismatch = True
         d = w.split("：", 1)[1] if "：" in w else str(w)
         if d and d not in details:
             details.append(d)
     if not details:
         return base_status
-    tag = "疑似型号错配：%s，人工复核" % "、".join(details)
+    if has_mismatch:
+        tag = "疑似型号错配：%s，人工复核" % "、".join(details)
+    else:
+        tag = "%s，人工复核" % "、".join(details)
     if base_status == "通过":
         return "通过（%s）" % tag
     return "%s；%s" % (base_status, tag)
@@ -612,7 +672,9 @@ def push_all(con, env, todo_date, drafts_json, dry_run=False):
                         sku_price_tag=d.get("sku_price_tag") or "",
                         context_text=_ctx_text)
         errs = list(errs) + sim_err.get(cid, []) + hook_err.get(cid, []) + sku_err.get(cid, [])
-        _warns = qa_warnings(d["subject"], d["body"]) if not errs else []
+        _warns = qa_warnings(d["subject"], d["body"], sku_price_tag=d.get("sku_price_tag") or "",
+                             context_text=_ctx_text,
+                             caution_text=(t.get("context") or {}).get("f_caution") or "") if not errs else []
         rec = {**d, "candidate_id": cid, "route_persona": t["route_persona"],
                "angle": t.get("angle") or d.get("angle")}
         rec["qa_errors"] = errs

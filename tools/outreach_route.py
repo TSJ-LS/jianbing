@@ -69,7 +69,8 @@ PERSONA = {
 
 ROLE_LOCAL = re.compile(
     r"^(anfrage|pedidos|obchod|sklep|biuro|kontakt|infodesk|info|sales|service|support|contact|hello|admin|office|enquiry|"
-    r"enquiries|openarm|team|mail|marketing|hr|careers?)", re.I)
+    r"enquiries|openarm|team|mail|marketing|hr|careers?|orders|compras|billing|accounts|purchasing|procurement|"
+    r"customercare|customer[-_.]?service|shop|store|help|reception|frontdesk|export|warranty|returns)", re.I)
 FREEMAIL = ("gmail.com", "googlemail.com", "yahoo.com", "hotmail.com",
             "outlook.com", "live.com", "aol.com", "icloud.com", "qq.com",
             "163.com", "126.com")
@@ -321,6 +322,15 @@ def _product_waterproof(p):
     return any(w in t for w in ("waterproof", "防水", "o-ring", "conformal", "ipx", "ip65", "ip67", "ip68"))
 
 
+def _product_ip_rating(p):
+    """仅提取 products.json 明文的 IP65/IP67/IP68/IPX\\d，未标明返回空串。"""
+    if not isinstance(p, dict):
+        return ""
+    blob = json.dumps(p, ensure_ascii=False)
+    m = re.search(r"\bIP(?:65|67|68|X\d+)\b", blob, re.I)
+    return m.group(0).upper() if m else ""
+
+
 def _product_price_usd(p):
     tiers = (p.get("price") or {}).get("tiers_usd") or []
     for t in tiers:
@@ -342,6 +352,8 @@ def format_price_tag(pid, price):
 
 def _sku_summary(p):
     price = _product_price_usd(p)
+    _wp = _product_waterproof(p)
+    _ip = _product_ip_rating(p)
     return {
         "id": p.get("id"),
         "weight_g": _product_weight(p),
@@ -351,7 +363,9 @@ def _sku_summary(p):
         "comm": _product_comm(p),
         "price_usd": round(price, 2) if price is not None else None,
         "price_tag": format_price_tag(p.get("id"), price),
-        "waterproof": _product_waterproof(p),
+        "waterproof": _wp,
+        "ip_rating": _ip,
+        "waterproof_wording": ((_ip + " waterproof") if _ip else ("waterproof" if _wp else "")),
     }
 
 

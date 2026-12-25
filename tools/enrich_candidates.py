@@ -65,6 +65,37 @@ SUPPLIER_SIGNAL = {
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 BAD_EMAIL = re.compile(r"(noreply|no-reply|example\.|sentry|wixpress|\.png|\.jpg|"
                        r"yourdomain|@domain\.com|@email\.com|@2x|u003e|it-recht-kanzlei\.de|haendlerbund\.de|e-recht24\.de|trustedshops\.de)", re.I)
+_PLACEHOLDER_LOCALS = {
+    "first.last", "firstname.lastname", "john.doe", "jane.doe",
+    "yourname", "user", "name", "test", "sample", "raspberry.pi",
+}
+_VALID_TLDS = set("""
+com net org edu gov mil int info biz name pro aero coop museum jobs mobi travel tel asia cat post xxx
+online site shop store tech ai io app dev cloud digital agency studio design solutions systems robotics
+hardware parts tools electronics group global world company center support services network academy
+engineering industries events finance capital energy medical health care food home auto cars bike
+gmbh rocks bot test
+us uk de fr it es nl be ch at pl cz sk hu ro bg gr se no dk fi ie pt lu lt lv ee si hr rs ua ru su
+tr il ae sa qa kw bh om eg za ng ke gh in pk bd lk cn hk tw jp kr sg my th vn id ph au nz ca mx br
+ar cl pe ec uy ve co tv me eu
+""".split())
+
+
+def _email_ok(email):
+    """拦截占位假名 local 与非法/粘连 TLD（如 .commost/.comresponse/.en）。"""
+    e = (email or "").strip().lower()
+    if "@" not in e:
+        return False
+    local, _, dom = e.rpartition("@")
+    base = local.split("+")[0]
+    if not base or base in _PLACEHOLDER_LOCALS:
+        return False
+    if "." not in dom or dom.startswith(".") or dom.endswith(".") or ".." in dom:
+        return False
+    labels = dom.split(".")
+    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", lab) for lab in labels):
+        return False
+    return labels[-1] in _VALID_TLDS
 
 ENRICH_COLS = """
 ALTER TABLE candidates ADD COLUMN fetched INTEGER DEFAULT 0;
@@ -161,7 +192,7 @@ def pick_emails(html, text):
     out = []
     for e in cand:
         e = e.strip(".,;:()<>\"'")
-        if BAD_EMAIL.search(e) or len(e) > 64:
+        if BAD_EMAIL.search(e) or len(e) > 64 or not _email_ok(e):
             continue
         dom = e.split("@")[1].lower()
         out.append((e, dom))

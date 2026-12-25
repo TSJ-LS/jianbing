@@ -2366,6 +2366,90 @@ def main():
               f"conc={_rows_conc35} max_active={_max_conc35} threads={len(_th_conc35)} "
               f"serial={_rows_ser35} ser_threads={len(_th_ser35)}")
 
+    # ── [36] 2026-12-25 质量调优：通用前缀/防水口径/IP/尺度/脏邮箱 ──
+    print("[36] 12-25 质量调优：通用前缀 / 防水口径 / IP 校验 / 尺度与驱动路线 / 脏邮箱")
+    import outreach_route as _or36
+    import outreach_push as _op36
+    import enrich_candidates as _ec36
+    import email_hunt as _eh36
+    import status_map as _sm36
+
+    check("12-25: orders@/compras@/customer.service@ 判 team",
+          _or36.is_generic_email("orders@varizoom.com")
+          and _or36.is_generic_email("compras@solectroshop.com")
+          and _or36.is_generic_email("customer.service@acme.com")
+          and _or36.salutation_for("orders@varizoom.com", "Tom McKay")["salutation_mode"] == "team"
+          and _or36.salutation_for("compras@solectroshop.com", "Juan")["salutation_mode"] == "team",
+          str(_or36.salutation_for("orders@varizoom.com", "Tom McKay")))
+    check("12-25: status_map 同步 orders/compras 为 role",
+          _sm36.map_status("safe", "orders@varizoom.com") == ("valid", "role")
+          and _sm36.map_status("safe", "compras@solectroshop.com") == ("valid", "role"),
+          "%s / %s" % (_sm36.map_status("safe", "orders@varizoom.com"),
+                       _sm36.map_status("safe", "compras@solectroshop.com")))
+
+    _prods36 = _or36.load_products()
+    _p36 = next((x for x in _prods36 if x.get("id") == "DS-S015M"), None)
+    _s36 = _or36._sku_summary(_p36) if _p36 else {}
+    check("12-25: DS-S015M 无明文 IP 等级 → ip_rating='' / waterproof_wording='waterproof'",
+          _s36.get("waterproof") is True and _s36.get("ip_rating") == ""
+          and _s36.get("waterproof_wording") == "waterproof",
+          str(_s36))
+    _fake_ip36 = {"id": "X", "desc_en": "IP67 rated waterproof housing"}
+    check("12-25: 明文 IP 等级提取（IP67）",
+          _or36._product_ip_rating(_fake_ip36) == "IP67", repr(_or36._product_ip_rating(_fake_ip36)))
+
+    _body36 = _good.replace("Can I send a 1-page spec sheet?",
+                            "The DS-S015M is IP67 waterproof; can I send a 1-page spec sheet?")
+    _ip_err36 = _op36.qa_check("Servo options", _body36, "mfr_eng", _today, "美国",
+                               sku_price_tag="DS-S015M|$7")
+    check("12-25: 无 IP 等级型号写 IP67 被 qa_check 拦截",
+          any("所选型号未标明该 IP 防护等级" in e for e in _ip_err36), str(_ip_err36))
+
+    _warn36_15 = _op36.qa_warnings(
+        "Throttle servos for Taylor RC 1/5",
+        "A shelf built around 1/5 steering kits needs high torque. Our DS-S020 is 64 g.",
+        sku_price_tag="DS-S020|$12", context_text="1/5 large scale RC")
+    check("12-25: 1/5 车转向推 DS-S020 触发尺度预警",
+          any("1/5 大比例车转向需巨型高扭舵机" in w for w in _warn36_15), str(_warn36_15))
+    _warn36_drv = _op36.qa_warnings(
+        "Actuator check", "We supply metal-gear servos for your heads.",
+        context_text="先确认云台驱动用的是舵机还是无刷/步进")
+    check("12-25: 驱动路线存疑且无条件句/转介问句 → 预警",
+          any("驱动路线存疑，建议先核实是否使用舵机或改转介话术" in w for w in _warn36_drv),
+          str(_warn36_drv))
+    _warn36_drv_ok = _op36.qa_warnings(
+        "Actuator check",
+        "If any head, slider or lens-control axis uses a standard-format servo, we can help.",
+        context_text="先确认云台驱动用的是舵机还是无刷/步进")
+    check("12-25: 驱动路线存疑但正文用 if ... uses 条件句 → 不预警",
+          not any("驱动路线存疑" in w for w in _warn36_drv_ok), str(_warn36_drv_ok))
+
+    _html36 = ("<a href='mailto:first.last@petoi.com'>x</a> "
+               "<a href='mailto:press@petoi.comresponse'>y</a> "
+               "<a href='mailto:contact@rcteam.en'>z</a> "
+               "<a href='mailto:first.last@petoi.commost'>w</a> "
+               "<a href='mailto:real@acme.com'>r</a> "
+               "<a href='mailto:info@acme.com'>i</a>")
+    _em36 = sorted(e for e, _ in _ec36.pick_emails(_html36, _html36))
+    check("12-25: enrich pick_emails 过滤占位假名与 .commost/.comresponse/.en",
+          _em36 == ["info@acme.com", "real@acme.com"], str(_em36))
+    check("12-25: email_hunt 脏后缀判定",
+          not _eh36._email_ok("contact@rcteam.en")
+          and not _eh36._email_ok("press@petoi.comresponse")
+          and not _eh36._email_ok("first.last@petoi.com")
+          and _eh36._email_ok("real@acme.com"))
+    _orig_tv36, _orig_sleep36 = _eh36.tv_rot, _eh36.time.sleep
+    try:
+        _eh36.tv_rot = lambda q, keys, n=6: (
+            "first.last@petoi.com john.doe@petoi.com real@petoi.com "
+            "press@petoi.comresponse contact@petoi.com")
+        _eh36.time.sleep = lambda *a: None
+        _found36, _fmt36 = _eh36.hunt("petoi.com", "Petoi", [])
+    finally:
+        _eh36.tv_rot, _eh36.time.sleep = _orig_tv36, _orig_sleep36
+    check("12-25: email_hunt.hunt 过滤占位假名/脏 TLD",
+          _found36 == ["contact@petoi.com", "real@petoi.com"], str(_found36))
+
     _sh33.rmtree(_td33, ignore_errors=True)
     return 1 if FAILED else 0
 
