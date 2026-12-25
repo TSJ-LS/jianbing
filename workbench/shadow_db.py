@@ -375,6 +375,7 @@ def sanitize_need_summary(value, max_len=120):
     if not s.strip():
         return ""
     s = s.replace("\x00", " ")
+    s = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", " ", s)
     s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
     s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", " ", s)
     s = re.sub(r"https?://\S+|www\.\S+", " ", s, flags=re.I)
