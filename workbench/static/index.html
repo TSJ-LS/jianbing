@@ -97,6 +97,13 @@ h1, h2, h3, p { margin: 0; }
 .badge.err { color: var(--err-text); background: var(--err-bg); }
 .badge.info { color: var(--info-text); background: var(--info-bg); }
 .badge.muted { color: var(--text-secondary); background: var(--bg-subtle); }
+.badge.hot { color: #fff; background: var(--accent); }
+.badge.risk { color: var(--err-text); background: var(--err-bg); border: 1px solid var(--err-text); }
+.reply-groups { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 0 10px; }
+.reply-groups .pill { padding: 4px 10px; font-size: 12px; }
+.reply-groups .rg-cnt { margin-left: 3px; opacity: .75; font-variant-numeric: tabular-nums; }
+.reply-ai-summary { margin-top: 3px; font-size: 12px; color: var(--text-secondary); white-space: normal; }
+.reply-ticket-badge { margin-top: 4px; display: inline-flex; gap: 5px; flex-wrap: wrap; align-items: center; }
 /* 出卡优先级徽章（P0 插队 = 钴蓝实心；P1 绿；P2 蓝；P3/P4 灰） */
 .pr { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 1px 8px; font-size: 11px; line-height: 1.7; font-weight: 650; white-space: nowrap; }
 .pr.p0 { color: #fff; background: var(--accent); box-shadow: 0 0 0 2px rgba(37, 99, 235, .18); }
@@ -744,6 +751,14 @@ select.input { padding-right: 6px; }
   <section class="tab" id="view-feedback">
     <div class="card">
       <div class="card-title"><span>待确认回信 / 退信 <span class="sub">IMAP 只读同步（readonly + BODY.PEEK）· 需人工确认后才入账 feedback / 标失效</span></span><span class="sub"><span id="reply-count"></span> · <span id="reply-sched"></span></span></div>
+      <div class="reply-groups" id="reply-groups">
+        <button class="pill active" data-rgroup="urgent">今日必回<span class="rg-cnt" data-rg-cnt="urgent"></span></button>
+        <button class="pill" data-rgroup="nurture">养鱼与清洗<span class="rg-cnt" data-rg-cnt="nurture"></span></button>
+        <button class="pill" data-rgroup="risk">风险拦截<span class="rg-cnt" data-rg-cnt="risk"></span></button>
+        <button class="pill" data-rgroup="system">系统噪声（工单/OOO/退信）<span class="rg-cnt" data-rg-cnt="system"></span></button>
+        <button class="pill" data-rgroup="all">全部<span class="rg-cnt" data-rg-cnt="all"></span></button>
+        <span class="sub" id="reply-stats"></span>
+      </div>
       <div class="table-wrap table-scroll">
         <table class="table" id="reply-table">
           <thead><tr><th>类型</th><th>客户</th><th>发件人</th><th>主题 / 摘要（前 200 字）</th><th>匹配方式</th><th>时间</th><th>操作</th></tr></thead>
@@ -1127,6 +1142,7 @@ select.input { padding-right: 6px; }
     queue: { tree_node_id: '', status: '' },
     feedback: { data: null, picks: {}, notes: {} },
     replies: { items: [], counts: {} },
+    replyGroup: 'urgent',
     drawer: { candidateId: null, data: null, seq: 0 },
     nodeDrawer: { nodeId: null, tab: 'funnel', seq: 0 },
     lw: { items: [], filter: '' },
@@ -1538,6 +1554,7 @@ select.input { padding-right: 6px; }
     reply_replied: '新回信', reply_referral: '转介回信', reply_ooo: 'OOO 自动回复', reply_bounced: '退信',
     reply_mailbox_moved: '邮箱迁移', reply_auto_ack: '工单自动回执', reply_marked_auto_ack: '标为工单回执',
     reply_sync: '回信同步', reply_confirmed: '回信入账', reply_ignored: '回信忽略',
+    reply_unsubscribed: '退订并拉黑',
     reply_auto_sync: '自动同步', reply_auto_sync_failed: '自动同步失败',
     followup_generated: 'Touch 2 生成', followup_edited: 'Touch 2 修改', followup_pushed: 'Touch 2 推草稿箱', followup_skipped: 'Touch 2 跳过',
     living_water_proposed: '活水提议', living_water_edited: '活水改词', living_water_deleted: '活水删词',
@@ -3162,10 +3179,27 @@ select.input { padding-right: 6px; }
     ooo: { label: 'OOO', cls: 'warn' }, bounced: { label: '退信', cls: 'err' },
     mailbox_moved: { label: '邮箱迁移', cls: 'warn' }, auto_ack: { label: '工单自动回执', cls: 'muted' }
   };
+  const REPLY_INTENT_META = {
+    meeting: { label: '约会议/通话', cls: 'hot' }, positive: { label: '积极意向', cls: 'ok' },
+    question: { label: '技术追问', cls: 'ok' }, referral: { label: '转介', cls: 'info' },
+    negotiation: { label: '议价/比价', cls: 'warn' }, catalog_only: { label: '只索目录/价表', cls: 'info' },
+    soft_decline: { label: '软拒绝', cls: 'warn' }, hard_decline: { label: '硬拒绝', cls: 'muted' },
+    contact_invalid: { label: '联系失效', cls: 'warn' }, risk_unsub: { label: '要求退订', cls: 'risk' },
+    risk_alert: { label: '风险预警', cls: 'risk' }, system_auto_ack: { label: '工单自动回执', cls: 'muted' },
+    system_ooo: { label: 'OOO 自动回复', cls: 'muted' }, system_bounce: { label: '退信', cls: 'muted' }
+  };
+  const REPLY_ACTION_META = {
+    urgent: { label: '必回', cls: 'hot' }, normal: { label: '跟进', cls: 'warn' },
+    none: { label: '免回', cls: 'muted' }
+  };
 
   async function loadReplies() {
     try {
-      const data = await api('/api/replies?status=pending&limit=200');
+      let url = '/api/replies?status=pending&limit=200';
+      const g = state.replyGroup || 'urgent';
+      if (g === 'all') url = url.replace('status=pending', 'status=all');
+      else url += '&group=' + encodeURIComponent(g);
+      const data = await api(url);
       state.replies = data;
       renderReplies();
     } catch (e) { toast('待确认回信加载失败：' + e.message, 'err'); }
@@ -3175,8 +3209,26 @@ select.input { padding-right: 6px; }
     const data = state.replies || { items: [], counts: {} };
     const list = data.items || [];
     const cnt = data.counts || {};
-    $('#reply-count').textContent = '待确认 ' + (cnt.pending == null ? list.length : cnt.pending) + ' 条' +
+    const stats = data.stats || {};
+    const cbg = stats.counts_by_group || {};
+    const curGroup = state.replyGroup || 'urgent';
+    const pendingTotal = cnt.pending == null ? list.length : cnt.pending;
+    $('#reply-count').textContent = '待确认 ' + pendingTotal + ' 条' +
       (cnt.confirmed ? ' · 已确认 ' + cnt.confirmed : '') + (cnt.ignored ? ' · 已忽略 ' + cnt.ignored : '');
+    $$('#reply-groups .pill').forEach(b => {
+      const k = b.getAttribute('data-rgroup') || '';
+      b.classList.toggle('active', k === curGroup);
+      const sp = b.querySelector('.rg-cnt');
+      if (sp) {
+        const n = k === 'all' ? (cnt.all == null ? list.length : cnt.all) : num(cbg[k] || 0);
+        sp.textContent = '(' + n + ')';
+      }
+    });
+    const statsEl = $('#reply-stats');
+    if (statsEl) {
+      statsEl.textContent = '净有效回复 ' + num(stats.business_replies) + ' · 高意向 ' +
+        num(stats.high_intent_replies) + ' · 系统噪声 ' + num(stats.system_noise_count);
+    }
     const sc = data.scheduler || {};
     const sched = $('#reply-sched');
     if (sched) {
@@ -3193,36 +3245,63 @@ select.input { padding-right: 6px; }
     }
     const tbody = $('#reply-tbody');
     if (!list.length) {
-      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">暂无待确认回信 / 退信（点审稿台「同步已发与回信」拉取）</div></td></tr>';
+      const gnames = { urgent: '今日必回', nurture: '养鱼与清洗', risk: '风险拦截', system: '系统噪声', all: '全部' };
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">暂无「' + esc(gnames[curGroup] || '待确认回信') +
+        '」回信 / 退信（点审稿台「同步已发与回信」拉取）</div></td></tr>';
       return;
     }
     tbody.innerHTML = list.map(r => {
       const meta = REPLY_TYPE_META[r.event_type] || { label: r.event_type || '—', cls: 'muted' };
+      const intent = r.intent_label || '';
+      const imeta = REPLY_INTENT_META[intent] || { label: intent || meta.label, cls: meta.cls || 'muted' };
+      const ameta = REPLY_ACTION_META[r.action_required] || null;
+      const intentCls = intent === 'meeting' ? 'hot'
+        : (intent === 'risk_unsub' || intent === 'risk_alert' ? 'risk' : imeta.cls);
       const isBounce = r.event_type === 'bounced';
       const isMoved = r.event_type === 'mailbox_moved';
       const isAutoAck = r.event_type === 'auto_ack';
+      const isRiskUnsub = intent === 'risk_unsub';
+      const isHard = intent === 'hard_decline';
+      const isSoft = intent === 'soft_decline';
       const isMarkable = ['replied', 'referral', 'ooo'].includes(r.event_type);
+      const isDone = !!(r.confirmed || r.ignored);
       let actHtml = '';
-      if (isMoved) {
+      if (isDone) {
+        actHtml = '<span class="muted">' + (r.ignored ? '已忽略' : '已确认') + '</span>';
+      } else if (isMoved) {
         actHtml = '<div class="row" style="align-items:center;gap:6px">' +
           '<input class="r-mig-target" data-rid="' + esc(r.id) + '" value="' + esc(r.migration_target || '') + '" placeholder="目标新域 / 新邮箱" style="min-width:190px;padding:4px 6px;border:1px solid var(--border,#CBD5E1);border-radius:6px;font-size:12px">' +
           '<button class="btn primary sm reply-migrate" data-rid="' + esc(r.id) + '">确认迁移并排期重抓</button>' +
           '<button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button></div>';
+      } else if (isRiskUnsub) {
+        actHtml = '<div class="row"><button class="btn primary sm reply-unsub" data-rid="' + esc(r.id) + '">退订并拉黑</button>' +
+          '<button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button></div>';
       } else if (isAutoAck) {
         actHtml = '<div class="row"><button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button></div>';
       } else {
+        const mainLabel = isHard ? '确认无需求' : (isSoft ? '确认软拒（记回访）' : '确认入账反馈');
         actHtml = '<div class="row">' +
-          '<button class="btn primary sm reply-confirm" data-rid="' + esc(r.id) + '">确认入账反馈</button>' +
+          '<button class="btn primary sm reply-confirm" data-rid="' + esc(r.id) + '">' + esc(mainLabel) + '</button>' +
           (isBounce ? '<label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px"><input type="checkbox" class="reply-invalid" data-rid="' + esc(r.id) + '"> 同时标记邮箱退信失效</label>' : '') +
           (isMarkable ? '<button class="btn sm reply-auto-ack" data-rid="' + esc(r.id) + '">标为工单回执</button>' : '') +
           '<button class="btn sm reply-ignore" data-rid="' + esc(r.id) + '">忽略</button></div>';
       }
+      const extras = [];
+      if (r.is_ticket_followup) {
+        extras.push('<span class="badge info">工单后续真人回复' +
+          (r.ticket_id ? ' · 工单 #' + esc(r.ticket_id) : '') + '</span>');
+      }
+      const extraHtml = (extras.length ? '<div class="reply-ticket-badge">' + extras.join('') + '</div>' : '') +
+        (r.ai_summary ? '<div class="reply-ai-summary">AI 摘要：' + esc(r.ai_summary) + '</div>' : '') +
+        (r.revisit_after ? '<div class="muted">建议回访：' + esc(r.revisit_after) + '</div>' : '');
       return '<tr data-rid="' + esc(r.id) + '">' +
-        '<td><span class="badge ' + meta.cls + '">' + esc(meta.label) + '</span></td>' +
+        '<td><span class="badge ' + intentCls + '">' + esc(imeta.label) + '</span>' +
+          (ameta ? ' <span class="badge ' + ameta.cls + '">' + esc(ameta.label) + '</span>' : '') +
+          '<div class="muted" style="margin-top:3px"><span class="badge ' + meta.cls + '">' + esc(meta.label) + '</span></div></td>' +
         '<td><strong>' + esc(r.company || (r.candidate_id ? ('#' + r.candidate_id) : '未匹配')) + '</strong>' +
           '<div class="muted">#' + esc(r.candidate_id == null ? '—' : r.candidate_id) + ' · draft ' + esc(r.draft_id == null ? '—' : r.draft_id) + '</div></td>' +
         '<td>' + esc(r.from_email || '—') + '</td>' +
-        '<td style="max-width:340px"><div>' + esc(r.subject || '(无主题)') + '</div><div class="muted">' + esc(r.snippet || '') + '</div></td>' +
+        '<td style="max-width:340px"><div>' + esc(r.subject || '(无主题)') + '</div><div class="muted">' + esc(r.snippet || '') + '</div>' + extraHtml + '</td>' +
         '<td><span class="mono">' + esc(r.match_method || '—') + '</span><div class="muted">' + esc(r.folder || '') + '</div></td>' +
         '<td>' + esc(r.received_at || '—') + '</td>' +
         '<td>' + actHtml + '</td></tr>';
@@ -3245,15 +3324,30 @@ select.input { padding-right: 6px; }
     finally { btns.forEach(b => { b.disabled = false; }); }
   }
 
-  async function replyAction(rid, action, markInvalid, rowEl) {
+  async function replyUnsubscribe(rid, rowEl) {
+    const ok = await confirmDialog({
+      title: '退订并拉黑该客户？',
+      html: '将把该发件人邮箱及其主域写入 <b>unsubscribe_blacklist</b>，回信记入 feedback「退订」，并立即拦截 Touch 2 二次跟进。<br><span class="muted">操作不可自动撤销，请确认是客户本人要求退订。</span>',
+      confirmText: '退订并拉黑', danger: true
+    });
+    if (!ok) return;
+    await replyAction(rid, 'unsubscribe', false, rowEl, true);
+  }
+
+  async function replyAction(rid, action, markInvalid, rowEl, blockDomain) {
     const btns = rowEl ? rowEl.querySelectorAll('button') : [];
     btns.forEach(b => { b.disabled = true; });   // 防双击并发提交（后端已原子认领）
     try {
+      const body = { action: action, mark_invalid: !!markInvalid };
+      if (action === 'unsubscribe') body.block_domain = !!blockDomain;
       const res = await api('/api/replies/' + encodeURIComponent(rid) + '/confirm',
-        { method: 'POST', body: { action: action, mark_invalid: !!markInvalid } });
+        { method: 'POST', body: body });
       if (action === 'confirm') {
         toast('已入账反馈：' + (res.result || '') + (res.validity_marked ? ' · 已标记退信失效' : ''));
         await loadFeedbackTab(true);   // 保留未保存的反馈勾选 / 备注
+      } else if (action === 'unsubscribe') {
+        toast('已退订并拉黑：' + (res.email || '') + (res.blocked_domain ? ' · 已拉黑域名 ' + (res.root_domain || '') : ''));
+        await loadFeedbackTab(true);
       } else if (action === 'mark_auto_ack') {
         toast('已标为工单回执并忽略（不写 feedback / 不锁 Touch 2）');
         await loadReplies();
@@ -3261,7 +3355,9 @@ select.input { padding-right: 6px; }
         toast('已忽略该条回信/退信');
         await loadReplies();
       }
-    } catch (e) { showErrorModal(action === 'confirm' ? '确认入账失败' : (action === 'mark_auto_ack' ? '标为工单回执失败' : '忽略失败'), e); }
+    } catch (e) {
+      showErrorModal(action === 'confirm' ? '确认入账失败' : (action === 'unsubscribe' ? '退订并拉黑失败' : (action === 'mark_auto_ack' ? '标为工单回执失败' : '忽略失败')), e);
+    }
     finally { btns.forEach(b => { b.disabled = false; }); }
   }
 
@@ -4510,13 +4606,28 @@ select.input { padding-right: 6px; }
       if (sb) saveFeedback(sb.getAttribute('data-cid'));
     });
 
-    // 待确认回信 / 退信
+    // 待确认回信 / 退信 四组切换
+    const replyGroups = $('#reply-groups');
+    if (replyGroups) replyGroups.addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-rgroup]');
+      if (!b) return;
+      const g = b.getAttribute('data-rgroup') || 'urgent';
+      if (state.replyGroup === g) return;
+      state.replyGroup = g;
+      loadReplies();
+    });
+    // 待确认回信 / 退信 行内操作
     $('#reply-tbody').addEventListener('click', (ev) => {
       const mg = ev.target.closest('.reply-migrate');
       if (mg) {
         const tr = mg.closest('tr');
         const inp = tr ? tr.querySelector('.r-mig-target') : null;
         replyMigrate(mg.getAttribute('data-rid'), inp ? inp.value.trim() : '', tr);
+        return;
+      }
+      const ub = ev.target.closest('.reply-unsub');
+      if (ub) {
+        replyUnsubscribe(ub.getAttribute('data-rid'), ub.closest('tr'));
         return;
       }
       const ma = ev.target.closest('.reply-auto-ack');

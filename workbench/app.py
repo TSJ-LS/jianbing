@@ -40,6 +40,7 @@ import living_water          # noqa: E402
 import outreach_push         # noqa: E402
 import outreach_route        # noqa: E402
 import plan as plan_tool     # noqa: E402
+import reply_sync as reply_sync_tool        # noqa: E402
 import reply_sync_cron        # noqa: E402
 import touch2                 # noqa: E402
 from workbench import activity as wb_activity   # noqa: E402
@@ -1760,6 +1761,27 @@ def _api_sync_sent_body():
 _REPLY_RESULT_MAP = {"replied": "有回复", "referral": "有回复", "ooo": "OOO休假", "bounced": "退信",
                      "mailbox_moved": "邮箱迁移", "auto_ack": "自动回执"}
 _REPLY_TYPES = ("replied", "referral", "ooo", "bounced", "mailbox_moved", "auto_ack")
+_LEGACY_EVENT_INTENT = {"replied": "positive", "referral": "referral", "ooo": "system_ooo",
+                        "bounced": "system_bounce", "auto_ack": "system_auto_ack",
+                        "mailbox_moved": "contact_invalid"}
+_REPLY_ACTION_LABELS = ("urgent", "normal", "none")
+_REPLY_GROUPS = ("urgent", "nurture", "risk", "system")
+_HIGH_INTENT_LABELS = {"meeting", "positive", "question", "referral", "negotiation"}
+_BUSINESS_INTENT_LABELS = set(reply_sync_tool.INTENT_BUSINESS_LABELS)
+
+
+def _reply_effective_intent(ev):
+    raw = str(ev.get("intent_label") or "").strip().lower()
+    if raw in reply_sync_tool.INTENT_LABELS:
+        return raw
+    return _LEGACY_EVENT_INTENT.get(str(ev.get("event_type") or "").strip().lower(), "")
+
+
+def _reply_effective_action(ev, intent=None):
+    raw = str(ev.get("action_required") or "").strip().lower()
+    if raw in _REPLY_ACTION_LABELS:
+        return raw
+    return reply_sync_tool.INTENT_ACTION.get(intent if intent is not None else _reply_effective_intent(ev), "")
 
 
 def _reply_dict(r):
@@ -1768,7 +1790,30 @@ def _reply_dict(r):
     d["ignored"] = bool(d.get("ignored"))
     m = re.match(r"^\s*\[迁移目标:\s*([^\]]+)\]", str(d.get("snippet") or ""))
     d["migration_target"] = m.group(1).strip() if m else ""
+    eff_intent = _reply_effective_intent(d)
+    d["intent_label"] = eff_intent or str(d.get("intent_label") or "")
+    d["action_required"] = _reply_effective_action(d, eff_intent)
+    d["intent_group"] = reply_sync_tool.INTENT_GROUP.get(d["intent_label"], "")
+    d["ai_summary"] = str(d.get("ai_summary") or "")
+    d["ticket_id"] = str(d.get("ticket_id") or "")
+    d["parent_reply_id"] = d.get("parent_reply_id")
+    d["revisit_after"] = str(d.get("revisit_after") or "")
+    d["is_ticket_followup"] = bool(d.get("parent_reply_id"))
     return d
+
+
+def _reply_priority_rank(item):
+    intent = item.get("intent_label") or ""
+    action = item.get("action_required") or ""
+    if intent == "meeting":
+        return 0
+    if action == "urgent" and intent != "risk_unsub":
+        return 1
+    if intent == "risk_unsub":
+        return 2
+    if action == "normal":
+        return 3
+    return 4
 
 
 def _norm_target_domain(value):
@@ -1874,42 +1919,77 @@ def _api_replies_sync_body():
 
 
 @app.get("/api/replies")
-def api_replies(status: str = "pending", event_type: Optional[str] = None, limit: int = 200):
+def api_replies(status: str = "pending", event_type: Optional[str] = None, limit: int = 200,
+                action_required: Optional[str] = None, intent_label: Optional[str] = None,
+                group: Optional[str] = None):
     if status not in ("pending", "confirmed", "ignored", "all"):
         raise HTTPException(400, detail="status 只允许 pending / confirmed / ignored / all")
     if event_type and event_type not in _REPLY_TYPES:
         raise HTTPException(400, detail="event_type 只允许 %s" % " / ".join(_REPLY_TYPES))
+    action_required = str(action_required or "").strip().lower()
+    if action_required and action_required not in _REPLY_ACTION_LABELS:
+        raise HTTPException(400, detail="action_required 只允许 urgent / normal / none")
+    intent_label = str(intent_label or "").strip().lower()
+    if intent_label and intent_label not in reply_sync_tool.INTENT_LABELS:
+        raise HTTPException(400, detail="intent_label 只允许 %s" % " / ".join(reply_sync_tool.INTENT_LABELS))
+    group = str(group or "").strip().lower()
+    if group and group != "all" and group not in _REPLY_GROUPS:
+        raise HTTPException(400, detail="group 只允许 urgent / nurture / risk / system / all")
     limit = max(1, min(int(limit or 200), 500))
     con = get_conn(DB)
     try:
         _ensure_reply_sync(con)
-        where, args = [], []
-        if status == "pending":
-            where.append("r.confirmed=0 AND r.ignored=0")
-        elif status == "confirmed":
-            where.append("r.confirmed=1")
-        elif status == "ignored":
-            where.append("r.ignored=1")
-        if event_type:
-            where.append("r.event_type=?")
-            args.append(event_type)
-        clause = (" WHERE " + " AND ".join(where)) if where else ""
         rows = con.execute(
             "SELECT r.*, COALESCE(NULLIF(c.company,''), c.name, '') AS company, "
             "COALESCE(c.tree_node_id,'') AS tree_node_id FROM reply_events r "
-            "LEFT JOIN candidates c ON c.id = r.candidate_id" + clause +
-            " ORDER BY COALESCE(r.received_at,'') DESC, r.id DESC LIMIT ?", args + [limit]).fetchall()
-        counts = {}
-        cfilter = " AND event_type=?" if event_type else ""
-        cargs = [event_type] if event_type else []
-        for key, q in (("pending", "confirmed=0 AND ignored=0"), ("confirmed", "confirmed=1"),
-                       ("ignored", "ignored=1"), ("all", "1=1")):
-            counts[key] = con.execute(
-                "SELECT COUNT(*) FROM reply_events WHERE " + q + cfilter, cargs).fetchone()[0]
+            "LEFT JOIN candidates c ON c.id = r.candidate_id "
+            "ORDER BY COALESCE(r.received_at,'') DESC, r.id DESC").fetchall()
     finally:
         con.close()
-    return {"total": len(rows), "counts": counts, "items": [_reply_dict(r) for r in rows],
-            "scheduler": reply_scheduler_status()}
+    all_items = [_reply_dict(r) for r in rows]
+    et_items = [x for x in all_items if not event_type or x.get("event_type") == event_type]
+    counts = {
+        "pending": sum(1 for x in et_items if not x["confirmed"] and not x["ignored"]),
+        "confirmed": sum(1 for x in et_items if x["confirmed"]),
+        "ignored": sum(1 for x in et_items if x["ignored"]),
+        "all": len(et_items),
+    }
+    if status == "pending":
+        base = [x for x in et_items if not x["confirmed"] and not x["ignored"]]
+    elif status == "confirmed":
+        base = [x for x in et_items if x["confirmed"]]
+    elif status == "ignored":
+        base = [x for x in et_items if x["ignored"]]
+    else:
+        base = list(et_items)
+    # 四组待确认条数（供角标；system 含 auto_ack，不计入 urgent 红点）
+    counts_by_group = {g: 0 for g in _REPLY_GROUPS}
+    for x in et_items:
+        if not x["confirmed"] and not x["ignored"]:
+            g = x.get("intent_group") or ""
+            if g in counts_by_group:
+                counts_by_group[g] += 1
+    # 净有效回复统计（基于当前 status/event_type 口径，不含 group/intent 过滤）
+    business_labels = _BUSINESS_INTENT_LABELS - {"contact_invalid", "risk_unsub", "risk_alert"}
+    system_noise = {"system_auto_ack", "system_ooo", "system_bounce"}
+    stats = {
+        "business_replies": sum(1 for x in base if x.get("intent_label") in business_labels),
+        "high_intent_replies": sum(1 for x in base if x.get("intent_label") in _HIGH_INTENT_LABELS),
+        "system_noise_count": sum(1 for x in base if x.get("intent_label") in system_noise),
+        "counts_by_group": counts_by_group,
+    }
+    items = base
+    if group and group != "all":
+        items = [x for x in items if x.get("intent_group") == group]
+    if intent_label:
+        items = [x for x in items if x.get("intent_label") == intent_label]
+    if action_required:
+        items = [x for x in items if x.get("action_required") == action_required]
+    items = sorted(items, key=lambda x: (x.get("received_at") or "", x.get("id") or 0), reverse=True)
+    items.sort(key=_reply_priority_rank)
+    items = items[:limit]
+    return {"total": len(items), "counts": counts, "stats": stats,
+            "items": items, "scheduler": reply_scheduler_status()}
 
 
 @app.post("/api/replies/{reply_id}/migrate")
@@ -2032,15 +2112,17 @@ def api_reply_migrate(reply_id: int, payload: dict = Body(default={})):
 
 @app.post("/api/replies/{reply_id}/confirm")
 def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
-    """人工确认：confirm → 写入 feedback；bounced + mark_invalid=true 才把候选标退信失效；ignore → 忽略；mark_auto_ack → 改写 auto_ack+ignored（不写 feedback）。"""
+    """人工确认：confirm → 写 feedback；bounced + mark_invalid=true 标失效；
+    ignore → 忽略；mark_auto_ack → 改写 auto_ack+ignored；unsubscribe → 退订拉黑+feedback(退订)。"""
     if payload is None:
         payload = {}
     if not isinstance(payload, dict):
         raise HTTPException(400, detail="请求体必须是 JSON 对象")
     action = str(payload.get("action") or "").strip().lower()
-    if action not in ("confirm", "ignore", "mark_auto_ack"):
-        raise HTTPException(400, detail="action 只允许 confirm / ignore / mark_auto_ack")
+    if action not in ("confirm", "ignore", "mark_auto_ack", "unsubscribe"):
+        raise HTTPException(400, detail="action 只允许 confirm / ignore / mark_auto_ack / unsubscribe")
     want_invalid = payload.get("mark_invalid") is True
+    block_domain = payload.get("block_domain") is True
     note_extra = str(payload.get("note") or "").strip()[:300]
     con = get_conn(DB)
     try:
@@ -2062,6 +2144,7 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
                                 % ev.get("event_type"))
         company = ""
         old_type = ev.get("event_type") or ""
+        intent_label = _reply_effective_intent(ev)
         if action == "mark_auto_ack":
             cid = ev.get("candidate_id")
             if cid is not None:
@@ -2075,6 +2158,57 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
             con.execute("UPDATE reply_events SET ignored=1 WHERE id=?", (reply_id,))
             con.commit()
             info = {"ok": True, "id": reply_id, "action": "ignore"}
+        elif action == "unsubscribe":
+            cid = ev.get("candidate_id")
+            if cid is None:
+                raise HTTPException(400, detail="该事件未匹配到候选线索，无法写入退订反馈")
+            from_email = (ev.get("from_email") or "").strip().lower()
+            if not from_email or "@" not in from_email:
+                raise HTTPException(400, detail="该回信缺少有效发件人邮箱，无法退订拉黑")
+            cand = con.execute("SELECT id, company, name, root_domain, domain FROM candidates WHERE id=?",
+                               (cid,)).fetchone()
+            if not cand:
+                raise HTTPException(404, detail="候选线索不存在：id=%s" % cid)
+            company = cand["company"] or cand["name"] or ""
+            root_domain = ""
+            if block_domain:
+                root_domain = (cand["root_domain"] or cand["domain"] or "").strip().lower()
+                if root_domain.startswith("www."):
+                    root_domain = root_domain[4:]
+                if not root_domain:
+                    root_domain = from_email.split("@")[-1].lower()
+            today = date.today().isoformat()
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS unsubscribe_blacklist (email TEXT UNIQUE, "
+                "root_domain TEXT, added_on TEXT, reason TEXT)")
+            con.execute(
+                "INSERT INTO unsubscribe_blacklist (email, root_domain, added_on, reason) "
+                "VALUES (?,?,?, 'reply_unsub') ON CONFLICT(email) DO UPDATE SET "
+                "root_domain=CASE WHEN excluded.root_domain<>'' THEN excluded.root_domain "
+                "ELSE unsubscribe_blacklist.root_domain END, "
+                "added_on=COALESCE(NULLIF(unsubscribe_blacklist.added_on,''), excluded.added_on), "
+                "reason='reply_unsub'", (from_email, root_domain, today))
+            bits = []
+            if intent_label in _BUSINESS_INTENT_LABELS:
+                bits.append("[%s]" % intent_label)
+            bits.append("一键退订并拉黑")
+            if block_domain:
+                bits.append("含域名=%s" % (root_domain or "—"))
+            if note_extra:
+                bits.append(note_extra)
+            note = "；".join(bits)[:2000]
+            logged_at = (ev.get("received_at") or "")[:10] or today
+            cur = con.execute(
+                "INSERT INTO feedback (candidate_id, draft_id, company, person, email, result, note, logged_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (cid, ev.get("draft_id"), company, "", from_email, "退订", note, logged_at))
+            fb_id = cur.lastrowid
+            con.execute("UPDATE reply_events SET confirmed=1, ignored=0 WHERE id=?", (reply_id,))
+            con.commit()
+            info = {"ok": True, "id": reply_id, "action": "unsubscribe", "result": "退订",
+                    "feedback_id": fb_id, "candidate_id": cid, "draft_id": ev.get("draft_id"),
+                    "email": from_email, "root_domain": root_domain,
+                    "blocked_domain": bool(block_domain and root_domain)}
         else:
             cid, did = ev.get("candidate_id"), ev.get("draft_id")
             if cid is None:
@@ -2083,12 +2217,27 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
             if not cand:
                 raise HTTPException(404, detail="候选线索不存在：id=%s" % cid)
             company = cand["company"] or cand["name"] or ""
-            result_val = _REPLY_RESULT_MAP.get(ev.get("event_type") or "", "有回复")
-            bits = ["回信同步确认（%s）" % (ev.get("event_type") or "")]
+            explicit_result = payload.get("result")
+            explicit_result = (explicit_result.strip()[:50]
+                               if isinstance(explicit_result, str) and explicit_result.strip() else "")
+            if explicit_result:
+                result_val = explicit_result
+            elif intent_label == "hard_decline":
+                result_val = "无需求"
+            elif intent_label == "soft_decline":
+                result_val = "时机未到"
+            else:
+                result_val = _REPLY_RESULT_MAP.get(old_type, "有回复")
+            bits = []
+            if intent_label in _BUSINESS_INTENT_LABELS:
+                bits.append("[%s]" % intent_label)
+            bits.append("回信同步确认（%s）" % old_type)
             if ev.get("match_method"):
                 bits.append("匹配=%s" % ev["match_method"])
-            if (ev.get("event_type") or "") == "referral":
+            if old_type == "referral":
                 bits.append("转介回信")
+            if intent_label == "soft_decline" and ev.get("revisit_after"):
+                bits.append("建议回访=%s" % ev["revisit_after"])
             if note_extra:
                 bits.append(note_extra)
             note = "；".join(bits)[:2000]
@@ -2100,7 +2249,7 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
             fb_id = cur.lastrowid
             con.execute("UPDATE reply_events SET confirmed=1, ignored=0 WHERE id=?", (reply_id,))
             invalid_applied = False
-            if (ev.get("event_type") or "") == "bounced" and want_invalid:
+            if old_type == "bounced" and want_invalid:
                 cur2 = con.execute(
                     "UPDATE candidates SET verify_status='invalid', "
                     "verify_note=TRIM(COALESCE(verify_note,'') || ?) WHERE id=?",
@@ -2109,7 +2258,7 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
             con.commit()
             info = {"ok": True, "id": reply_id, "action": "confirm", "feedback_id": fb_id,
                     "candidate_id": cid, "draft_id": did, "result": result_val,
-                    "validity_marked": invalid_applied}
+                    "intent_label": intent_label, "validity_marked": invalid_applied}
     except HTTPException:
         con.rollback()
         raise
@@ -2119,6 +2268,8 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
         audit_action, audit_field, audit_new = "confirmed", old_type, (info.get("result") or "有回复")
     elif action == "mark_auto_ack":
         audit_action, audit_field, audit_new = "marked_auto_ack", old_type, "auto_ack"
+    elif action == "unsubscribe":
+        audit_action, audit_field, audit_new = "unsubscribed", old_type, "退订并拉黑"
     else:
         audit_action, audit_field, audit_new = "ignored", old_type, "忽略"
     rec = wb_activity.log_activity(

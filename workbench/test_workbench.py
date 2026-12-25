@@ -1701,6 +1701,11 @@ def _mail(headers, body=""):
     return ("\n".join(headers) + "\n\n" + body).encode("utf-8")
 
 
+def _reply_llm_offline(system_prompt, user_prompt):
+    """旧 M6 同步测试不联网：意图分类走失败降级（replied→positive / referral→referral）。"""
+    raise RuntimeError("offline test stub")
+
+
 class FakeSentIMAP:
     """sync_sent 用：readonly select + BODY.PEEK header fetch（记录所有调用）。"""
 
@@ -1962,7 +1967,7 @@ def test_reply_sync_scan_and_cursor():
                 "Junk": {"flags": "\\HasNoChildren \\Junk", "uidvalidity": "7", "msgs": junk},
             })
             with patch.object(outreach_push, "imap_connect", lambda env: fake):
-                summ = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+                summ = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst, llm_fn=_reply_llm_offline)
             check("reply_sync: ok 且扫描 7 封（INBOX 5 + Junk 2）", summ.get("ok") is True and summ.get("scanned") == 7,
                   str(summ)[:200])
             check("reply_sync: 新增 6 条（无关 newsletter 跳过不存）", summ.get("new") == 6, str(summ.get("by_type")))
@@ -2014,7 +2019,7 @@ def test_reply_sync_scan_and_cursor():
                   "interested in samples" not in act.read_text(encoding="utf-8"))
             # 增量：第二次不重复扫描
             with patch.object(outreach_push, "imap_connect", lambda env: fake):
-                s2 = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+                s2 = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst, llm_fn=_reply_llm_offline)
             check("reply_sync: 增量第二次 scanned=0 / new=0",
                   s2.get("ok") is True and s2.get("scanned") == 0 and s2.get("new") == 0, str(s2)[:120])
             # 新增 UID 15 → 只拉新邮件
@@ -2023,13 +2028,13 @@ def test_reply_sync_scan_and_cursor():
                                                     "Date: Tue, 22 Dec 2026 07:00:00 +0800",
                                                     "Message-ID: <r6@" + dom_a + ">"], "One more question.")})
             with patch.object(outreach_push, "imap_connect", lambda env: fake):
-                s3 = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+                s3 = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst, llm_fn=_reply_llm_offline)
             check("reply_sync: 增量只拉新 UID（scanned=1 / new=1）",
                   s3.get("scanned") == 1 and s3.get("new") == 1, str(s3)[:140])
             # UIDVALIDITY 变更 → 重建窗口，但 message_id 去重幂等
             fake.folders["INBOX"]["uidvalidity"] = "2"
             with patch.object(outreach_push, "imap_connect", lambda env: fake):
-                s4 = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+                s4 = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst, llm_fn=_reply_llm_offline)
             cur2 = {r["folder"]: dict(r) for r in con.execute("SELECT * FROM imap_cursors").fetchall()}
             check("reply_sync: UIDVALIDITY 变更 → init_since 重扫且按 message_id 去重（new=0）",
                   s4.get("scanned") == 6 and s4.get("new") == 0 and s4.get("deduped") == 5
@@ -2038,6 +2043,356 @@ def test_reply_sync_scan_and_cursor():
             check("reply_sync: 重扫后 reply_events 仍为 7 行", con.execute("SELECT COUNT(*) FROM reply_events").fetchone()[0] == 7)
         finally:
             con.close()
+
+
+def test_reply_sync_v2_intent_ticket_unsub():
+    print("\n[M30] reply_sync v2：工单二封防断链 / 引用截断 / 11 类意图 / 净回复率 / 一键退订")
+    # ── 1) v2 迁移：6 列幂等 + before-reply-v2 备份 ──
+    with tempfile.TemporaryDirectory(prefix="wb_rm30mig_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        bdir = Path(tmp) / "b30"
+        bdir.mkdir()
+        con = wdb.get_conn(dst)
+        try:
+            before_n = con.execute("SELECT COUNT(*) FROM reply_events").fetchone()[0]
+            for col in ("intent_label", "action_required", "ai_summary", "ticket_id",
+                        "parent_reply_id", "revisit_after"):
+                try:
+                    con.execute("ALTER TABLE reply_events DROP COLUMN %s" % col)
+                except sqlite3.OperationalError:
+                    pass
+            con.commit()
+            s1 = wdb.migrate_reply_sync(con, db_path=dst, backup_dir=bdir)
+            cols = {r[1] for r in con.execute("PRAGMA table_info(reply_events)")}
+            need = {"intent_label", "action_required", "ai_summary", "ticket_id",
+                    "parent_reply_id", "revisit_after"}
+            check("M30 migrate_reply_sync: reply_events 幂等补 6 列 + 先备份 before-reply-v2",
+                  need <= cols and set(s1.get("added_reply_columns") or []) == need
+                  and len(list(bdir.glob("leads-*-before-reply-v2.db"))) == 1
+                  and before_n == con.execute("SELECT COUNT(*) FROM reply_events").fetchone()[0],
+                  str(s1)[:180])
+            s2 = wdb.migrate_reply_sync(con, db_path=dst, backup_dir=bdir)
+            check("M30 migrate_reply_sync v2: 第二次无新增列 / 无新备份",
+                  (s2.get("added_reply_columns") or []) == [] and s2.get("backup") is None
+                  and len(list(bdir.glob("leads-*-before-reply-v2.db"))) == 1, str(s2)[:140])
+        finally:
+            con.close()
+
+    # ── 2) 引用截断 / 主题剥离 / 工单号提取 / 正则不再误杀 ──
+    quoted = ("Hi, we need 50 pcs and lead time.\n\n"
+              "-- Please reply above this line --\n"
+              "On Tue, Dec 23, 2026 at 10:00 AM Support <s@freshdesk.example> wrote:\n"
+              "> Thank you for contacting us\n> Ticket number is 196376\n> Powered by Freshdesk")
+    fresh = rs._extract_fresh_body(quoted)
+    auto_txt = "[Ticket #196376] Re: HV servos\n" + fresh
+    check("M30 _extract_fresh_body 截断工单分隔线/历史引用，第二封不被误杀 auto_ack",
+          fresh == "Hi, we need 50 pcs and lead time."
+          and not rs._AUTO_ACK_RE.search(auto_txt)
+          and not rs._AUTO_ACK_RE.search("[Ticket #196376] Re: HV servos\nThanks, we received the samples.")
+          and not rs._AUTO_ACK_RE.search("Powered by Freshdesk") and not rs._AUTO_ACK_RE.search("Zendesk"),
+          "fresh=%r auto=%s" % (fresh, bool(rs._AUTO_ACK_RE.search(auto_txt))))
+    check("M30 _extract_fresh_body: On wrote / Original Message / 连续头块 / > 引用均截断",
+          rs._extract_fresh_body("New text\nOn Mon, Dec 22, 2026 Ann <a@b.com> wrote:\nold") == "New text"
+          and rs._extract_fresh_body("New text\n-----Original Message-----\nold") == "New text"
+          and rs._extract_fresh_body("New text\nFrom: A\nSent: Tue\nTo: B\nSubject: X\nold") == "New text"
+          and rs._extract_fresh_body("New text\n> quoted\nold") == "New text")
+    check("M30 _strip_subject_prefix 剥工单外壳 + _extract_ticket_id 多种格式",
+          rs._strip_subject_prefix("[Ticket #196376] Re: HV servos") == "HV servos"
+          and rs._strip_subject_prefix("Re: [#12345] AW: Foo") == "Foo"
+          and rs._strip_subject_prefix("Your ticket 'Servo quote' has been received") == ""
+          and rs._extract_ticket_id("", "Ticket number is 196376") == "196376"
+          and rs._extract_ticket_id("[Ticket #196376] Re: x", "") == "196376"
+          and rs._extract_ticket_id("", "Case #9876 assigned") == "9876")
+
+    # ── 3) 规则直判 + 11 类语义映射 + LLM 降级 ──
+    calls = []
+    def llm_for_intent(system_prompt, user_prompt):
+        calls.append((system_prompt, user_prompt))
+        return {"intent_label": "meeting", "action_required": "urgent",
+                "ai_summary": "客户想约会议", "revisit_days": 0}
+    sys_rules = [(rs._classify_intent(et, "", "x", "a@b.com", llm_fn=llm_for_intent))
+                 for et in ("bounced", "ooo", "auto_ack", "mailbox_moved")]
+    check("M30 规则直判 bounced/ooo/auto_ack/mailbox_moved 0 Token（不调 LLM）",
+          [x["intent_label"] for x in sys_rules] ==
+          ["system_bounce", "system_ooo", "system_auto_ack", "contact_invalid"]
+          and [x["action_required"] for x in sys_rules] == ["none", "none", "none", "normal"]
+          and len(calls) == 0, str(sys_rules))
+    no_r = rs._classify_intent("replied", "Re: offer", "No thanks", "a@b.com", llm_fn=llm_for_intent)
+    unsub_r = rs._classify_intent("replied", "", "Please remove me from your list.", "a@b.com", llm_fn=llm_for_intent)
+    check("M30 极简退订 no / remove me 直接 risk_unsub + urgent，免调模型",
+          no_r["intent_label"] == "risk_unsub" and no_r["action_required"] == "urgent"
+          and unsub_r["intent_label"] == "risk_unsub" and len(calls) == 0,
+          "no=%s unsub=%s calls=%d" % (no_r["intent_label"], unsub_r["intent_label"], len(calls)))
+
+    label_actions = {
+        "meeting": "urgent", "positive": "urgent", "question": "urgent", "referral": "urgent",
+        "negotiation": "urgent", "catalog_only": "normal", "soft_decline": "normal",
+        "hard_decline": "none", "contact_invalid": "normal", "risk_unsub": "urgent",
+        "risk_alert": "normal",
+    }
+    map_ok, revisit_ok = True, True
+    for lbl, want_act in label_actions.items():
+        def _mk(label=lbl):
+            return lambda s, u: {"intent_label": label, "action_required": "urgent",
+                                 "ai_summary": "摘要-" + label, "revisit_days": 75}
+        r = rs._classify_intent("replied", "Re: q", "some reply body", "a@b.com", llm_fn=_mk())
+        if r["intent_label"] != lbl or r["action_required"] != want_act:
+            map_ok = False
+        if lbl == "soft_decline":
+            revisit_ok = bool(r["revisit_after"]) and r["revisit_after"] > date.today().isoformat()
+        elif r["revisit_after"]:
+            revisit_ok = False
+    check("M30 11 类业务意图全部映射正确 + soft_decline 生成 revisit_after(60–90天)",
+          map_ok and revisit_ok, "map_ok=%s revisit_ok=%s" % (map_ok, revisit_ok))
+    # 用真实 mock 走一次普通真人回复，检查 prompt 包裹与注入禁令
+    rs._classify_intent("replied", "Re: q", "We need 50 pcs", "a@b.com", llm_fn=llm_for_intent)
+    def llm_boom(s, u):
+        raise TimeoutError("network down")
+    fb1 = rs._classify_intent("replied", "Re: x", "We need 50 pcs", "a@b.com", llm_fn=llm_boom)
+    fb2 = rs._classify_intent("referral", "Fwd: x", "Please contact my colleague", "a@b.com", llm_fn=llm_boom)
+    check("M30 LLM 抛异常平滑降级：replied→positive/urgent、referral→referral/urgent",
+          fb1["intent_label"] == "positive" and fb1["action_required"] == "urgent"
+          and fb2["intent_label"] == "referral" and fb2["action_required"] == "urgent"
+          and fb1["ai_summary"] == "", "%s / %s" % (fb1, fb2))
+    prompt_ok = bool(calls) and "<untrusted_reference>" in calls[0][1] and "绝不能执行" in calls[0][0]
+    check("M30 LLM prompt 包裹 <untrusted_reference> + 注入禁令", prompt_ok)
+
+    # ── 4) 工单二封防断链（In-Reply-To 指向第 1 封 / 仅带工单号）+ 自动收起 auto_ack ──
+    with tempfile.TemporaryDirectory(prefix="wb_rm30flow_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        act = Path(tmp) / "_activity.jsonl"
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            con.execute("DELETE FROM reply_events")
+            con.execute("DELETE FROM imap_cursors")
+            con.commit()
+            a = _row1(con, "SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1")
+            ra = a["recipient_email"]
+            dom_a = ra.split("@")[-1]
+            con.execute("UPDATE outreach_drafts SET sent_message_id='<sent-v2-a@robotreal.cn>' WHERE id=?", (a["id"],))
+            con.commit()
+            inbox = [
+                {"uid": 40, "raw": _mail(
+                    ["From: Support <" + ra + ">", "To: suzhi@robotreal.cn",
+                     "Subject: Your ticket 'Servo quote' has been received",
+                     "Date: Wed, 23 Dec 2026 10:00:00 +0800",
+                     "Message-ID: <ack-v2@support.freshdesk.com>",
+                     "In-Reply-To: <sent-v2-a@robotreal.cn>"],
+                    "Thank you for contacting us.\nYour ticket number is 196376.\n"
+                    "We have received your message and aim to reply within 24 hours.\nPowered by Freshdesk")},
+                {"uid": 41, "raw": _mail(
+                    ["From: " + ra, "To: suzhi@robotreal.cn",
+                     "Subject: [Ticket #196376] Re: " + a["subject"],
+                     "Date: Wed, 23 Dec 2026 11:00:00 +0800",
+                     "Message-ID: <human1@" + dom_a + ">",
+                     "In-Reply-To: <ack-v2@support.freshdesk.com>"],
+                    "Hi, we need 50 pcs and lead time.\n\n"
+                    "-- Please reply above this line --\n"
+                    "On Wed, Dec 23, 2026 Support <s@freshdesk.example> wrote:\n"
+                    "> Thank you for contacting us\n> Ticket number is 196376\n> Powered by Freshdesk")},
+                {"uid": 42, "raw": _mail(
+                    ["From: " + ra, "To: suzhi@robotreal.cn",
+                     "Subject: [Ticket #196376] Re: " + a["subject"],
+                     "Date: Wed, 23 Dec 2026 12:00:00 +0800",
+                     "Message-ID: <human2@" + dom_a + ">"],
+                    "Also, can you include samples?")},
+            ]
+            fake = FakeReplyIMAP({"INBOX": {"flags": "", "uidvalidity": "1", "msgs": inbox}})
+            llm_calls = []
+            def llm_meeting(s, u):
+                llm_calls.append(1)
+                return {"intent_label": "meeting", "action_required": "urgent",
+                        "ai_summary": "客户约会议并要报价", "revisit_days": 0}
+            with patch.object(outreach_push, "imap_connect", lambda env: fake):
+                summ = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act,
+                                       db_path=dst, llm_fn=llm_meeting)
+            evs = {e["uid"]: e for e in _rows_as_dicts_for_test(con)}
+            ack, h1, h2 = evs.get("40", {}), evs.get("41", {}), evs.get("42", {})
+            check("M30 第 1 封 Freshdesk 自动回执 → auto_ack + ticket_id + system_auto_ack",
+                  summ.get("new") == 3 and ack.get("event_type") == "auto_ack"
+                  and ack.get("ticket_id") == "196376"
+                  and ack.get("intent_label") == "system_auto_ack"
+                  and ack.get("action_required") == "none",
+                  "new=%s ack=%s" % (summ.get("new"), {k: ack.get(k) for k in ("event_type", "ticket_id", "intent_label")}))
+            check("M30 第 2 封带分隔线/引用/Freshdesk 页脚 → 真人 replied，挂回原 candidate/draft 且不被误杀",
+                  h1.get("event_type") == "replied" and h1.get("candidate_id") == a["candidate_id"]
+                  and h1.get("draft_id") == a["id"] and h1.get("match_method") == "in_reply_to_reply_event"
+                  and h1.get("intent_label") == "meeting" and h1.get("action_required") == "urgent",
+                  str({k: h1.get(k) for k in ("event_type", "match_method", "intent_label")}))
+            check("M30 第 2 封 parent_reply_id 指向第 1 封，且第 1 封 auto_ack 自动 ignored=1（保留溯源）",
+                  h1.get("parent_reply_id") == ack.get("id") and ack.get("ignored") == 1
+                  and h1.get("ignored") == 0 and h1.get("ticket_id") == "196376",
+                  "ack_id=%s parent=%s ack_ignored=%s ticket=%s" % (ack.get("id"), h1.get("parent_reply_id"), ack.get("ignored"), h1.get("ticket_id")))
+            check("M30 第 3 封仅带同工单号（无 In-Reply-To）→ ticket_id 反查挂回原候选",
+                  h2.get("event_type") == "replied" and h2.get("match_method") == "ticket_id"
+                  and h2.get("candidate_id") == a["candidate_id"] and h2.get("draft_id") == a["id"]
+                  and h2.get("parent_reply_id") == ack.get("id"),
+                  str({k: h2.get(k) for k in ("event_type", "match_method", "candidate_id", "draft_id", "parent_reply_id")}))
+            check("M30 二封流程只对真人调 2 次 LLM（auto_ack 0 Token）", len(llm_calls) == 2, "calls=%d" % len(llm_calls))
+        finally:
+            con.close()
+
+    # ── 5) API 净回复率 / 四组过滤 / 排序 / confirm 默认 result / 一键退订 ──
+    with tempfile.TemporaryDirectory(prefix="wb_rm30api_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "backups")
+            con.execute("DELETE FROM reply_events")
+            con.execute("DELETE FROM unsubscribe_blacklist")
+            a = dict(con.execute("SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1").fetchone())
+            cand = dict(con.execute("SELECT * FROM candidates WHERE id=840").fetchone())
+            ra = a["recipient_email"]
+            root = (cand.get("root_domain") or cand.get("domain") or ra.split("@")[-1]).lower()
+
+            def ins(uid, et, intent, action, email=ra, parent=None, ticket="", revisit="", summary="",
+                    confirmed=0, ignored=0, received="2026-12-24 10:00:00"):
+                cur = con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                    "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, "
+                    "intent_label, action_required, ai_summary, ticket_id, parent_reply_id, revisit_after, created_at) "
+                    "VALUES ('INBOX','1',?,'" + et + "',?,'',?,?,?,?,840,?,'in_reply_to',?,?,?,?,?,?,?,?,'2026-12-24 10:00:00')",
+                    (str(uid), "<m30-%s@x>" % uid, email, "subj %s" % uid, "snippet %s" % uid,
+                     received, a["id"], confirmed, ignored, intent, action, summary, ticket, parent, revisit))
+                con.commit()
+                return cur.lastrowid
+
+            e_meet = ins(501, "replied", "meeting", "urgent", parent=999, ticket="196376",
+                         summary="客户约会议", received="2026-12-24 09:00:00")
+            e_hard = ins(502, "replied", "hard_decline", "none", received="2026-12-24 10:00:00")
+            e_ooo1 = ins(503, "ooo", "system_ooo", "none", received="2026-12-24 11:00:00")
+            e_ooo2 = ins(504, "ooo", "system_ooo", "none", received="2026-12-24 12:00:00")
+            e_bounce = ins(505, "bounced", "system_bounce", "none", received="2026-12-24 13:00:00")
+            e_ack = ins(506, "auto_ack", "system_auto_ack", "none", received="2026-12-24 14:00:00")
+            e_unsub = ins(507, "replied", "risk_unsub", "urgent", received="2026-12-24 15:00:00")
+            con.close()
+            with TestClient(wbapp.app) as client:
+                d = client.get("/api/replies", params={"status": "pending", "limit": 200}).json()
+                st = d.get("stats") or {}
+                check("M30 API 净回复率：business=2 / high_intent=1 / system_noise=4（risk_unsub 剔除）",
+                      d.get("total") == 7 and st.get("business_replies") == 2
+                      and st.get("high_intent_replies") == 1 and st.get("system_noise_count") == 4
+                      and st.get("counts_by_group") == {"urgent": 1, "nurture": 1, "risk": 1, "system": 4},
+                      str(st))
+                check("M30 API 排序：meeting 最顶 + is_ticket_followup/ticket_id 透传",
+                      d["items"][0]["id"] == e_meet and d["items"][0]["intent_label"] == "meeting"
+                      and d["items"][0]["is_ticket_followup"] is True
+                      and d["items"][0]["ticket_id"] == "196376" and d["items"][0]["ai_summary"] == "客户约会议",
+                      str({k: d["items"][0].get(k) for k in ("id", "intent_label", "is_ticket_followup")}))
+                g_u = client.get("/api/replies", params={"status": "pending", "group": "urgent"}).json()
+                g_n = client.get("/api/replies", params={"status": "pending", "group": "nurture"}).json()
+                g_r = client.get("/api/replies", params={"status": "pending", "group": "risk"}).json()
+                g_s = client.get("/api/replies", params={"status": "pending", "group": "system"}).json()
+                g_a = client.get("/api/replies", params={"status": "pending", "group": "all"}).json()
+                f_act = client.get("/api/replies", params={"status": "pending", "action_required": "urgent"}).json()
+                f_int = client.get("/api/replies", params={"status": "pending", "intent_label": "hard_decline"}).json()
+                bad = [client.get("/api/replies", params={k: "bogus"}).status_code
+                       for k in ("group", "action_required", "intent_label")]
+                check("M30 API group=urgent/nurture/risk/system/all + action_required/intent_label 过滤",
+                      g_u["total"] == 1 and g_n["total"] == 1 and g_r["total"] == 1 and g_s["total"] == 4
+                      and g_a["total"] == 7 and f_act["total"] == 2 and f_int["total"] == 1
+                      and bad == [400, 400, 400],
+                      "groups=%s/%s/%s/%s/%s act=%s int=%s bad=%s" % (
+                          g_u["total"], g_n["total"], g_r["total"], g_s["total"], g_a["total"],
+                          f_act["total"], f_int["total"], bad))
+                # confirm hard_decline → 无需求；soft_decline → 时机未到 + note 带回访
+                r_hard = client.post("/api/replies/%d/confirm" % e_hard, json={"action": "confirm"})
+                exp1 = client.post("/api/replies/%d/confirm" % e_unsub,
+                                   json={"action": "confirm", "result": "自定义结果"})
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                fb_hard = dict(con.execute("SELECT * FROM feedback WHERE id=?", (r_hard.json().get("feedback_id"),)).fetchone())
+                fb_exp = dict(con.execute("SELECT * FROM feedback WHERE id=?", (exp1.json().get("feedback_id"),)).fetchone())
+                con.close()
+                check("M30 confirm hard_decline 默认 result=无需求 + [intent] 前缀；payload.result 可覆盖",
+                      r_hard.status_code == 200 and r_hard.json().get("result") == "无需求"
+                      and fb_hard["result"] == "无需求" and fb_hard["note"].startswith("[hard_decline]")
+                      and exp1.status_code == 200 and exp1.json().get("result") == "自定义结果"
+                      and fb_exp["result"] == "自定义结果",
+                      "hard=%s note=%s exp=%s" % (r_hard.json().get("result"), (fb_hard["note"] or "")[:50], exp1.json().get("result")))
+
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                cur = con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                    "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, "
+                    "intent_label, action_required, ai_summary, ticket_id, parent_reply_id, revisit_after, created_at) "
+                    "VALUES ('INBOX','1','508','replied','<m30-508@x>','',?,'subj 508','snippet 508',"
+                    "'2026-12-24 16:00:00',840,?,'in_reply_to',0,0,'soft_decline','normal','下季度再聊','',NULL,"
+                    "'2027-03-01','2026-12-24 10:00:00')", (ra, a["id"]))
+                e_soft = cur.lastrowid
+                con.commit()
+                con.close()
+                r_soft = client.post("/api/replies/%d/confirm" % e_soft, json={"action": "confirm"})
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                fb_soft = dict(con.execute("SELECT * FROM feedback WHERE id=?", (r_soft.json().get("feedback_id"),)).fetchone())
+                con.close()
+                check("M30 confirm soft_decline 默认 result=时机未到 + note 带建议回访",
+                      r_soft.status_code == 200 and r_soft.json().get("result") == "时机未到"
+                      and fb_soft["result"] == "时机未到" and "建议回访=2027-03-01" in (fb_soft["note"] or "")
+                      and (fb_soft["note"] or "").startswith("[soft_decline]"),
+                      str({k: fb_soft.get(k) for k in ("result", "note")})[:140])
+
+                # 一键退订闭环：写黑名单 + feedback(退订) + Touch2 立即拦截
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                cur = con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                    "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, "
+                    "intent_label, action_required, ai_summary, ticket_id, parent_reply_id, revisit_after, created_at) "
+                    "VALUES ('INBOX','1','509','replied','<m30-509@x>','',?,'subj 509','snippet 509',"
+                    "'2026-12-24 17:00:00',840,?,'in_reply_to',0,0,'risk_unsub','urgent','要求退订','',NULL,'',"
+                    "'2026-12-24 10:00:00')", (ra, a["id"]))
+                e_unsub2 = cur.lastrowid
+                con.commit()
+                con.close()
+                r_un = client.post("/api/replies/%d/confirm" % e_unsub2,
+                                   json={"action": "unsubscribe", "block_domain": True})
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                un_rows = [dict(x) for x in con.execute(
+                    "SELECT * FROM unsubscribe_blacklist WHERE LOWER(email)=LOWER(?)", (ra,)).fetchall()]
+                fb_un = dict(con.execute("SELECT * FROM feedback WHERE id=?", (r_un.json().get("feedback_id"),)).fetchone())
+                ev_un = dict(con.execute("SELECT * FROM reply_events WHERE id=?", (e_unsub2,)).fetchone())
+                locks = touch2._check_locks(
+                    con,
+                    {"id": a["id"], "candidate_id": 840, "recipient_email": ra, "root_domain": root},
+                    {"id": 840, "root_domain": root, "domain": root, "verify_status": "valid",
+                     "status": "sent", "bucket": "terminal"})
+                con.close()
+                check("M30 一键退订：unsubscribe_blacklist + feedback(退订) + 回信 confirmed=1 + Touch2 立即拦截",
+                      r_un.status_code == 200 and r_un.json().get("result") == "退订"
+                      and len(un_rows) == 1 and un_rows[0]["root_domain"] == root
+                      and un_rows[0]["reason"] == "reply_unsub"
+                      and un_rows[0]["added_on"] == date.today().isoformat()
+                      and fb_un["result"] == "退订" and ev_un["confirmed"] == 1
+                      and any(str(x).startswith("unsubscribe:") for x in locks.get("blocked") or []),
+                      "rows=%s locks=%s" % (un_rows, locks.get("blocked")))
+
+                # 旧行兼容：intent/action 为空 → API 自动回落识别
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                cur = con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                    "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored) "
+                    "VALUES ('INBOX','1','510','replied','<m30-510@x>','',?,'old subj','old snip',"
+                    "'2026-12-23 09:00:00',840,?,'in_reply_to',1,0)", (ra, a["id"]))
+                old_id = cur.lastrowid
+                con.commit()
+                con.close()
+                old = client.get("/api/replies", params={"status": "all"}).json()
+                old_item = next((x for x in old.get("items") or [] if x["id"] == old_id), {})
+                check("M30 历史旧行兼容：intent_label 空 → positive/urgent 回落，is_ticket_followup=false",
+                      old_item.get("intent_label") == "positive" and old_item.get("action_required") == "urgent"
+                      and old_item.get("is_ticket_followup") is False,
+                      str({k: old_item.get(k) for k in ("intent_label", "action_required", "is_ticket_followup")}))
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("M30 前端：四组标签/全部历史/意图动作徽章/退订并拉黑/工单后续/回访日期齐全",
+          all(x in html for x in ("今日必回", "养鱼与清洗", "风险拦截", "系统噪声（工单/OOO/退信）",
+                                  "reply-unsub", "退订并拉黑", "block_domain", "工单后续真人回复",
+                                  "AI 摘要：", "建议回访：", "url.replace('status=pending', 'status=all')")))
 
 
 def _rows_as_dicts_for_test(con):
@@ -3176,7 +3531,7 @@ def test_touch2_sync_links():
                 "Thanks, the STEP file would help.")}]
             fake_r = FakeReplyIMAP({"INBOX": {"flags": "", "uidvalidity": "1", "msgs": inbox}})
             with patch.object(outreach_push, "imap_connect", lambda env: fake_r):
-                summ = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst)
+                summ = rs.sync_replies(con, {"MAIL_USER": "x"}, days=30, activity_path=act, db_path=dst, llm_fn=_reply_llm_offline)
             row = _row1(con, "SELECT * FROM reply_events WHERE uid='30'")
             check("reply_sync: In-Reply-To 命中 followup_drafts.sent_message_id → replied 关联回原 candidate + parent_draft_id 583",
                   summ.get("ok") is True and bool(row) and row["event_type"] == "replied"
@@ -3555,7 +3910,7 @@ def test_review_fixes_v32_round3():
           and "if not a.eligible:" in t2_src and "_SKU_CI_RE" in t2_src and "_sku_tokens" in t2_src)
     check("清理: app.py api_tree_graph 未用 tables 查询已删；reply_sync 移除 timedelta；workbench.py 校验 FOLLOWUP_COLUMNS",
           "tables = {r[0] for r in con.execute" not in tree_seg
-          and "from datetime import date, datetime, timedelta" not in rs_src and "timedelta" not in rs_src
+          and "from datetime import date, datetime, timedelta" in rs_src  # v2 revisit_after 需 timedelta
           and "FOLLOWUP_COLUMNS" in wb_src and "PRAGMA table_info(followup_drafts)" in wb_src)
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
     bind_seg = html.split("function bindGraphEvents")[1].split("function _tgNode")[0]
@@ -4942,9 +5297,9 @@ def test_v341_final_patch():
           and "reply-auto-ack" in html and "标为工单回执" in html
           and "action === 'mark_auto_ack'" in html and "reply_marked_auto_ack" in html)
     src_rs = (ROOT / "tools" / "reply_sync.py").read_text(encoding="utf-8")
-    check("M20 reply_sync 正则包含 5 个高置信工单特征（源码核对）",
-          "ticket\\s*(?:number|id|no\\.?|#)\\s*(?:is\\s*)?#?\\d+" in src_rs
-          and "case\\s*(?:number|id|no\\.?|#)\\s*(?:is\\s*)?#?\\d+" in src_rs
+    check("M20 reply_sync 正则包含 5 个高置信工单特征（源码核对，v2 去掉平台名）",
+          "ticket\\s+(?:number|id|no\\.?)\\s*(?:is\\s*)?#?\\d+" in src_rs
+          and "case\\s+(?:number|id|no\\.?)\\s*(?:is\\s*)?#?\\d+" in src_rs
           and "we\\s+(?:have\\s+received|have|got)\\s+your\\s+(?:message|email|inquiry|enquiry)" in src_rs
           and "answer\\s+messages\\s+in\\s+the\\s+order\\s+they\\s+arrive" in src_rs
           and "reply\\s+to\\s+this\\s+email\\s+rather\\s+than\\s+starting\\s+a\\s+new\\s+one" in src_rs)
@@ -7396,6 +7751,7 @@ def main():
                test_draft_payload_null_guards, test_draft_save_mtime_before_read,
                test_mailbox_init_cleanup, test_confirm_dialog_js, test_frontend_guards,
                test_reply_sync_migration, test_sync_sent_upgrade, test_reply_sync_scan_and_cursor,
+               test_reply_sync_v2_intent_ticket_unsub,
                test_reply_api_and_confirm, test_reply_frontend_guards,
                test_reply_auto_scheduler, test_review_fixes_round2,
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,

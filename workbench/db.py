@@ -363,6 +363,14 @@ def feedback_attribution(con):
 
 # ─────────────────────────── reply_sync 增量迁移 ───────────────────────────
 REPLY_DRAFT_COLUMNS = (("sent_message_id", "TEXT DEFAULT ''"), ("sent_at", "TEXT DEFAULT ''"))
+REPLY_INTENT_COLUMNS = (
+    ("intent_label", "TEXT DEFAULT ''"),
+    ("action_required", "TEXT DEFAULT ''"),
+    ("ai_summary", "TEXT DEFAULT ''"),
+    ("ticket_id", "TEXT DEFAULT ''"),
+    ("parent_reply_id", "INTEGER"),
+    ("revisit_after", "TEXT DEFAULT ''"),
+)
 REPLY_EVENTS_DDL = """
 CREATE TABLE IF NOT EXISTS reply_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -381,6 +389,12 @@ CREATE TABLE IF NOT EXISTS reply_events (
   match_method TEXT DEFAULT '',
   confirmed INTEGER DEFAULT 0,
   ignored INTEGER DEFAULT 0,
+  intent_label TEXT DEFAULT '',
+  action_required TEXT DEFAULT '',
+  ai_summary TEXT DEFAULT '',
+  ticket_id TEXT DEFAULT '',
+  parent_reply_id INTEGER,
+  revisit_after TEXT DEFAULT '',
   created_at TEXT DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(folder, uidvalidity, uid)
 )"""
@@ -395,25 +409,46 @@ CREATE TABLE IF NOT EXISTS imap_cursors (
 
 def migrate_reply_sync(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
     """reply_sync 增量迁移（幂等）：outreach_drafts 补 sent_message_id / sent_at，
-    新建 reply_events（UNIQUE(folder, uidvalidity, uid)）与 imap_cursors。有缺列/缺表时先 backup_db("before-reply-sync")。"""
+    新建 reply_events（UNIQUE(folder, uidvalidity, uid)）与 imap_cursors；
+    reply_events 再幂等补 reply_sync v2 的 intent / action / ticket / parent 6 列。
+    有缺表/缺列时先备份：基础迁移 before-reply-sync，仅 v2 意图列缺失 before-reply-v2。"""
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     have = {r[1] for r in con.execute("PRAGMA table_info(outreach_drafts)")} if "outreach_drafts" in tables else set()
     missing_cols = [name for name, _ in REPLY_DRAFT_COLUMNS if name not in have] if "outreach_drafts" in tables else []
     missing_tables = [t for t in ("reply_events", "imap_cursors") if t not in tables]
-    if not missing_cols and not missing_tables:
-        return {"added_columns": [], "created_tables": [], "backup": None}
+    reply_have = ({r[1] for r in con.execute("PRAGMA table_info(reply_events)")}
+                  if "reply_events" in tables else set())
+    missing_reply_cols = ([name for name, _ in REPLY_INTENT_COLUMNS if name not in reply_have]
+                          if "reply_events" in tables else [])
+    if not missing_cols and not missing_tables and not missing_reply_cols:
+        return {"added_columns": [], "created_tables": [], "added_reply_columns": [], "backup": None}
     backup_path = None
     if Path(db_path).exists() and str(db_path) != ":memory:":
-        backup_path = backup_db("before-reply-sync", db_path=db_path, backup_dir=backup_dir, keep=keep)
+        tag = "before-reply-sync" if (missing_cols or missing_tables) else "before-reply-v2"
+        backup_path = backup_db(tag, db_path=db_path, backup_dir=backup_dir, keep=keep)
+    def _add_column(table, name, ddl):
+        have_now = {r[1] for r in con.execute("PRAGMA table_info(%s)" % table)}
+        if name in have_now:
+            return
+        try:
+            con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, name, ddl))
+        except sqlite3.OperationalError as e:
+            # 并发首次请求同时迁移：另一线程已加列 → duplicate column，视为成功
+            if "duplicate column" not in str(e).lower():
+                raise
     for name, ddl in REPLY_DRAFT_COLUMNS:
         if name in missing_cols:
-            con.execute("ALTER TABLE outreach_drafts ADD COLUMN %s %s" % (name, ddl))
+            _add_column("outreach_drafts", name, ddl)
     if "reply_events" in missing_tables:
         con.execute(REPLY_EVENTS_DDL)
     if "imap_cursors" in missing_tables:
         con.execute(IMAP_CURSORS_DDL)
+    for name, ddl in REPLY_INTENT_COLUMNS:
+        if name in missing_reply_cols:
+            _add_column("reply_events", name, ddl)
     con.commit()
     return {"added_columns": missing_cols, "created_tables": missing_tables,
+            "added_reply_columns": missing_reply_cols,
             "backup": str(backup_path) if backup_path else None}
 
 # ─────────────────────────── Touch 2 跟进草稿增量迁移 ───────────────────────────
