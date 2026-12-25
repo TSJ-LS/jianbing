@@ -1640,9 +1640,24 @@ def shadow_save_proposed_batch(con, ctx, generated, actor="system", activity_pat
             "tree_nodes_created": created_nodes}
 
 
+def _guard_boost_reserved(con, batch_id):
+    """加速会话保留的批次禁止旧审批/改词/删词/转正等抢占入口。"""
+    try:
+        from workbench import shadow_boost as _sb  # noqa: PLC0415
+        if _sb.batch_locked(con, batch_id):
+            raise ShadowTreeError(
+                "该批次已被加速会话保留（batch_reserved），请通过加速停止/恢复控制",
+                409, "batch_reserved")
+    except ShadowTreeError:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=None, now=None):
     _begin_immediate(con)
     try:
+        _guard_boost_reserved(con, batch_id)
         b = lw._get_batch(con, batch_id)
         retry_failed = b["status"] == "failed"
         if b["status"] not in ("proposed", "failed"):
@@ -1734,6 +1749,7 @@ def shadow_stop_batch(con, batch_id, note="", prune_node=False, prune_type="prun
 def shadow_promote_batch(con, batch_id, note="", actor="user", activity_path=None):
     _begin_immediate(con)
     try:
+        _guard_boost_reserved(con, batch_id)
         b = lw._get_batch(con, batch_id)
         if b["status"] not in ("approved", "running", "evaluated"):
             if b["status"] == "stopped":
@@ -1766,11 +1782,27 @@ def shadow_promote_batch(con, batch_id, note="", actor="user", activity_path=Non
 
 
 def edit_query(con, qid, new_query, note="", actor="user", activity_path=None):
+    try:
+        row = con.execute("SELECT batch_id FROM query_queue WHERE id=?", (int(qid),)).fetchone()
+        if row is not None and row[0] is not None:
+            _guard_boost_reserved(con, int(row[0]))
+    except ShadowTreeError:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
     return lw.edit_query(con, qid, new_query, note=note, actor=actor,
                          activity_path=activity_path or SHADOW_ACTIVITY_FILE)
 
 
 def delete_query(con, qid, note="", actor="user", activity_path=None):
+    try:
+        row = con.execute("SELECT batch_id FROM query_queue WHERE id=?", (int(qid),)).fetchone()
+        if row is not None and row[0] is not None:
+            _guard_boost_reserved(con, int(row[0]))
+    except ShadowTreeError:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
     return lw.delete_query(con, qid, note=note, actor=actor,
                            activity_path=activity_path or SHADOW_ACTIVITY_FILE)
 

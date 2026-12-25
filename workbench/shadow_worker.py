@@ -39,7 +39,7 @@ WORKER_ENV = "JIANBING_SHADOW_WORKER"
 RESERVE_DAILY = 10
 VERIFY_BUDGET = 12
 MAX_BACKFILL = 15
-JOB_TYPES = ("run_batch", "verify_surplus", "radar_scan")
+JOB_TYPES = ("run_batch", "verify_surplus", "radar_scan", "boost_step")
 VERIFY_WINDOW_START = dtime(15, 0)
 VERIFY_WINDOW_END = dtime(23, 30)
 VERIFY_SCHEDULE_HOUR, VERIFY_SCHEDULE_MINUTE = 15, 30
@@ -187,7 +187,8 @@ def _job_dict(row):
     return d
 
 
-def enqueue_job(con, job_type, payload=None):
+def enqueue_job_tx(con, job_type, payload=None, job_key=None):
+    """事务内入队（不 commit）：供 shadow_boost 原子批准+首步入队复用。"""
     job_type = str(job_type or "").strip()
     if job_type not in JOB_TYPES:
         raise WorkerError("未知 job_type：%s（可选 %s）" % (job_type, " / ".join(JOB_TYPES)),
@@ -195,14 +196,29 @@ def enqueue_job(con, job_type, payload=None):
     tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "shadow_jobs" not in tabs:
         raise WorkerError("shadow_jobs 表不存在", 500, "no_table")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(shadow_jobs)")}
     now = _now_iso()
-    cur = con.execute(
-        "INSERT INTO shadow_jobs (job_type, payload_json, status, log_text, result_json, created_at) "
-        "VALUES (?,?,'queued','','{}',?)",
-        (job_type, json.dumps(payload or {}, ensure_ascii=False), now))
+    if job_key is not None and "job_key" in cols:
+        existing = con.execute("SELECT id FROM shadow_jobs WHERE job_key=?", (str(job_key),)).fetchone()
+        if existing:
+            return get_job(con, int(existing[0]))
+        cur = con.execute(
+            "INSERT INTO shadow_jobs (job_type, payload_json, status, log_text, result_json, created_at, job_key) "
+            "VALUES (?,?,'queued','','{}',?,?)",
+            (job_type, json.dumps(payload or {}, ensure_ascii=False), now, str(job_key)))
+    else:
+        cur = con.execute(
+            "INSERT INTO shadow_jobs (job_type, payload_json, status, log_text, result_json, created_at) "
+            "VALUES (?,?,'queued','','{}',?)",
+            (job_type, json.dumps(payload or {}, ensure_ascii=False), now))
     jid = int(cur.lastrowid)
-    con.commit()
     return get_job(con, jid)
+
+
+def enqueue_job(con, job_type, payload=None, job_key=None):
+    job = enqueue_job_tx(con, job_type, payload or {}, job_key=job_key)
+    con.commit()
+    return job
 
 
 def get_job(con, job_id):
@@ -298,6 +314,14 @@ def maybe_enqueue_scheduled_jobs(now=None, con=None, db_path=None, main_db_path=
         con = _shadow_conn(sp)
     enqueued = []
     try:
+        # 加速会话运行中：暂停普通定时雷达入队（到期不额外补扫、不占用共享资源）
+        try:
+            from workbench import shadow_boost as _sb  # noqa: PLC0415
+            if _sb.active_run(con):
+                return {"ok": True, "date": date_str, "enqueued": [],
+                        "paused": "boost_active"}
+        except Exception:  # noqa: BLE001
+            pass
         if t.weekday() in _radar_weekdays() and tt >= RADAR_SCHEDULE_START:
             if not _has_job_for_date(con, "radar_scan", date_str):
                 job = enqueue_job(con, "radar_scan", {"date": date_str, "scheduled": True})
@@ -348,35 +372,73 @@ def _run_step(cmd, runner=None, timeout=900):
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
-def _shadow_backfill(con, batch_id, llm_fn=None, limit=MAX_BACKFILL):
-    """影子库轻量 DeepSeek 背调：补齐 f_what/f_hook/f_pain，单批 ≤15 家。"""
+def _shadow_backfill(con, batch_id, llm_fn=None, limit=MAX_BACKFILL,
+                     strict_scope=False, candidate_ids=None, on_call=None):
+    """影子库轻量 DeepSeek 背调：补齐 f_what/f_hook/f_pain。
+
+    strict_scope=True 时只处理 candidate_ids 明确范围；空集/无命中直接跳过，绝不回退全库。
+    on_call 在每次模型调用发出前触发（加速预算记账）。
+    """
     tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "candidates" not in tabs:
         return {"attempted": 0, "updated": 0, "skipped": "no_candidates_table"}
     rows = []
-    try:
-        if "candidate_nodes" in tabs and "query_queue" in tabs:
-            rows = con.execute(
-                "SELECT DISTINCT c.id, c.name, c.company, c.domain, c.website, c.bio, "
-                "COALESCE(c.f_what,'') AS f_what, COALESCE(c.f_hook,'') AS f_hook, "
-                "COALESCE(c.f_pain,'') AS f_pain "
-                "FROM candidates c JOIN candidate_nodes cn ON cn.candidate_id=c.id "
-                "JOIN query_queue q ON q.id=cn.query_id WHERE q.batch_id=? "
-                "AND (COALESCE(c.f_what,'')='' OR COALESCE(c.f_hook,'')='' OR COALESCE(c.f_pain,'')='') "
-                "ORDER BY c.id LIMIT ?", (int(batch_id), int(limit))).fetchall()
-    except sqlite3.Error:
-        rows = []
-    if not rows:
+    if strict_scope:
+        ids = []
+        for x in (candidate_ids or []):
+            try:
+                ids.append(int(x))
+            except (TypeError, ValueError):
+                continue
+        ids = sorted(set(ids))
+        if not ids:
+            return {"attempted": 0, "updated": 0, "skipped": "empty_scope", "errors": []}
+        ph = ",".join("?" * len(ids))
         try:
             rows = con.execute(
                 "SELECT id, name, company, domain, website, bio, "
-                "COALESCE(f_what,'') AS f_what, COALESCE(f_hook,'') AS f_hook, COALESCE(f_pain,'') AS f_pain "
-                "FROM candidates WHERE (COALESCE(f_what,'')='' OR COALESCE(f_hook,'')='' "
-                "OR COALESCE(f_pain,'')='') AND COALESCE(status,'') NOT IN ('rejected','parked_qdd') "
-                "ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+                "COALESCE(f_what,'') AS f_what, COALESCE(f_hook,'') AS f_hook, "
+                "COALESCE(f_pain,'') AS f_pain FROM candidates WHERE id IN (%s) "
+                "AND COALESCE(status,'') NOT IN ('rejected','parked_qdd') "
+                "ORDER BY id LIMIT ?" % ph, tuple(ids + [int(limit)])).fetchall()
         except sqlite3.Error:
             rows = []
-    fn = llm_fn or llm_client.chat_json
+        if not rows:
+            return {"attempted": 0, "updated": 0, "skipped": "no_scoped_candidates", "errors": []}
+    else:
+        try:
+            if "candidate_nodes" in tabs and "query_queue" in tabs:
+                rows = con.execute(
+                    "SELECT DISTINCT c.id, c.name, c.company, c.domain, c.website, c.bio, "
+                    "COALESCE(c.f_what,'') AS f_what, COALESCE(c.f_hook,'') AS f_hook, "
+                    "COALESCE(c.f_pain,'') AS f_pain "
+                    "FROM candidates c JOIN candidate_nodes cn ON cn.candidate_id=c.id "
+                    "JOIN query_queue q ON q.id=cn.query_id WHERE q.batch_id=? "
+                    "AND (COALESCE(c.f_what,'')='' OR COALESCE(c.f_hook,'')='' OR COALESCE(c.f_pain,'')='') "
+                    "ORDER BY c.id LIMIT ?", (int(batch_id), int(limit))).fetchall()
+        except sqlite3.Error:
+            rows = []
+        if not rows:
+            try:
+                rows = con.execute(
+                    "SELECT id, name, company, domain, website, bio, "
+                    "COALESCE(f_what,'') AS f_what, COALESCE(f_hook,'') AS f_hook, "
+                    "COALESCE(f_pain,'') AS f_pain FROM candidates "
+                    "WHERE (COALESCE(f_what,'')='' OR COALESCE(f_hook,'')='' "
+                    "OR COALESCE(f_pain,'')='') AND COALESCE(status,'') NOT IN ('rejected','parked_qdd') "
+                    "ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+            except sqlite3.Error:
+                rows = []
+    raw_fn = llm_fn or llm_client.chat_json
+
+    def _call_llm(system, user):
+        if callable(on_call):
+            try:
+                on_call({"kind": "model", "provider": "deepseek"})
+            except Exception:  # noqa: BLE001
+                pass
+        return raw_fn(system, user)
+    fn = _call_llm
     attempted = updated = 0
     errors = []
     for row in rows[:int(limit)]:
@@ -439,6 +501,15 @@ def run_batch_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_
     if batch_id in (None, ""):
         raise WorkerError("run_batch 缺少 batch_id", 400, "missing_batch_id")
     batch_id = int(batch_id)
+    try:
+        from workbench import shadow_boost as _sb  # noqa: PLC0415
+        if _sb.batch_locked(con, batch_id):
+            raise WorkerError("该批次已被加速会话保留（batch_reserved），请通过加速停止/恢复控制",
+                              409, "batch_reserved")
+    except WorkerError:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
     sp, mp, ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path, activity_path=activity_path)
     now = _now_iso()
     try:
@@ -612,6 +683,10 @@ def run_job(con, job, runner=None, llm_fn=None, balance_fn=None, now=None,
         elif job_type == "radar_scan":
             out = radar_scan_job(con, payload, runner=runner, llm_fn=llm_fn,
                                  db_path=sp, main_db_path=mp, activity_path=ap)
+        elif job_type == "boost_step":
+            from workbench import shadow_boost as _sb  # noqa: PLC0415
+            out = _sb.run_step_job(con, payload, runner=runner, llm_fn=llm_fn, now=now,
+                                   db_path=sp, main_db_path=mp, activity_path=ap)
         else:
             raise WorkerError("未知 job_type：%s" % job_type, 400, "bad_job_type")
         result = out.get("result") or {}
@@ -725,6 +800,14 @@ def _autopilot_prune_zero_live(con, settings, activity_path, actions, main_db_pa
     if not settings.get("auto_prune_zero_live", True):
         return
     for bid in _autopilot_all_batch_ids(con):
+        try:
+            from workbench import shadow_boost as _sb  # noqa: PLC0415
+            if _sb.batch_locked(con, bid):
+                actions.append({"action": "prune_skipped", "batch_id": bid,
+                                "reason": "batch_reserved_by_boost"})
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         row = con.execute("SELECT * FROM living_water_batches WHERE id=?", (bid,)).fetchone()
         if not row or str(row["status"] or "") != "evaluated":
             continue
@@ -808,6 +891,14 @@ def _autopilot_approve_proposed(con, max_batches, max_queries, usage, now_iso, a
         return
     for r in rows:
         bid = int(r[0])
+        try:
+            from workbench import shadow_boost as _sb  # noqa: PLC0415
+            if _sb.batch_locked(con, bid):
+                actions.append({"action": "approve_skipped_reserved", "batch_id": bid,
+                                "reason": "batch_reserved_by_boost"})
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         if usage["batches"] >= max_batches:
             actions.append({"action": "approve_skipped_quota", "batch_id": bid,
                             "reason": "max_batches", "limit": max_batches})
@@ -908,6 +999,16 @@ def autopilot_tick(con, now=None, force=False, budget_override=None,
     """
     _ = runner
     sp, mp, ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path, activity_path=activity_path)
+    # 加速会话运行中：暂停普通自动新提案/新批准（不改永久额度，不接管保留批次）
+    try:
+        from workbench import shadow_boost as _sb  # noqa: PLC0415
+        _active_boost = _sb.active_run(con)
+        if _active_boost:
+            return {"ok": True, "paused": "boost_active", "enabled": False,
+                    "forced": bool(force), "actions": [], "max_batches": 0, "max_queries": 0,
+                    "active_boost_run_id": _active_boost.get("id")}
+    except Exception:  # noqa: BLE001
+        pass
     settings = sdb.get_shadow_settings(con)
     enabled = bool(settings.get("autopilot_enabled"))
     tnow = _parse_now(now)
@@ -1004,6 +1105,9 @@ def autopilot_payload(con=None, db_path=None, main_db_path=None, now=None):
 def _autopilot_after_job_safe(con, job_payload=None, now=None, runner=None, llm_fn=None,
                               balance_fn=None, db_path=None, main_db_path=None, activity_path=None):
     payload = job_payload if isinstance(job_payload, dict) else {}
+    # 加速步骤完成后绝不连带触发普通自动审批/提案/剪枝
+    if payload.get("boost_run_id") is not None or payload.get("job_source") == "shadow_boost":
+        return {"ok": True, "skipped": "boost_step"}
     force = bool(payload.get("autopilot_once"))
     budget = payload.get("autopilot_budget") if isinstance(payload.get("autopilot_budget"), dict) else None
     try:
@@ -1060,10 +1164,11 @@ def run_once(db_path=None, main_db_path=None, activity_path=None, lock_path=None
                 return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
             res = run_job(con, job, runner=runner, llm_fn=llm_fn, balance_fn=balance_fn,
                           now=now, db_path=sp, main_db_path=mp, activity_path=ap)
-            _autopilot_after_job_safe(
-                con, job_payload=job.get("payload") if isinstance(job.get("payload"), dict) else None,
-                now=now, runner=runner, llm_fn=llm_fn, balance_fn=balance_fn,
-                db_path=sp, main_db_path=mp, activity_path=ap)
+            if str(job.get("job_type") or "") != "boost_step":
+                _autopilot_after_job_safe(
+                    con, job_payload=job.get("payload") if isinstance(job.get("payload"), dict) else None,
+                    now=now, runner=runner, llm_fn=llm_fn, balance_fn=balance_fn,
+                    db_path=sp, main_db_path=mp, activity_path=ap)
             _set_worker_state(busy=False, last_run_at=_now_iso(),
                               last_error=None if res.get("ok") else res.get("summary"))
             return res
@@ -1104,6 +1209,12 @@ def run_worker_loop(stop_event, interval=5.0, db_path=None, main_db_path=None,
                 run_once(db_path=sp, main_db_path=mp, activity_path=ap, lock_path=lp,
                          runner=runner, llm_fn=llm_fn, balance_fn=balance_fn,
                          now=now_fn() if now_fn else None)
+                try:
+                    from workbench import shadow_boost as _sb  # noqa: PLC0415
+                    _sb.tick_boost(db_path=sp, main_db_path=mp, activity_path=ap,
+                                   now=now_fn() if now_fn else None)
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception as e:  # noqa: BLE001  # 单轮异常绝不杀线程
                 _set_worker_state(last_error="%s: %s" % (type(e).__name__, e), busy=False)
             if stop_event.wait(max(0.05, float(interval))):

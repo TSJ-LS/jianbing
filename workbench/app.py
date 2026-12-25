@@ -50,6 +50,7 @@ from workbench import shadow_cards            # noqa: E402
 from workbench import shadow_db                 # noqa: E402
 from workbench import shadow_trees              # noqa: E402
 from workbench import shadow_worker             # noqa: E402
+from workbench import shadow_boost              # noqa: E402
 from workbench import task_center               # noqa: E402
 import intel_radar                              # noqa: E402
 from workbench.db import (                      # noqa: E402
@@ -3889,6 +3890,25 @@ def _shadow_http_err(e):
     return HTTPException(code, detail=str(e))
 
 
+def _boost_http_err(e):
+    if isinstance(e, shadow_boost.BoostError):
+        return JSONResponse(status_code=e.status_code, content=e.to_response())
+    return JSONResponse(status_code=500, content={
+        "ok": False, "code": "boost_internal_error", "message": "加速接口内部错误",
+        "recoverable": True, "next_action": "查看工作台日志后重试", "detail": "加速接口内部错误"})
+
+
+def _boost_existing_conn():
+    shadow_boost.validate_db_paths(SHADOW_DB, DB)
+    sp = Path(SHADOW_DB)
+    if not sp.is_file():
+        raise shadow_boost.BoostError("影子库尚未初始化", 503, "shadow_db_uninitialized",
+                                      recoverable=True, next_action="先打开影子实验室初始化影子库")
+    con = sqlite3.connect(str(sp), timeout=10)
+    con.row_factory = sqlite3.Row
+    return con
+
+
 def _ensure_shadow_db():
     """影子路由统一入口：幂等初始化独立影子库；主库只读。"""
     try:
@@ -4194,6 +4214,15 @@ def api_shadow_stop(batch_id: int, payload: dict = Body(default={})):
     _ensure_shadow_db()
     con = _shadow_conn()
     try:
+        # 加速保留批次：旧停止入口统一进入加速取消流程（prune_node=False）
+        try:
+            if shadow_boost.batch_locked(con, batch_id):
+                out_b = shadow_boost.stop_by_batch(
+                    con, batch_id, reason=str(payload.get("note") or "legacy_stop"),
+                    actor="user", activity_path=SHADOW_ACTIVITY_FILE)
+                return {"ok": True, "boost": out_b, "batch": out_b.get("batches"), "pruned_node": None}
+        except shadow_boost.BoostError as e:
+            return _boost_http_err(e)
         try:
             out = shadow_trees.shadow_stop_batch(
                 con, batch_id, note=str(payload.get("note") or ""),
@@ -4396,6 +4425,8 @@ def api_shadow_run_batch(batch_id: int, payload: dict = Body(default={})):
             raise HTTPException(404, detail="影子活水批次不存在：id=%s" % batch_id)
         if str(row["status"] or "") not in ("approved", "running", "evaluated"):
             raise HTTPException(409, detail="仅 approved / running / evaluated 批次可执行（当前 %s）" % row["status"])
+        if shadow_boost.batch_locked(con, batch_id):
+            raise HTTPException(409, detail="该批次已被加速会话保留（batch_reserved），请使用加速控制停止/恢复")
         try:
             job = shadow_worker.enqueue_job(con, "run_batch",
                                             {"batch_id": int(batch_id), "manual": True})
@@ -4490,6 +4521,18 @@ def api_shadow_autopilot_run(payload: dict = Body(default={})):
     不修改 autopilot_enabled；只给本次 chain 带 autopilot_once 标记，worker 执行完自动接力。
     """
     payload = _shadow_payload_dict(payload)
+    _ensure_shadow_db()
+    con = _shadow_conn()
+    try:
+        try:
+            if shadow_boost.active_run(con):
+                raise HTTPException(409, detail="加速会话运行中（boost_active），暂停普通自动一次性链")
+        except HTTPException:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        con.close()
     try:
         batches = int(payload.get("batches") or 1)
     except (TypeError, ValueError):
@@ -4513,6 +4556,109 @@ def api_shadow_autopilot_run(payload: dict = Body(default={})):
         con.close()
     return {"ok": True, "queued": True, "job": job, "job_id": job.get("id"),
             "autopilot_once": True, "autopilot_budget": budget}
+
+
+# ─────────────────────────── v4.3-S3 单批加速（trial） ───────────────────────────
+@app.post("/api/shadow/boost/preview")
+def api_shadow_boost_preview(payload: dict = Body(default={})):
+    """纯只读预检（零副作用；不批准/不采集/不调用模型）。"""
+    try:
+        payload = _shadow_payload_dict(payload)
+        con = _boost_existing_conn()
+        try:
+            return shadow_boost.preview_boost(con, payload, shadow_path=SHADOW_DB,
+                                              main_db_path=DB)
+        finally:
+            con.close()
+    except shadow_boost.BoostError as e:
+        return _boost_http_err(e)
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        return _boost_http_err(e)
+
+
+@app.post("/api/shadow/boost/start")
+def api_shadow_boost_start(payload: dict = Body(...)):
+    """校验 confirm/manifest_version/request_id 幂等，原子预留+批准+首步入队；返回 202。"""
+    try:
+        payload = _shadow_payload_dict(payload)
+        con = _boost_existing_conn()
+        try:
+            res = shadow_boost.start_boost(
+                con, payload, shadow_path=SHADOW_DB, main_db_path=DB,
+                activity_path=SHADOW_ACTIVITY_FILE)
+            return JSONResponse(status_code=202, content=res)
+        finally:
+            con.close()
+    except shadow_boost.BoostError as e:
+        return _boost_http_err(e)
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        return _boost_http_err(e)
+
+
+@app.get("/api/shadow/boost/runs")
+def api_shadow_boost_runs(state: Optional[str] = None, limit: int = Query(20, ge=1, le=100),
+                          cursor: Optional[int] = Query(None, ge=1)):
+    try:
+        shadow_boost.validate_db_paths(SHADOW_DB, DB)
+        sp = Path(SHADOW_DB)
+        if not sp.is_file():
+            worker = {"enabled": False, "running": False, "busy": False}
+            return {
+                "ok": True, "items": [], "runs": [], "has_more": False, "next_cursor": None,
+                "switches": {"shadow_boost_enabled": False, "shadow_compare_enabled": False},
+                "daily": {"batches": 0, "queries": 0, "search_requests": 0,
+                          "model_requests": 0, "page_requests": 0},
+                "limits": dict(shadow_boost.BOOST_DAILY_LIMITS),
+                "remaining": dict(shadow_boost.BOOST_DAILY_LIMITS),
+                "active_run_id": None, "active": None, "worker": worker,
+                "observed_at": shadow_boost._now_iso(), "server_time": shadow_boost._now_iso(),
+                "poll_interval_seconds": 30,
+            }
+        con = _boost_existing_conn()
+        try:
+            return shadow_boost.list_runs(con, state=state, limit=limit, cursor=cursor)
+        finally:
+            con.close()
+    except shadow_boost.BoostError as e:
+        return _boost_http_err(e)
+    except Exception as e:  # noqa: BLE001
+        return _boost_http_err(e)
+
+
+@app.get("/api/shadow/boost/runs/{run_id}")
+def api_shadow_boost_run_detail(run_id: int):
+    try:
+        con = _boost_existing_conn()
+        try:
+            return shadow_boost.get_run_detail(con, run_id)
+        finally:
+            con.close()
+    except shadow_boost.BoostError as e:
+        return _boost_http_err(e)
+    except Exception as e:  # noqa: BLE001
+        return _boost_http_err(e)
+
+
+@app.post("/api/shadow/boost/runs/{run_id}/control")
+def api_shadow_boost_control(run_id: int, payload: dict = Body(...)):
+    try:
+        payload = _shadow_payload_dict(payload)
+        con = _boost_existing_conn()
+        try:
+            return shadow_boost.control_run(
+                con, run_id, payload, activity_path=SHADOW_ACTIVITY_FILE, main_db_path=DB)
+        finally:
+            con.close()
+    except shadow_boost.BoostError as e:
+        return _boost_http_err(e)
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        return _boost_http_err(e)
 
 
 # ─────────────────────────── v4.0-Shadow Phase 4（模拟卡池 / 人工晋升 / 审计） ───────────────────────────

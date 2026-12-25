@@ -529,6 +529,23 @@ select.input { padding-right: 6px; }
 .shadow-node-index.hidden { display: none; }
 .idx-row.idx-hidden { opacity: .58; border-style: dashed; }
 @media (max-width: 1180px) { .shadow-quota-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .shadow-flow-row { grid-template-columns: 1fr; } }
+/* v4.3-S4 单批加速进度卡 / 抽屉（无动画依赖，窄屏两列） */
+.boost-progress-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+.boost-progress-cell { border: 1px solid var(--border-default); border-radius: 10px; padding: 8px 10px; background: var(--bg-subtle); }
+.boost-progress-cell .lbl { font-size: 11px; color: var(--text-muted); }
+.boost-progress-cell .val { font-size: 17px; font-weight: 700; margin-top: 2px; }
+.boost-usage-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+.boost-drawer-step { border-top: 1px solid var(--border-default); padding-top: 12px; margin-top: 12px; }
+.boost-drawer-step:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
+.boost-batch-btn { display: block; width: 100%; text-align: left; border: 1px solid var(--border-default); border-radius: 10px; background: var(--bg-surface); padding: 9px 11px; margin-bottom: 8px; cursor: pointer; }
+.boost-batch-btn.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+@media (max-width: 760px) {
+  .boost-progress-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .boost-usage-cols { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .boost-progress-cell, .boost-batch-btn { transition: none !important; animation: none !important; }
+}
 
 /* ── Shadow 可视化图谱 + 精简字段（2026-12-24） ── */
 .shadow-graph-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0 8px; }
@@ -941,6 +958,8 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
       <span class="header-page-action" id="header-page-action">
         <button class="btn hidden" id="btn-open-strategy" type="button" title="日更策略：mode.json 编辑（保存前校验 + .bak 备份 + 原子替换）">日更策略</button>
         <button class="btn primary hidden" id="btn-shadow-propose" type="button" title="新建提案：新树 / 新枝 / 赢家裂变">＋ 新建提案</button>
+        <button class="btn hidden" id="btn-shadow-boost" type="button" disabled title="加速跑默认关闭（shadow_boost_enabled=false）">加速跑</button>
+        <span class="muted hidden" id="shadow-boost-switch-note" style="font-size:11px">加速跑默认关闭</span>
       </span>
       <button class="iconbtn bell" id="btn-activity" type="button" title="最近动态" aria-label="最近动态">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7Z"/><path d="M10 20a2.5 2.5 0 0 0 4 0"/></svg>
@@ -1393,6 +1412,10 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
       <button class="flowstat" data-quota="sandbox" type="button" title="点击打开运行设置"><span class="stat-copy"><span>活跃沙盒</span><b id="shadow-quota-sandbox">—</b><small>运行中 / 上限</small></span><span class="stat-arrow">›</span></button>
       <button class="flowstat" data-quota="verify" type="button" title="点击打开运行设置"><span class="stat-copy"><span>探索判定</span><b id="shadow-quota-verify">—</b><small>exploration_v2 · 主轨验活</small></span><span class="stat-arrow">›</span></button>
     </div>
+
+    <section class="panel hidden" id="shadow-boost-progress" aria-live="polite">
+      <div id="shadow-boost-progress-body"></div>
+    </section>
 
     <section class="panel graphbox" id="shadow-forest-card">
       <div class="between gtitle">
@@ -1918,6 +1941,39 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
   </div>
 </aside>
 
+<aside class="drawer wide-drawer" id="boost-drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <h2>加速跑（单批 trial）</h2>
+      <div class="muted" id="boost-drawer-sub">既有 proposed 终端批次 · 单批 ≤4 词 · 默认关闭 · 渠道/双批对照锁定</div>
+    </div>
+    <button class="btn ghost sm side-close" data-close-side="1" type="button">关闭</button>
+  </div>
+  <div class="drawer-body">
+    <div class="boost-drawer-step" id="boost-step-1">
+      <h3>1. 选择既有 proposed 终端批次</h3>
+      <div class="muted">仅支持单批 trial；渠道加速与双批对照 S5 已锁定。请选择 1 个含 1–4 个 pending 查询词的 proposed 终端批次。</div>
+      <div class="task-center-list" id="boost-batch-list"><div class="empty">加载中…</div></div>
+    </div>
+    <div class="boost-drawer-step hidden" id="boost-step-2">
+      <h3>2. 只读预算 / 限制预览</h3>
+      <div id="boost-preview"></div>
+    </div>
+    <div class="boost-drawer-step hidden" id="boost-step-3">
+      <h3>3. 确认运行</h3>
+      <div class="muted">确认后将原子预留 1 批（≤4 词）额度、按需批准所选批次，并在既有单 Worker 中按微批执行。<br>
+      可能增加外部用量；失败/超时/未知仍计费；不调用 Reoon / Hunter；不自动启用普通自动；不自动晋升主库。</div>
+      <div class="muted" id="boost-confirm-note"></div>
+    </div>
+    <div class="task-warnings" id="boost-drawer-msg"></div>
+  </div>
+  <div class="drawer-foot">
+    <button class="btn" id="boost-btn-preview" type="button" disabled>查看预算与限制</button>
+    <button class="btn primary" id="boost-btn-confirm" type="button" disabled>确认运行</button>
+    <button class="btn ghost side-close" data-close-side="1" type="button">关闭</button>
+  </div>
+</aside>
+
 <div id="modal-root"></div>
 <div id="toast-root"></div>
 
@@ -1962,7 +2018,9 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
               activity: [], expanded: {}, timer: null, selectedNodeId: null,
               graphView: { k: 1, tx: 0, ty: 0 }, drag: null, dragMoved: false,
               nodePositions: {}, layout: null, autopilot: null, maxDepth: 4, showNodeIndex: false },
-    tasks: { data: null, loading: false, seq: 0, expanded: {}, runs: {}, loadingRuns: {} }
+    tasks: { data: null, loading: false, seq: 0, expanded: {}, runs: {}, loadingRuns: {} },
+    boost: { data: null, selectedBatchId: null, preview: null, requestId: '', stopReqId: '',
+             pollTimer: null, submitting: false, batches: [] }
   };
 
   function toast(msg, kind) {
@@ -2127,16 +2185,24 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     $('#page-title').textContent = TABS[tab].title;
     $('#page-sub').textContent = TABS[tab].sub;
     renderHeaderAction(tab);
+    if (tab !== 'shadow') {
+      if (state.boost && state.boost.pollTimer) { clearTimeout(state.boost.pollTimer); state.boost.pollTimer = null; }
+    }
     if (location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);
     TABS[tab].load();
   }
 
-  // 页头右侧按页动作：获客树→日更策略；影子实验室→＋新建提案；其余页隐藏
+  // 页头右侧按页动作：获客树→日更策略；影子实验室→＋新建提案 + 加速跑；其余页隐藏
   function renderHeaderAction(tab) {
     const strategy = $('#btn-open-strategy');
     if (strategy) strategy.classList.toggle('hidden', tab !== 'tree');
     const propose = $('#btn-shadow-propose');
     if (propose) propose.classList.toggle('hidden', tab !== 'shadow');
+    const boost = $('#btn-shadow-boost');
+    if (boost) boost.classList.toggle('hidden', tab !== 'shadow');
+    const note = $('#shadow-boost-switch-note');
+    if (note) note.classList.toggle('hidden', tab !== 'shadow' || !!(state.boost.data && (state.boost.data.switches || {}).shadow_boost_enabled));
+    if (tab === 'shadow') updateShadowBoostEntry();
   }
 
   // 列表密度：舒适 / 紧凑（沿用 body.compact 现有紧凑逻辑，不新增控件）
@@ -3831,7 +3897,7 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
   function _tgTrunk(id) { return ((state.tg && state.tg.trunks) || []).find(t => t.id === id) || null; }
 
   function openSideDrawer(id) {
-    ['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer', 'shadow-run-drawer'].forEach(x => {
+    ['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer', 'shadow-run-drawer', 'boost-drawer'].forEach(x => {
       const el = $('#' + x);
       if (el) { el.classList.toggle('open', x === id); el.setAttribute('aria-hidden', x === id ? 'false' : 'true'); }
     });
@@ -6177,12 +6243,280 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
       '</tbody></table></div>';
   }
 
+  const BOOST_STATE_ZH = { queued: '排队中', running: '运行中', waiting: '等待中', stopping: '停止中',
+                           interrupted: '已中断待核实', completed: '已完成', partial: '部分完成',
+                           cancelled: '已停止', failed: '失败' };
+
+  function boostNewRequestId() {
+    return 'boost-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  }
+
+  function updateShadowBoostEntry() {
+    const data = state.boost.data;
+    const sw = (data && data.switches) || {};
+    const enabled = !!sw.shadow_boost_enabled;
+    const btn = $('#btn-shadow-boost');
+    if (btn) {
+      btn.disabled = !enabled;
+      btn.title = enabled ? '加速跑（单批 trial）：选 proposed 终端批次 → 查看预算/限制 → 确认运行'
+                          : '加速跑默认关闭（shadow_boost_enabled=false）';
+    }
+    const note = $('#shadow-boost-switch-note');
+    if (note) {
+      note.textContent = enabled ? '加速跑已开启（单批 trial）' : '加速跑默认关闭';
+      note.classList.toggle('hidden', state.tab !== 'shadow' || enabled);
+    }
+  }
+
+  function renderShadowBoostProgress(data) {
+    const box = $('#shadow-boost-progress'); const body = $('#shadow-boost-progress-body');
+    if (!box || !body) return;
+    const d = data || state.boost.data || {};
+    const items = d.items || [];
+    let cur = d.active || null;
+    if (!cur) cur = items.find(x => ['queued', 'running', 'waiting', 'stopping', 'interrupted'].includes(String(x.state || ''))) || null;
+    if (!cur) { box.classList.add('hidden'); body.innerHTML = ''; return; }
+    const p = cur.progress || {};
+    const daily = d.daily || {};
+    const limits = d.limits || {};
+    const ap = (state.shadow && state.shadow.autopilot) || {};
+    const au = ap.usage || {};
+    const stateZh = BOOST_STATE_ZH[cur.state] || cur.state || '未知';
+    const stCls = cur.state === 'failed' ? 'err' : (cur.state === 'completed' ? 'ok' : (['interrupted', 'waiting', 'stopping'].includes(String(cur.state)) ? 'warn' : 'info'));
+    const remaining = taskFmtDuration(cur.remaining_seconds != null ? cur.remaining_seconds : 0);
+    const stopDisabled = String(cur.state) === 'stopping';
+    const canStop = (cur.allowed_actions || []).includes('stop');
+    const stopBtn = canStop ? '<button class="btn danger sm" id="shadow-boost-stop" data-boost-stop="' + esc(cur.run_id) + '" type="button"' + (stopDisabled ? ' disabled' : '') + '>' + (stopDisabled ? '停止中…' : '停止新增任务') + '</button>' : '';
+    const reason = cur.reason ? '<span class="badge warn">' + esc(cur.reason) + '</span>' : '';
+    body.innerHTML =
+      '<div class="between wrap">' +
+        '<div class="flex wrap"><strong>加速跑 · 会话 #' + esc(cur.run_id) + ' · 批次 #' + esc((cur.batch_ids || [])[0] || '—') + '</strong>' +
+          taskBadge(stateZh, stCls) + reason +
+          '<span class="muted">剩余 ' + esc(remaining) + ' · 截止 ' + esc(taskFmtTime(cur.deadline_at)) + '</span>' +
+        '</div>' +
+        '<div class="row">' + stopBtn +
+          '<button class="btn ghost sm" id="shadow-boost-evidence-btn" data-boost-evidence="' + esc(cur.run_id) + '" type="button">查看证据</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="boost-usage-cols">' +
+        '<div class="boost-progress-cell"><div class="lbl">普通自动（独立额度，不扣加速）</div><div class="val">' + num(au.batches) + '/' + num(au.max_batches) + ' 批 · ' + num(au.queries) + '/' + num(au.max_queries) + ' 词</div></div>' +
+        '<div class="boost-progress-cell"><div class="lbl">加速当日用量（含预留/未知）</div><div class="val">' + num(daily.batches) + '/' + num(limits.batches) + ' 批 · ' + num(daily.queries) + '/' + num(limits.queries) + ' 词 · 搜索 ' + num(daily.search_requests) + '/' + num(limits.search_requests) + ' · 模型 ' + num(daily.model_requests) + '/' + num(limits.model_requests) + ' · 页面 ' + num(daily.page_requests) + '/' + num(limits.page_requests) + '</div></div>' +
+      '</div>' +
+      '<div class="boost-progress-grid">' +
+        '<div class="boost-progress-cell"><div class="lbl">已判定</div><div class="val">' + num(p.decided) + ' / ' + num(p.queries_total) + '</div></div>' +
+        '<div class="boost-progress-cell"><div class="lbl">新主域</div><div class="val">' + num(p.new_domains) + '</div></div>' +
+        '<div class="boost-progress-cell"><div class="lbl">相关</div><div class="val">' + num(p.relevant) + '</div></div>' +
+        '<div class="boost-progress-cell"><div class="lbl">公开邮箱</div><div class="val">' + num(p.public_emails) + '</div></div>' +
+        '<div class="boost-progress-cell"><div class="lbl">表单</div><div class="val">' + num(p.forms) + '</div></div>' +
+      '</div>' +
+      '<div class="muted" style="margin-top:8px">阶段：' + esc((cur.control && cur.control.step) || '—') + ' · 样本 ' + num(p.sampled) + '/' + num(p.new_domains) + ' · 证据缺口与阻塞原因见「查看证据」；停止只影响当前会话</div>';
+  }
+
+  function scheduleShadowBoostPoll(data) {
+    if (state.boost.pollTimer) { clearTimeout(state.boost.pollTimer); state.boost.pollTimer = null; }
+    if (state.tab !== 'shadow' || document.hidden) return;
+    const d = data || state.boost.data || {};
+    const ms = d.active_run_id ? 4000 : 30000;
+    state.boost.pollTimer = setTimeout(() => {
+      state.boost.pollTimer = null;
+      if (state.tab !== 'shadow' || document.hidden) return;
+      loadShadowBoostRuns();
+    }, ms);
+  }
+
+  async function loadShadowBoostRuns() {
+    try {
+      const data = await api('/api/shadow/boost/runs');
+      state.boost.data = data;
+      updateShadowBoostEntry();
+      renderShadowBoostProgress(data);
+      scheduleShadowBoostPoll(data);
+      return data;
+    } catch (e) {
+      scheduleShadowBoostPoll(null);
+      updateShadowBoostEntry();
+      return null;
+    }
+  }
+
+  async function openBoostEvidence(runId) {
+    try {
+      const d = await api('/api/shadow/boost/runs/' + encodeURIComponent(runId));
+      const ev = d.evidence || [];
+      const rows = ev.length ? ev.map(x => '<div class="task-row"><div class="task-row-grid">' +
+        taskField('域名', esc(x.root_domain || '—')) +
+        taskField('阶段 / 归属', esc((x.stage || '') + ' · ' + (x.attribution || ''))) +
+        taskField('样本序号', esc(String(x.sample_rank || 0))) +
+        taskField('相关', esc(x.relevant ? '是' : '否')) +
+        taskField('公开邮箱', esc(x.has_public_email ? '有' : '无')) +
+        taskField('表单', esc(x.has_form ? '有' : '无')) +
+        taskField('query_id', esc(String(x.query_id || 0))) +
+        taskField('原因', esc(x.reason || '—')) +
+        '</div></div>').join('') : '<div class="empty">暂无证据条目</div>';
+      const usage = d.usage || {};
+      const usageTxt = Object.keys(usage).map(k => k + ': ' + Object.keys(usage[k] || {}).map(s => s + '=' + usage[k][s]).join('/')).join(' · ') || '暂无用量';
+      openModal({ title: '加速证据 · run #' + esc(runId), wide: true,
+        body: '<div class="muted" style="margin-bottom:8px">阶段/进度：' + esc(JSON.stringify(d.progress || {})) + '<br>用量：' + esc(usageTxt) + '</div>' + rows,
+        actions: [{ label: '关闭', cls: 'primary', onClick: closeModal }] });
+    } catch (e) { showErrorModal('加载加速证据失败', e); }
+  }
+
+  async function boostStop(runId) {
+    const btn = $('#shadow-boost-stop');
+    if (btn && btn.disabled) return;
+    const ok = await confirmDialog({ title: '停止加速跑', html: '将停止当前加速会话（run #' + esc(runId) + '）的新增任务：不再发起新外部请求；在途请求按超时收口；不触发 prune_node，不自动重试。', confirmText: '确认停止', danger: true });
+    if (!ok) return;
+    const data = state.boost.data || {};
+    let cur = data.active || null;
+    if (!cur) cur = (data.items || []).find(x => String(x.run_id) === String(runId)) || {};
+    if (!state.boost.stopReqId) state.boost.stopReqId = 'stop-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    if (btn) { btn.disabled = true; btn.textContent = '停止中…'; }
+    try {
+      const res = await api('/api/shadow/boost/runs/' + encodeURIComponent(runId) + '/control', { method: 'POST', body: {
+        action: 'stop', request_id: state.boost.stopReqId,
+        expected_version: Number(cur.version || 1), reason: 'workbench stop'
+      } });
+      state.boost.stopReqId = '';
+      toast(res.state === 'cancelled' ? '加速会话已停止' : '停止中：等待在途步骤收口');
+      await loadShadowBoostRuns();
+      await loadShadowStatus();
+    } catch (e) {
+      if (btn && document.body.contains(btn)) { btn.disabled = false; btn.textContent = '停止新增任务'; }
+      showErrorModal('停止加速失败', e);
+    }
+  }
+
+  function boostResetDrawer(msg) {
+    state.boost.selectedBatchId = null; state.boost.preview = null;
+    state.boost.requestId = boostNewRequestId(); state.boost.submitting = false;
+    ['boost-step-2', 'boost-step-3'].forEach(id => { const el = $('#' + id); if (el) el.classList.add('hidden'); });
+    const pv = $('#boost-preview'); if (pv) pv.innerHTML = '';
+    const msgEl = $('#boost-drawer-msg'); if (msgEl) msgEl.innerHTML = msg || '';
+    const b1 = $('#boost-btn-preview'); if (b1) b1.disabled = true;
+    const b2 = $('#boost-btn-confirm'); if (b2) { b2.disabled = true; b2.textContent = '确认运行'; }
+    const note = $('#boost-confirm-note'); if (note) note.textContent = '';
+  }
+
+  function boostRenderDrawerBatches() {
+    const box = $('#boost-batch-list'); if (!box) return;
+    const list = state.boost.batches || [];
+    if (!list.length) { box.innerHTML = '<div class="empty">暂无 proposed 终端批次；先在「试验批次」发起提议并等待生成 proposed</div>'; return; }
+    box.innerHTML = list.map(b => {
+      const id = Number(b.id || 0);
+      const active = Number(state.boost.selectedBatchId) === id;
+      const qcnt = Array.isArray(b.queries) ? b.queries.length : Number(b.query_count || 0);
+      return '<button class="boost-batch-btn' + (active ? ' active' : '') + '" type="button" data-boost-batch="' + esc(id) + '">' +
+        '<div class="between"><strong>#' + esc(id) + ' · ' + esc(b.code || '') + '</strong><span class="badge ' + (qcnt >= 1 && qcnt <= 4 ? 'ok' : 'warn') + '">' + esc(qcnt) + ' 词</span></div>' +
+        '<div class="muted">mode ' + esc(b.mode || '—') + ' · bucket ' + esc(b.bucket_hint || '—') + ' · ' + esc(b.hypothesis || '') + '</div></button>';
+    }).join('');
+  }
+
+  function boostRenderPreview(pv) {
+    const box = $('#boost-preview'); if (!box) return;
+    const blockers = pv.blockers || [];
+    const lim = pv.estimated_limits || {};
+    const prof = lim.profile || {}; const per = lim.per_batch || {};
+    const rem = pv.remaining || {}; const dr = rem.daily || {};
+    const bs = (pv.batch_summary || [])[0] || {};
+    const blockHtml = blockers.length ? blockers.map(b => '<div class="badge ' + ((b.code === 'profile_locked' || b.code === 'boost_disabled') ? 'warn' : 'err') + '" title="' + esc(b.code) + '">' + esc(b.message || b.code) + (b.next_action ? ' · ' + esc(b.next_action) : '') + '</div>').join('') : '<span class="badge ok">预检通过</span>';
+    const qs = (bs.queries || []).map(q => '#' + esc(q.id) + ' ' + esc(q.query)).join('<br>');
+    box.innerHTML = '<div class="task-warnings">' + blockHtml + '</div>' +
+      '<div class="keyval"><span>profile</span><strong>' + esc(pv.profile || 'trial') + '</strong></div>' +
+      '<div class="keyval"><span>批次</span><strong>#' + esc(bs.batch_id || '') + ' · ' + esc(bs.code || '') + ' · ' + esc(bs.query_count || 0) + ' 词</strong></div>' +
+      '<div class="keyval"><span>词清单（冻结 manifest_version）</span><strong class="mono">' + esc(pv.manifest_version || '') + '</strong></div>' +
+      '<div class="muted">' + qs + '</div>' +
+      '<div class="keyval"><span>本档限制</span><strong>' + esc(prof.batches || 1) + ' 批 / ' + esc(prof.max_queries || 4) + ' 词 / ' + esc(prof.minutes || 60) + ' 分钟</strong></div>' +
+      '<div class="keyval"><span>每批限制（只读）</span><strong>首轮每词 ≤' + esc(per.first_round_per_query || 2) + ' 新主域 · 整批 ≤' + esc(per.first_round_max_domains || 8) + ' 家快筛 · 搜索 ' + esc(per.search_requests || 12) + ' / 模型 ' + esc(per.model_requests || 6) + ' / 页面 ' + esc(per.page_requests || 120) + '</strong></div>' +
+      '<div class="keyval"><span>当日剩余</span><strong>批次 ' + esc(dr.batches != null ? dr.batches : '—') + ' · 词 ' + esc(dr.queries != null ? dr.queries : '—') + ' · 搜索 ' + esc(dr.search_requests != null ? dr.search_requests : '—') + ' · 模型 ' + esc(dr.model_requests != null ? dr.model_requests : '—') + ' · 页面 ' + esc(dr.page_requests != null ? dr.page_requests : '—') + '</strong></div>' +
+      '<div class="keyval"><span>预计截止（不跨日）</span><strong>' + esc(taskFmtTime(pv.expires_at)) + '</strong></div>' +
+      '<div class="muted">只读预检：不批准/不采集/不调用模型；确认后才会原子预留、批准与入队。Reoon / Hunter 调用为 0；双批对照与渠道锁定。</div>';
+  }
+
+  async function boostPreviewSelected() {
+    const id = Number(state.boost.selectedBatchId || 0);
+    const msg = $('#boost-drawer-msg');
+    const btnConf = $('#boost-btn-confirm');
+    if (!id) return;
+    if (msg) msg.innerHTML = '<span class="muted">只读预检中…</span>';
+    if (btnConf) btnConf.disabled = true;
+    try {
+      const pv = await api('/api/shadow/boost/preview', { method: 'POST', body: { profile: 'trial', batch_ids: [id] } });
+      state.boost.preview = pv;
+      const s2 = $('#boost-step-2'); if (s2) s2.classList.remove('hidden');
+      const s3 = $('#boost-step-3'); if (s3) s3.classList.remove('hidden');
+      boostRenderPreview(pv);
+      if (msg) msg.innerHTML = '';
+      if (btnConf) {
+        btnConf.disabled = !(pv.eligible && state.boost.requestId);
+        btnConf.textContent = '确认运行';
+      }
+      const note = $('#boost-confirm-note');
+      if (note) note.textContent = pv.eligible ? ('request_id=' + state.boost.requestId + '（同键同参幂等；失败不换键自动重试）') : '预检未通过，确认按钮保持禁用';
+    } catch (e) {
+      state.boost.preview = null;
+      if (btnConf) btnConf.disabled = true;
+      if (msg) msg.innerHTML = '<span class="badge err">' + esc(e.message || '预检失败') + '</span>';
+      const pvBox = $('#boost-preview'); if (pvBox) pvBox.innerHTML = '<div class="empty">预检失败：' + esc(e.message || '') + '</div>';
+    }
+  }
+
+  async function openBoostDrawer() {
+    let data = state.boost.data;
+    if (!data) data = await loadShadowBoostRuns();
+    const enabled = !!(data && data.switches && data.switches.shadow_boost_enabled);
+    if (!enabled) { toast('加速跑默认关闭（shadow_boost_enabled=false）', 'warn'); return; }
+    boostResetDrawer('');
+    state.boost.batches = [];
+    boostRenderDrawerBatches();
+    openSideDrawer('boost-drawer');
+    try {
+      const res = await api('/api/shadow/batches?status=proposed');
+      const list = (res && res.items) || [];
+      state.boost.batches = list.filter(b => String(b.bucket_hint || '').toLowerCase() === 'terminal');
+      boostRenderDrawerBatches();
+    } catch (e) {
+      const box = $('#boost-batch-list'); if (box) box.innerHTML = '<div class="empty">proposed 批次加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  async function boostConfirmStart() {
+    const id = Number(state.boost.selectedBatchId || 0);
+    const pv = state.boost.preview;
+    if (!id || !pv || !pv.eligible || state.boost.submitting) return;
+    if (!state.boost.requestId) state.boost.requestId = boostNewRequestId();
+    const btn = $('#boost-btn-confirm'); const msg = $('#boost-drawer-msg');
+    state.boost.submitting = true;
+    if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      const res = await api('/api/shadow/boost/start', { method: 'POST', body: {
+        profile: 'trial', batch_ids: [id], manifest_version: pv.manifest_version,
+        request_id: state.boost.requestId, confirm: true
+      } });
+      state.boost.submitting = false;
+      state.boost.requestId = '';
+      toast('加速跑已排队：run #' + ((res && res.run_id) || '?'));
+      openSideDrawer(null);
+      await loadShadowBoostRuns();
+      await loadShadowStatus();
+    } catch (e) {
+      state.boost.submitting = false;
+      if (btn) {
+        btn.disabled = (e && e.status === 409);
+        btn.textContent = '确认运行';
+      }
+      if (msg) msg.innerHTML = '<span class="badge err">' + esc(e.message || '启动失败') + '</span>' +
+        (e && e.status === 409 ? '<span class="muted"> 清单/版本已变化：请重新点「查看预算与限制」后再确认</span>' : '');
+      showErrorModal('启动加速失败', e);
+    }
+  }
+
   async function loadShadowTab() {
-    const tasks = [loadShadowStatus, loadShadowForestAndBatches, loadShadowRadar, loadShadowCards, loadShadowActivity];
+    const tasks = [loadShadowStatus, loadShadowForestAndBatches, loadShadowRadar, loadShadowCards, loadShadowActivity, loadShadowBoostRuns];
     await Promise.all(tasks.map(fn => Promise.resolve().then(fn).catch(e => {
       console.error('shadow load failed', e);
     })));
     renderShadowQuota(state.shadow.status, state.shadow.autopilot);
+    renderShadowBoostProgress(state.boost.data);
     renderShadowFlowSources();
     renderShadowLayerButton();
     if (state.shadow.showNodeIndex) renderShadowNodeIndex();
@@ -7082,6 +7416,44 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     if (btnGraphQuery) btnGraphQuery.addEventListener('click', openLibraryQueue);
     const btnShadowPropose = $('#btn-shadow-propose');
     if (btnShadowPropose) btnShadowPropose.addEventListener('click', openShadowProposalBox);
+    // v4.3-S4 加速跑入口 / 三步抽屉 / 进度卡（只读轮询 + 停止）
+    const btnShadowBoost = $('#btn-shadow-boost');
+    if (btnShadowBoost) btnShadowBoost.addEventListener('click', () => {
+      openBoostDrawer().catch(e => showErrorModal('打开加速跑失败', e));
+    });
+    const boostBatchListEl = $('#boost-batch-list');
+    if (boostBatchListEl) boostBatchListEl.addEventListener('click', (ev) => {
+      const bb = ev.target.closest('[data-boost-batch]');
+      if (!bb) return;
+      const bid = Number(bb.getAttribute('data-boost-batch') || 0);
+      if (!bid) return;
+      if (Number(state.boost.selectedBatchId) !== bid) state.boost.requestId = boostNewRequestId();
+      state.boost.selectedBatchId = bid;
+      state.boost.preview = null;
+      const bPrev = $('#boost-btn-preview'); if (bPrev) bPrev.disabled = false;
+      boostRenderDrawerBatches();
+      boostPreviewSelected();
+    });
+    const boostBtnPreview = $('#boost-btn-preview');
+    if (boostBtnPreview) {
+      boostBtnPreview.addEventListener('click', () => { if (Number(state.boost.selectedBatchId || 0)) boostPreviewSelected(); });
+    }
+    const boostBtnConfirm = $('#boost-btn-confirm');
+    if (boostBtnConfirm) boostBtnConfirm.addEventListener('click', () => { boostConfirmStart(); });
+    const boostProgressEl = $('#shadow-boost-progress');
+    if (boostProgressEl) boostProgressEl.addEventListener('click', (ev) => {
+      const stopBtn = ev.target.closest('[data-boost-stop]');
+      if (stopBtn) { boostStop(stopBtn.getAttribute('data-boost-stop')); return; }
+      const evBtn = ev.target.closest('[data-boost-evidence]');
+      if (evBtn) openBoostEvidence(evBtn.getAttribute('data-boost-evidence'));
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (state.boost.pollTimer) { clearTimeout(state.boost.pollTimer); state.boost.pollTimer = null; }
+      } else if (state.tab === 'shadow') {
+        loadShadowBoostRuns();
+      }
+    });
     $('#living-water-badge').addEventListener('click', openLivingWaterConsole);
     $('#lw-mode').addEventListener('change', syncLwModeForm);
     $('#lw-propose-btn').addEventListener('click', lwPropose);

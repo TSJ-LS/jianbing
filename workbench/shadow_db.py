@@ -67,7 +67,8 @@ SHADOW_JOBS_DDL = """CREATE TABLE IF NOT EXISTS shadow_jobs (
   result_json TEXT DEFAULT '{}',
   created_at TEXT,
   started_at TEXT,
-  finished_at TEXT
+  finished_at TEXT,
+  job_key TEXT
 )"""
 SHADOW_PROMOTIONS_DDL = """CREATE TABLE IF NOT EXISTS shadow_promotions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,6 +85,90 @@ SHADOW_SETTINGS_DDL = """CREATE TABLE IF NOT EXISTS shadow_settings (
   value TEXT NOT NULL,
   updated_at TEXT
 )"""
+# v4.3-S3 单批加速（shadow_boost）增量模型：4 张小表 + 活动会话部分唯一索引
+BOOST_ACTIVE_STATES = ("queued", "running", "waiting", "stopping", "interrupted")
+BOOST_TERMINAL_STATES = ("completed", "partial", "cancelled", "failed")
+SHADOW_BOOST_DDLS = (
+    """CREATE TABLE IF NOT EXISTS shadow_boost_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id TEXT NOT NULL UNIQUE,
+  request_fingerprint TEXT NOT NULL DEFAULT '',
+  business_date TEXT NOT NULL,
+  profile TEXT NOT NULL DEFAULT 'trial',
+  state TEXT NOT NULL DEFAULT 'queued',
+  deadline_at TEXT NOT NULL,
+  config_json TEXT DEFAULT '{}',
+  created_at TEXT,
+  started_at TEXT,
+  finished_at TEXT,
+  cancel_requested_at TEXT,
+  last_heartbeat_at TEXT,
+  reason TEXT DEFAULT '',
+  summary_json TEXT DEFAULT '{}',
+  version INTEGER NOT NULL DEFAULT 1
+)""",
+    """CREATE TABLE IF NOT EXISTS shadow_batch_control (
+  batch_id INTEGER PRIMARY KEY,
+  approval_policy TEXT NOT NULL DEFAULT 'shadow_boost',
+  run_id INTEGER,
+  revision INTEGER NOT NULL DEFAULT 0,
+  query_manifest_json TEXT DEFAULT '[]',
+  initial_state TEXT DEFAULT '',
+  step TEXT DEFAULT '',
+  cursor_json TEXT DEFAULT '{}',
+  last_job_id INTEGER,
+  lease_owner TEXT DEFAULT '',
+  lease_until TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  state TEXT NOT NULL DEFAULT 'queued',
+  result_json TEXT DEFAULT '{}'
+)""",
+    """CREATE TABLE IF NOT EXISTS shadow_boost_hits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  batch_id INTEGER NOT NULL,
+  query_id INTEGER NOT NULL DEFAULT 0,
+  candidate_id INTEGER,
+  root_domain TEXT NOT NULL,
+  attribution TEXT DEFAULT 'primary',
+  sample_rank INTEGER NOT NULL DEFAULT 0,
+  stage TEXT DEFAULT 'discovered',
+  evidence_json TEXT DEFAULT '{}',
+  reason TEXT DEFAULT '',
+  updated_at TEXT,
+  UNIQUE(run_id, batch_id, query_id, root_domain)
+)""",
+    """CREATE TABLE IF NOT EXISTS shadow_boost_usage (
+  op_id TEXT PRIMARY KEY,
+  run_id INTEGER,
+  batch_id INTEGER,
+  business_date TEXT,
+  kind TEXT NOT NULL,
+  units INTEGER NOT NULL DEFAULT 1,
+  state TEXT NOT NULL DEFAULT 'reserved',
+  provider TEXT DEFAULT '',
+  attempt INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT,
+  settled_at TEXT
+)""",
+)
+SHADOW_BOOST_INDEXES = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_shadow_boost_active "
+    "ON shadow_boost_runs((1)) WHERE state IN ('queued','running','waiting','stopping','interrupted')",
+    "CREATE INDEX IF NOT EXISTS idx_shadow_boost_runs_date "
+    "ON shadow_boost_runs(business_date, state)",
+    "CREATE INDEX IF NOT EXISTS idx_shadow_boost_hits_run "
+    "ON shadow_boost_hits(run_id, batch_id, sample_rank)",
+    "CREATE INDEX IF NOT EXISTS idx_shadow_boost_usage_day_kind "
+    "ON shadow_boost_usage(business_date, kind, state)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_shadow_jobs_job_key "
+    "ON shadow_jobs(job_key) WHERE job_key IS NOT NULL",
+)
+# 独立开关：不并入 SHADOW_SETTING_DEFS（普通 autopilot 设置 shape 不变）
+BOOST_SETTING_DEFS = {
+    "shadow_boost_enabled": ("bool", False),
+    "shadow_compare_enabled": ("bool", False),
+}
 
 # Phase 4.2 Autopilot 设置默认值（仅影子库 shadow_settings，不改主库）
 SHADOW_SETTING_DEFS = {
@@ -320,9 +405,53 @@ def set_shadow_settings(con, updates, now=None):
     return get_shadow_settings(con)
 
 
+def get_boost_settings(con):
+    """读取独立加速开关（shadow_boost_enabled / shadow_compare_enabled，默认均 False）。"""
+    out = {k: v[1] for k, v in BOOST_SETTING_DEFS.items()}
+    if con is None or "shadow_settings" not in _table_names(con):
+        return out
+    try:
+        rows = con.execute("SELECT key, value FROM shadow_settings").fetchall()
+        raw_map = {str(r[0]): r[1] for r in rows}
+        for key, (kind, default) in BOOST_SETTING_DEFS.items():
+            out[key] = _setting_value_from_db(kind, raw_map.get(key), default)
+    except sqlite3.Error:
+        pass
+    return out
+
+
+def set_boost_switches(con, updates, now=None):
+    """仅内部/测试使用的独立开关写入；不改变普通 autopilot 设置 shape。"""
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("至少提供一个加速开关")
+    unknown = [k for k in updates if k not in BOOST_SETTING_DEFS]
+    if unknown:
+        raise ValueError("未知加速开关：%s（可选 %s）" % (
+            ", ".join(sorted(unknown)), " / ".join(BOOST_SETTING_DEFS)))
+    prepared = {}
+    for key, value in updates.items():
+        if not isinstance(value, bool):
+            raise ValueError("%s 必须是布尔值" % key)
+        prepared[key] = _setting_value_to_db("bool", value)
+    if "shadow_settings" not in _table_names(con):
+        con.execute(SHADOW_SETTINGS_DDL)
+    now = now or _now()
+    for key, value in prepared.items():
+        con.execute(
+            "INSERT INTO shadow_settings (key, value, updated_at) VALUES (?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (key, value, now))
+    con.commit()
+    return get_boost_settings(con)
+
+
 def _seed_shadow_settings(con):
     now = _now()
     for key, (kind, default) in SHADOW_SETTING_DEFS.items():
+        con.execute(
+            "INSERT OR IGNORE INTO shadow_settings (key, value, updated_at) VALUES (?,?,?)",
+            (key, _setting_value_to_db(kind, default), now))
+    for key, (kind, default) in BOOST_SETTING_DEFS.items():
         con.execute(
             "INSERT OR IGNORE INTO shadow_settings (key, value, updated_at) VALUES (?,?,?)",
             (key, _setting_value_to_db(kind, default), now))
@@ -339,18 +468,43 @@ def init_shadow_db(db_path=SHADOW_DB, main_db_path=MAIN_DB, sources_path=SOURCES
     con_main = get_main_ro_conn(main_db_path)
     con = sqlite3.connect(str(shadow_path))
     con.row_factory = sqlite3.Row
+    boost_backup = None
     try:
         before = _table_names(con)
+        # S3 增量模型：建表/加列前自动备份（仅已有库且结构确有缺口时）
+        boost_names = {"shadow_boost_runs", "shadow_batch_control",
+                       "shadow_boost_hits", "shadow_boost_usage"}
+        job_key_missing = False
+        if "shadow_jobs" in before:
+            job_cols = {r[1] for r in con.execute("PRAGMA table_info(shadow_jobs)")}
+            job_key_missing = "job_key" not in job_cols
+        needs_boost = (not boost_names <= before) or job_key_missing
+        if before and needs_boost:
+            try:
+                from workbench.db import backup_db as _backup_db  # noqa: PLC0415
+                boost_backup = str(_backup_db("before-boost-schema", db_path=shadow_path,
+                                              backup_dir=shadow_path.parent / "backups"))
+            except Exception:  # noqa: BLE001
+                boost_backup = None
         created_base = _copy_base_schema(con, con_main)
         added_qq = _ensure_query_queue_living_columns(con)
         for ddl in (TREE_NODES_DDL, INTEL_SIGNALS_DDL, SHADOW_JOBS_DDL, SHADOW_PROMOTIONS_DDL,
-                    SHADOW_SETTINGS_DDL):
+                    SHADOW_SETTINGS_DDL, *SHADOW_BOOST_DDLS):
             con.execute(ddl)
+        if "shadow_jobs" in _table_names(con):
+            job_cols = {r[1] for r in con.execute("PRAGMA table_info(shadow_jobs)")}
+            if "job_key" not in job_cols:
+                con.execute("ALTER TABLE shadow_jobs ADD COLUMN job_key TEXT")
         _seed_shadow_settings(con)
         con.execute("CREATE INDEX IF NOT EXISTS idx_tree_nodes_trunk ON tree_nodes(trunk)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_shadow_jobs_status ON shadow_jobs(status)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_shadow_promotions_domain "
                     "ON shadow_promotions(root_domain)")
+        for idx_ddl in SHADOW_BOOST_INDEXES:
+            try:
+                con.execute(idx_ddl)
+            except sqlite3.Error:
+                pass
         tree_added = _sync_baseline_tree_nodes(con, con_main, sources_path)
         con.commit()
         after = _table_names(con)
@@ -362,6 +516,7 @@ def init_shadow_db(db_path=SHADOW_DB, main_db_path=MAIN_DB, sources_path=SOURCES
             "tree_nodes_added": tree_added,
             "tree_nodes_total": int(con.execute("SELECT COUNT(*) FROM tree_nodes").fetchone()[0]),
             "trunks": sorted(BASELINE_TRUNKS),
+            "boost_backup": boost_backup,
         }
     finally:
         con.close()

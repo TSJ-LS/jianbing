@@ -16,6 +16,7 @@ import argparse
 import json
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -30,6 +31,51 @@ class WebSearchError(RuntimeError):
     pass
 
 
+_USAGE_LOCK = threading.Lock()
+
+
+def _atomic_write_json(path, data):
+    """请求发出前原子写 usage JSON：临时文件 + 原子替换。"""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp.%d" % int(time.time() * 1000000))
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def validate_db_paths(db_path, exclude_db=None):
+    """B06 路径守卫：空路径/同文件一律拒绝，绝不回退默认主库。"""
+    if db_path is None or not str(db_path).strip():
+        raise WebSearchError("empty_db_path")
+    if exclude_db is not None and not str(exclude_db).strip():
+        raise WebSearchError("empty_exclude_db")
+    sp = Path(db_path).expanduser().resolve()
+    if exclude_db is not None:
+        mp = Path(exclude_db).expanduser().resolve()
+        if sp == mp:
+            raise WebSearchError("same_db_path")
+        try:
+            if sp.exists() and mp.exists() and sp.samefile(mp):
+                raise WebSearchError("same_db_path")
+        except OSError:
+            pass
+
+
+def _parse_query_ids(value):
+    if value is None:
+        return None
+    out = []
+    for x in (value if isinstance(value, (list, tuple, set)) else str(value).split(",")):
+        s = str(x).strip()
+        if not s:
+            continue
+        try:
+            out.append(int(s))
+        except ValueError:
+            continue
+    return list(dict.fromkeys(out))
+
+
 def _load_harvest():
     """延迟加载 B 线 harvest_tavily，仅复用其 helper，不改其文件。"""
     tools_dir = str(TOOLS)
@@ -40,11 +86,12 @@ def _load_harvest():
     return ht
 
 
-def _deepseek_search(query, limit=15):
+def _deepseek_search(query, limit=15, on_request=None):
     """调用工程工作台同一 DeepSeek API 的 Search 接口（/v1/tools/search）。
 
     文档：https://api-docs.deepseek.com/zh-cn/guides/search/
     返回 {"results": [{title,url,description,...}], "meta": {"served_by": "deepseek_search", ...}}。
+    on_request 在每次真实 HTTP 请求发出前调用（用于 B04 记账；失败/超时照计）。
     """
     tools_dir = str(TOOLS)
     if tools_dir not in sys.path:
@@ -81,6 +128,12 @@ def _deepseek_search(query, limit=15):
         pass
     last_err = None
     for attempt in range(3):
+        # 每次实际请求发出前记账（重试也计；失败/超时照计）
+        if callable(on_request):
+            try:
+                on_request({"kind": "search", "provider": "deepseek_search", "attempt": attempt + 1})
+            except Exception:  # noqa: BLE001
+                pass
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw_body = resp.read().decode("utf-8", "replace")
@@ -136,8 +189,10 @@ def _normalize_search_result(raw):
     raise WebSearchError("web_search 返回格式不可识别")
 
 
-def _take_batch_queries(con, ht, batch_id):
-    if batch_id is not None:
+def _take_batch_queries(con, ht, batch_id, query_ids=None):
+    if query_ids is not None:
+        rows = ht.take(con, 0, 0, batch_id=batch_id, query_ids=query_ids)
+    elif batch_id is not None:
         rows = ht.take(con, 0, 0, batch_id=batch_id)
     else:
         rows = ht.take(con, 3, 3)
@@ -153,34 +208,87 @@ def _take_batch_queries(con, ht, batch_id):
 
 
 def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
-                        limit=15, dry_run=False, delay=0.0, today=None, log_fn=print):
-    """消费 batch 的 pending 查询词并用 web_search 采集；只写 db_path 指定影子库。
+                        limit=15, dry_run=False, delay=0.0, today=None, log_fn=print,
+                        query_ids=None, strict_scope=False, usage_json=None):
+    """消费 batch / query_ids 的 pending 查询词并用 web_search 采集；只写 db_path 指定影子库。
 
     search_fn(query, limit) 可注入用于单测；默认调用 DeepSeek API Search 接口。
+    query_ids 显式空集返回 empty_scope=True，不退回全库；strict_scope 缺范围参数拒绝。
+    usage_json 在每次真实请求发出前原子写计数；失败/超时照计；DeepSeek 备用搜索同时记 search+model。
     返回 summary dict；失败查询保持 pending（不标记 done），便于后续重试。
     """
     ht = _load_harvest()
+    summary = {
+        "ok": True, "batch_id": batch_id, "queries": 0, "processed": 0,
+        "failed": 0, "new_domains": 0, "cross": 0, "errors": [],
+        "empty_scope": False, "refused": False, "usage": {"total": 0, "by_kind": {}},
+    }
+    usage = summary["usage"]
+    usage_lock = threading.Lock()
+
+    def _write_usage():
+        if not usage_json:
+            return
+        try:
+            with usage_lock:
+                _atomic_write_json(usage_json, usage)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_request(payload):
+        kind = str((payload or {}).get("kind") or "search")
+        provider = str((payload or {}).get("provider") or "")
+        with usage_lock:
+            usage["total"] = int(usage.get("total") or 0) + 1
+            by = usage.setdefault("by_kind", {})
+            by[kind] = int(by.get(kind) or 0) + 1
+            # 备用搜索（DeepSeek Search）同时占用搜索与模型预算
+            if provider == "deepseek_search" and kind == "search":
+                by["model"] = int(by.get("model") or 0) + 1
+        _write_usage()
+
+    # B06 路径守卫：任何打开/联网/写入之前先校验
+    try:
+        validate_db_paths(db_path, exclude_db)
+    except WebSearchError as exc:
+        code = str(exc)
+        summary.update(ok=False, refused=True, error=code)
+        log_fn("❌ websearch fallback 拒绝执行：%s（零联网零写库）" % code)
+        return summary
+    if strict_scope and batch_id is None and query_ids is None:
+        summary.update(ok=False, refused=True, error="strict_scope_required")
+        log_fn("❌ websearch fallback --strict-scope 必须提供 --batch-id 或 --query-ids")
+        return summary
+    if query_ids is not None:
+        query_ids = _parse_query_ids(query_ids)
+        if not query_ids:
+            summary["empty_scope"] = True
+            _write_usage()
+            log_fn("websearch fallback：query_ids 为空集，直接返回，不扫全库")
+            return summary
+
     db_path = Path(db_path)
     cfg = json.loads((ROOT / "tools" / "sources.json").read_text(encoding="utf-8"))
     global_ex = cfg.get("global_exclude", [])
     today_s = str(today or date.today().isoformat())
-    summary = {
-        "ok": True, "batch_id": batch_id, "queries": 0, "processed": 0,
-        "failed": 0, "new_domains": 0, "cross": 0, "errors": [],
-    }
+    _write_usage()
 
     con = sqlite3.connect(str(db_path), timeout=30)
     con.row_factory = sqlite3.Row
     try:
         try:
-            tasks = _take_batch_queries(con, ht, batch_id)
+            tasks = _take_batch_queries(con, ht, batch_id, query_ids=query_ids)
         except sqlite3.Error as exc:
             summary.update(ok=False, error="query_queue: %s: %s" % (type(exc).__name__, exc))
             log_fn("❌ websearch fallback 读取 query_queue 失败：%s: %s" % (type(exc).__name__, exc))
             return summary
         summary["queries"] = len(tasks)
         if not tasks:
-            log_fn("⛔ websearch fallback：没有待采集的 pending 查询词")
+            if batch_id is not None or query_ids is not None:
+                summary["empty_scope"] = True
+                log_fn("⛔ websearch fallback：范围为空（本批/选词无 pending 查询），不扫全库")
+            else:
+                log_fn("⛔ websearch fallback：没有待采集的 pending 查询词")
             return summary
 
         known = set()
@@ -206,7 +314,16 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
                 return summary
 
         if search_fn is None:
-            search_fn = _deepseek_search
+            def _search_call(q, n):
+                return _deepseek_search(q, n, on_request=_on_request)
+            search_fn = _search_call
+        else:
+            _raw_search = search_fn
+
+            def _search_call(q, n):
+                _on_request({"kind": "search", "provider": "custom"})
+                return _raw_search(q, n)
+            search_fn = _search_call
 
         log_fn("websearch fallback (DeepSeek Search API): batch=%s pending=%d count=%d" % (
             batch_id, len(tasks), int(limit)))
@@ -290,6 +407,7 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
             if delay:
                 time.sleep(float(delay))
     finally:
+        _write_usage()
         con.close()
 
     if summary["failed"]:
@@ -304,18 +422,37 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
 def main(argv=None):
     ap = argparse.ArgumentParser(description="v4.0-Shadow A 线 WebSearch 兜底采集")
     ap.add_argument("--db", required=True, help="影子 SQLite 库路径")
-    ap.add_argument("--exclude-db", default="", help="只读参考库（主库）")
+    ap.add_argument("--exclude-db", default=None, help="只读参考库（主库）")
     ap.add_argument("--batch-id", type=int, default=None, help="只消费该 batch_id 的 pending 查询词")
+    ap.add_argument("--query-ids", "--only-query-ids", dest="query_ids", default=None,
+                    help="批内精确选词：只消费这些 query_queue id（逗号分隔；空集直接返回）")
+    ap.add_argument("--strict-scope", action="store_true",
+                    help="加速路径强校验：必须传 --batch-id 或 --query-ids")
+    ap.add_argument("--usage-json", default=None,
+                    help="外部请求记账 JSON（发出前原子写入；失败/超时照计）")
     ap.add_argument("--limit", type=int, default=15, help="每条查询取结果数")
     ap.add_argument("--delay", type=float, default=1.0, help="查询间隔秒（默认 1.0）")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
+    # B06 路径守卫：CLI 层早拒绝
+    try:
+        validate_db_paths(a.db, a.exclude_db)
+    except WebSearchError as exc:
+        print("❌ websearch fallback 拒绝执行：%s（零联网零写库）" % exc)
+        return 2
+    if a.strict_scope and a.batch_id is None and a.query_ids is None:
+        print("❌ --strict-scope 必须提供 --batch-id 或 --query-ids")
+        return 2
     try:
         summary = run_websearch_batch(
-            a.db, exclude_db=(a.exclude_db or None), batch_id=a.batch_id,
-            limit=a.limit, dry_run=a.dry_run, delay=a.delay)
+            a.db, exclude_db=a.exclude_db, batch_id=a.batch_id,
+            query_ids=a.query_ids, strict_scope=a.strict_scope,
+            usage_json=a.usage_json, limit=a.limit, dry_run=a.dry_run, delay=a.delay)
     except Exception as exc:  # noqa: BLE001
         print("❌ websearch fallback 异常：%s: %s" % (type(exc).__name__, exc))
+        return 2
+    if summary.get("refused") or (summary.get("ok") is False and not summary.get("failed")):
+        print("⚠ websearch fallback 拒绝/失败：%s" % (summary.get("error") or "unknown"))
         return 2
     if summary.get("ok") is False:
         print("⚠ websearch fallback 未全部完成：%s" % (summary.get("error") or summary.get("errors")))

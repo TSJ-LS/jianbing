@@ -5548,7 +5548,7 @@ def test_living_water_frontend_static():
           'data-afilter="living_water"' in html and "living_water_proposed: '活水提议'" in html
           and "living_water: 'warn'" in html)
     check("活水控制台抽屉纳入 openSideDrawer 互斥列表 & 清单",
-          "['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer', 'shadow-run-drawer']" in html)
+          "['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer', 'shadow-run-drawer', 'boost-drawer']" in html)
     check("P1-4 前端：节点活水 Tab 不再因 summary 无批次早退，始终请求 /api/living-water/batches",
           "if (!lw.batches || !lw.batches.length)" not in html
           and "api('/api/living-water/batches?tree_node_id=' + encodeURIComponent(n.id))" in html)
@@ -9068,6 +9068,949 @@ def test_v43_2a_h1_task_center():
                    and r.path.startswith("/api")]) >= 79)
 
 
+def test_v43_2b_boost():
+    print("\n[M31] V4.3 二波 2B：S2-websearch + S3/S4 单批加速最小可交付（B01–B12 / C05–C06 / A01）")
+    import hashlib
+    from workbench import shadow_db as sdb
+    from workbench import shadow_boost as sbb
+    from workbench import shadow_worker as sw
+    from workbench import shadow_websearch as sws
+    from workbench import shadow_trees as stb
+    llmc = llm_client
+
+    base = json.loads((ROOT / "00-方案" / "尖兵V4.3-影子加速与任务解耦" / "基线与验收样例.json")
+                      .read_text(encoding="utf-8"))
+
+    with tempfile.TemporaryDirectory(prefix="wb_2b_", ignore_cleanup_errors=True) as tmp_s:
+        tmp = Path(tmp_s)
+        with api_env(tmp) as (dst, out, tools, envfile):
+            dst = Path(dst)
+            main_sha0 = hashlib.sha256(dst.read_bytes()).hexdigest()
+            act = out / "_shadow_activity.jsonl"
+            lock_path = tmp / ".boost_test_worker.lock"
+
+            def new_sp(name):
+                sp = tmp / ("boost_%s.db" % name)
+                sdb.init_shadow_db(db_path=sp, main_db_path=dst, sources_path=tools / "sources.json")
+                c = sqlite3.connect(str(sp))
+                c.row_factory = sqlite3.Row
+                try:
+                    sdb.set_boost_switches(c, {"shadow_boost_enabled": True,
+                                               "shadow_compare_enabled": False})
+                    row = c.execute("SELECT id FROM tree_nodes WHERE status='active' ORDER BY id LIMIT 1").fetchone()
+                    nid = row[0] if row else "industry/animatronics"
+                finally:
+                    c.close()
+                return sp, nid
+
+            def add_batch(sp, nid, code, queries, bucket="terminal", mode="fission",
+                          approval="pending_approval"):
+                c = sqlite3.connect(str(sp))
+                c.row_factory = sqlite3.Row
+                try:
+                    cur = c.execute(
+                        "INSERT INTO living_water_batches(code,trigger_type,mode,target_tree_node_id,"
+                        "parent_tree_node_id,bucket_hint,seed_candidate_ids,hypothesis,status,decision_note,"
+                        "created_at,updated_at) VALUES (?, 'manual_new_branch', ?, ?, 'industry', ?, '[]', "
+                        "'boost test hypothesis', 'proposed', '', '2026-12-26T00:00:00', '2026-12-26T00:00:00')",
+                        (code, mode, nid, bucket))
+                    bid = int(cur.lastrowid)
+                    qids = []
+                    for q in queries:
+                        qc = c.execute(
+                            "INSERT INTO query_queue(tree_node_id,bucket_hint,query,status,batch_id,"
+                            "origin,approval_status) VALUES (?,?,?, 'pending', ?, 'boost_test', ?)",
+                            (nid, bucket, q, bid, approval))
+                        qids.append(int(qc.lastrowid))
+                    c.commit()
+                    return bid, qids
+                finally:
+                    c.close()
+
+            def rows(sp, sql, args=()):
+                c = sqlite3.connect(str(sp))
+                c.row_factory = sqlite3.Row
+                try:
+                    return [dict(r) for r in c.execute(sql, args).fetchall()]
+                finally:
+                    c.close()
+
+            def preview(sp, bid, now, **kw):
+                c = sqlite3.connect(str(sp))
+                c.row_factory = sqlite3.Row
+                try:
+                    return sbb.preview_boost(c, {"profile": "trial", "batch_ids": [bid]}, now=now,
+                                             shadow_path=sp, main_db_path=dst, worker_ok=True, **kw)
+                finally:
+                    c.close()
+
+            def start(sp, bid, req, now, mv=None):
+                if mv is None:
+                    mv = preview(sp, bid, now)["manifest_version"]
+                c = sqlite3.connect(str(sp))
+                c.row_factory = sqlite3.Row
+                try:
+                    return sbb.start_boost(
+                        c, {"profile": "trial", "batch_ids": [bid], "manifest_version": mv,
+                            "request_id": req, "confirm": True},
+                        now=now, shadow_path=sp, main_db_path=dst, worker_ok=True,
+                        activity_path=act)
+                finally:
+                    c.close()
+
+            def boost_err(fn):
+                try:
+                    fn()
+                    return None
+                except sbb.BoostError as e:
+                    return e
+
+            def fake_llm(system, user):
+                return {"f_what": "做测试设备", "f_hook": "缺舵机", "f_pain": "交期"}
+
+            def make_runner(sp, nid, *, fill_f=False, fail_script=None, rate_limit=False,
+                            harvest_rc=0, fallback_rc=0, delay_started=None, delay_release=None,
+                            record=None, shadow_blocks=2):
+                def opt(args, flag, default=None):
+                    if flag in args and args.index(flag) + 1 < len(args):
+                        return args[args.index(flag) + 1]
+                    return default
+
+                def runner(cmd, cwd=None, timeout=None):
+                    args = [str(x) for x in cmd]
+                    script = Path(args[1]).name if len(args) > 1 else ""
+                    if record is not None:
+                        record.append(args)
+                    if script == "harvest_tavily.py" and delay_started is not None:
+                        delay_started.set()
+                        if delay_release is not None:
+                            delay_release.wait(6)
+                    up = opt(args, "--usage-json")
+
+                    def wu(data):
+                        if up:
+                            Path(up).write_text(json.dumps(data), encoding="utf-8")
+
+                    if rate_limit and script in ("harvest_tavily.py", "shadow_websearch.py"):
+                        return subprocess.CompletedProcess(cmd, 2, "HTTP 429 Too Many Requests", "")
+                    if fail_script and script == fail_script:
+                        return subprocess.CompletedProcess(cmd, 2, "boom", "boom")
+                    if script == "harvest_tavily.py" and harvest_rc == 3:
+                        wu({"total": 0, "by_kind": {}})
+                        return subprocess.CompletedProcess(cmd, 3, "Tavily 432", "")
+                    if script == "shadow_websearch.py" and fallback_rc != 0:
+                        wu({"total": 0, "by_kind": {}})
+                        return subprocess.CompletedProcess(cmd, 2, "fallback failed", "")
+                    if script in ("harvest_tavily.py", "shadow_websearch.py"):
+                        qids = [int(x) for x in (opt(args, "--query-ids") or "").split(",") if x.strip()]
+                        c2 = sqlite3.connect(str(sp))
+                        c2.row_factory = sqlite3.Row
+                        try:
+                            for qi, qid in enumerate(qids):
+                                blocks = shadow_blocks if script == "shadow_websearch.py" else 1
+                                for j in range(blocks):
+                                    dom = "%s-q%s-%s.example" % (sp.stem, qid, j)
+                                    ex = c2.execute("SELECT id FROM candidates WHERE root_domain=?", (dom,)).fetchone()
+                                    if ex:
+                                        cid = int(ex[0])
+                                    else:
+                                        cid = c2.execute(
+                                            "INSERT INTO candidates(source,handle,name,company,domain,root_domain,"
+                                            "location,status,fetched,score,website,bucket,tree_node_id) "
+                                            "VALUES ('websearch',?,?,?,?,?,'美国','new',0,0,?,'terminal',?)",
+                                            ("h-" + dom, "Co " + dom, "Co", dom, dom, "https://" + dom, nid)).lastrowid
+                                        c2.execute("INSERT OR IGNORE INTO candidate_nodes(candidate_id,tree_node_id,query_id) "
+                                                   "VALUES (?,?,?)", (cid, nid, qid))
+                            c2.commit()
+                        finally:
+                            c2.close()
+                        if script == "shadow_websearch.py":
+                            wu({"total": max(1, len(qids)), "by_kind": {"search": max(1, len(qids)),
+                                                                       "model": max(1, len(qids))}})
+                        else:
+                            wu({"total": max(1, len(qids)), "by_kind": {"search": max(1, len(qids))}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    if script == "enrich_candidates.py":
+                        ids = [int(x) for x in (opt(args, "--only-ids") or "").split(",") if x.strip()]
+                        c2 = sqlite3.connect(str(sp))
+                        try:
+                            for cid in ids:
+                                if fill_f:
+                                    c2.execute(
+                                        "UPDATE candidates SET fetched=1, f_what='做设备', f_hook='缺舵机', "
+                                        "f_pain='交期', emails=?, contact_url=? WHERE id=?",
+                                        ("info@" + sp.stem + ".example", "https://" + sp.stem + ".example/contact", cid))
+                                else:
+                                    c2.execute(
+                                        "UPDATE candidates SET fetched=1, emails=?, contact_url=? WHERE id=?",
+                                        ("info@" + sp.stem + ".example", "https://" + sp.stem + ".example/contact", cid))
+                            c2.commit()
+                        finally:
+                            c2.close()
+                        wu({"total": len(ids) * 2, "by_kind": {"page": len(ids) * 2}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    if script == "classify.py":
+                        wu({"total": 0, "by_kind": {}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    if script == "deep_probe.py":
+                        wu({"total": 1, "by_kind": {"page": 1}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    if script == "email_hunt.py":
+                        wu({"total": 2, "by_kind": {"search": 1, "model": 1}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+                return runner
+
+            def drain(sp, runner, now, max_steps=12, llm=fake_llm):
+                out_list = []
+                for _ in range(max_steps):
+                    r = sw.run_once(db_path=sp, main_db_path=dst, activity_path=act,
+                                    lock_path=lock_path, runner=runner, llm_fn=llm, now=now)
+                    out_list.append(r)
+                    if not r.get("job") and not r.get("job_id"):
+                        break
+                return out_list
+
+            def run_detail(sp, run_id, now=None):
+                c = sqlite3.connect(str(sp))
+                c.row_factory = sqlite3.Row
+                try:
+                    return sbb.get_run_detail(c, run_id, now=now)
+                finally:
+                    c.close()
+
+            # ── S2-websearch：query-ids / strict-scope / usage-json / B06 守卫 ──
+            sp, nid = new_sp("s2")
+            bid, qids = add_batch(sp, nid, "LW-S2", ["s2 scope q1", "s2 scope q2"], approval="approved")
+            called = []
+
+            def s2_search(q, lim):
+                called.append((q, lim))
+                return {"results": [{"url": "https://s2-new.example/a", "title": "S2"}]}
+
+            usage_p = tmp / "s2_usage.json"
+            s2res = sws.run_websearch_batch(sp, exclude_db=str(dst), batch_id=bid, query_ids=[qids[0]],
+                                            strict_scope=True, usage_json=str(usage_p),
+                                            search_fn=s2_search, today="2026-12-26",
+                                            log_fn=lambda *_: None)
+            qrows = rows(sp, "SELECT id,status FROM query_queue WHERE batch_id=? ORDER BY id", (bid,))
+            ujson = json.loads(usage_p.read_text(encoding="utf-8")) if usage_p.is_file() else {}
+            check("S2/ B05 websearch --query-ids 精确选词 + 空集不回退 + strict-scope + usage-json",
+                  s2res.get("ok") is True and s2res.get("processed") == 1 and len(called) == 1
+                  and qrows[0]["status"] == "done" and qrows[1]["status"] == "pending"
+                  and ujson.get("total") == 1 and ujson.get("by_kind", {}).get("search") == 1
+                  and bool(usage_p.is_file()), str(s2res)[:240])
+            empty_p = tmp / "s2_usage_empty.json"
+            e_res = sws.run_websearch_batch(sp, exclude_db=str(dst), batch_id=bid, query_ids=[],
+                                            strict_scope=True, usage_json=str(empty_p),
+                                            search_fn=s2_search, log_fn=lambda *_: None)
+            check("S2/ B05 websearch query_ids 空集返回 empty_scope 且零搜索/不扫全库",
+                  e_res.get("ok") is True and e_res.get("empty_scope") is True and len(called) == 1
+                  and json.loads(empty_p.read_text(encoding="utf-8")).get("total") == 0)
+            e_strict = sws.run_websearch_batch(sp, exclude_db=str(dst), strict_scope=True,
+                                               search_fn=s2_search, log_fn=lambda *_: None)
+            check("S2 websearch --strict-scope 缺范围参数拒绝",
+                  e_strict.get("ok") is False and e_strict.get("refused") is True
+                  and e_strict.get("error") == "strict_scope_required")
+            # B06 S2 路径守卫：空/同文件
+            old_n = len(rows(sp, "SELECT id FROM candidates"))
+            ref_same = sws.run_websearch_batch(sp, exclude_db=str(sp), batch_id=bid,
+                                                search_fn=lambda *a: (_ for _ in ()).throw(AssertionError("must not search")),
+                                                log_fn=lambda *_: None)
+            ref_empty = sws.run_websearch_batch("", exclude_db=str(dst), batch_id=bid,
+                                                 search_fn=lambda *a: (_ for _ in ()).throw(AssertionError("must not search")),
+                                                 log_fn=lambda *_: None)
+            cli_same = sws.main(["--db", str(sp), "--exclude-db", str(sp), "--batch-id", str(bid)])
+            check("B06 S2 路径守卫：空 --db / 同库文件立即拒绝，零联网零写库",
+                  ref_same.get("refused") is True and ref_same.get("error") == "same_db_path"
+                  and ref_empty.get("refused") is True and ref_empty.get("error") == "empty_db_path"
+                  and cli_same == 2 and len(rows(sp, "SELECT id FROM candidates")) == old_n)
+            # 主库查重失败立即暂停（不继续搜索/不写）
+            orig_load = sws._load_harvest
+
+            class _BadHT:
+                @staticmethod
+                def take(*a, **k):
+                    return []
+                @staticmethod
+                def load_exclude_known(*a, **k):
+                    raise OSError("main dedup broken")
+                @staticmethod
+                def root_domain(x):
+                    return x
+
+            # 这里直接模拟 exclude 读取失败
+            bid2, qids2 = add_batch(sp, nid, "LW-S2B", ["s2 dedup fail"], approval="approved")
+            with patch.object(sws, "_load_harvest", lambda: type("H", (), {
+                "take": staticmethod(lambda con, a, b, batch_id=None, query_ids=None: [
+                    {"id": qids2[0], "query": "s2 dedup fail", "tree_node_id": nid,
+                     "bucket_hint": "terminal"}]),
+                "load_exclude_known": staticmethod(lambda path: (_ for _ in ()).throw(OSError("main broken"))),
+                "dom_of": staticmethod(lambda u: "x.example"), "root_domain": staticmethod(lambda x: x),
+                "clean_brand_name": staticmethod(lambda d, r: d), "make_blocker": staticmethod(lambda a, b: lambda d: False),
+            })()):
+                dedup_res = sws.run_websearch_batch(
+                    sp, exclude_db=str(dst), batch_id=bid2,
+                    search_fn=lambda *a: (called.append("bad"), {"results": []})[1],
+                    log_fn=lambda *_: None)
+            check("S2/ B06 主库查重失败立即暂停，绝不忽略去重继续采集",
+                  dedup_res.get("ok") is False and "exclude_db" in str(dedup_res.get("error"))
+                  and len(called) == 1 and "bad" not in called,
+                  "res=%s called=%s" % (dedup_res, called))
+            # B04 usage-json 请求发出前原子写 + 失败/重试照计 + 备用搜索扣 search+model
+            def _fake_get_cfg():
+                return {"base_url": "https://api.deepseek.com/v1", "api_key": "test-key", "timeout": 5}
+            b4_usage = tmp / "b4_fail_usage.json"
+            seen_totals = []
+
+            def bad_urlopen(req, timeout=None):
+                try:
+                    seen_totals.append(json.loads(b4_usage.read_text(encoding="utf-8")).get("total"))
+                except Exception:
+                    seen_totals.append(None)
+                raise TimeoutError("simulated timeout")
+
+            sp4, nid4 = new_sp("b4")
+            bid4, qids4 = add_batch(sp4, nid4, "LW-B4", ["b4 timeout query"], approval="approved")
+            with patch.object(llmc, "get_config", _fake_get_cfg), \
+                    patch("urllib.request.urlopen", side_effect=bad_urlopen):
+                b4res = sws.run_websearch_batch(sp4, exclude_db=str(dst), batch_id=bid4,
+                                                strict_scope=True, usage_json=str(b4_usage),
+                                                delay=0, log_fn=lambda *_: None)
+            b4u = json.loads(b4_usage.read_text(encoding="utf-8")) if b4_usage.is_file() else {}
+            check("B04 usage-json 每次请求发出前原子记账（失败/重试照计；备用搜索 search+model 双记）",
+                  b4res.get("ok") is False and b4res.get("failed") == 1
+                  and seen_totals[:3] == [1, 2, 3] and b4u.get("total") == 3
+                  and b4u.get("by_kind", {}).get("search") == 3 and b4u.get("by_kind", {}).get("model") == 3,
+                  "seen=%s usage=%s res=%s" % (seen_totals, b4u, str(b4res)[:120]))
+
+            # ── B03 预算 6 案例 + 跨日/普通自动关闭 ──
+            b3_fail = []
+            for case in base["budget_cases"]:
+                r = sbb.evaluate_budget(case["profile"], case["selected_queries_by_batch"],
+                                        normal_used=case["normal_used"], boost_used=case["boost_used"],
+                                        reservations=case["reservations"])
+                want = case["expected"] == "allow"
+                if bool(r.get("allowed")) is not want:
+                    b3_fail.append((case["case"], want, r))
+            check("B03 预算 6 个基线案例全对齐（普通自动满/预留/双批不得回借/不悄悄裁词/双批同词数）",
+                  not b3_fail, str(b3_fail)[:240])
+            sp3, nid3 = new_sp("b3")
+            b3a, _ = add_batch(sp3, nid3, "LW-B3-A", ["b3 q%d" % i for i in range(4)])
+            b3b, _ = add_batch(sp3, nid3, "LW-B3-B", ["b3 b q%d" % i for i in range(4)])
+            b3c, _ = add_batch(sp3, nid3, "LW-B3-C", ["b3 c q%d" % i for i in range(4)])
+            now3 = datetime(2026, 12, 26, 1, 0, 0)
+            st3 = start(sp3, b3a, "b3-run1", now3)
+            # 取消 queued 释放预留；日累计仍占 1 批 4 词（防重启/停止洗预算）
+            c3 = sqlite3.connect(str(sp3)); c3.row_factory = sqlite3.Row
+            try:
+                sbb.control_run(c3, st3["run_id"], {"action": "stop", "request_id": "b3-stop",
+                                                    "expected_version": st3["version"], "reason": "test"},
+                                now=now3, activity_path=act)
+                du3 = sbb.daily_usage(c3, "2026-12-26")
+            finally:
+                c3.close()
+            b3_ok = None
+            try:
+                b3_ok = start(sp3, b3b, "b3-run2", now3)
+            except sbb.BoostError as e:
+                b3_ok = e
+            if isinstance(b3_ok, dict) and b3_ok.get("run_id"):
+                c3 = sqlite3.connect(str(sp3)); c3.row_factory = sqlite3.Row
+                try:
+                    sbb.control_run(c3, b3_ok["run_id"], {
+                        "action": "stop", "request_id": "b3-stop2",
+                        "expected_version": b3_ok.get("version", 1), "reason": "test"}, now=now3, activity_path=act)
+                finally:
+                    c3.close()
+            b3_exhaust = boost_err(lambda: start(sp3, b3c, "b3-run3", now3))
+            du3_next = None
+            c3 = sqlite3.connect(str(sp3)); c3.row_factory = sqlite3.Row
+            try:
+                du3_next = sbb.daily_usage(c3, "2026-12-27")
+            finally:
+                c3.close()
+            check("B03 已预留计入日累计、跨日重置、普通自动关闭仍允许 trial、超限 429",
+                  du3.get("batches") == 1 and du3.get("queries") == 4
+                  and isinstance(b3_ok, dict) and b3_ok.get("run_id")
+                  and isinstance(b3_exhaust, sbb.BoostError) and b3_exhaust.code in ("budget_exhausted",)
+                  and du3_next.get("batches") == 0, "du=%s ok=%s ex=%s" % (du3, type(b3_ok), b3_exhaust))
+            # 普通自动关闭时 trial 仍可启动
+            c3 = sqlite3.connect(str(sp3)); c3.row_factory = sqlite3.Row
+            try:
+                sdb.set_shadow_settings(c3, {"autopilot_enabled": False})
+            finally:
+                c3.close()
+            pre3 = preview(sp3, b3c, datetime(2026, 12, 27, 1, 0, 0))
+            check("B03 永久自动关闭不影响人工 trial 启动（下一业务日 fresh 额度）",
+                  pre3.get("eligible") is True and pre3.get("switches", {}).get("shadow_boost_enabled") is True)
+
+            # ── B01 预览后清单变更 409、无半场预留 ──
+            sp1, nid1 = new_sp("b1")
+            bid1, q1s = add_batch(sp1, nid1, "LW-B1", ["b1 q1", "b1 q2"])
+            now1 = datetime(2026, 12, 26, 2, 0, 0)
+            pv1 = preview(sp1, bid1, now1)
+            c1 = sqlite3.connect(str(sp1)); c1.row_factory = sqlite3.Row
+            try:
+                c1.execute("UPDATE query_queue SET query='b1 q1-edited' WHERE id=?", (q1s[0],))
+                c1.commit()
+            finally:
+                c1.close()
+            e1 = boost_err(lambda: start(sp1, bid1, "b1-run", now1, mv=pv1["manifest_version"]))
+            sp1b, nid1b = new_sp("b1b")
+            bid1b, q1bs = add_batch(sp1b, nid1b, "LW-B1B", ["b1b q1"])
+            pv1b = preview(sp1b, bid1b, now1)
+            c1 = sqlite3.connect(str(sp1b)); c1.row_factory = sqlite3.Row
+            try:
+                c1.execute("DELETE FROM query_queue WHERE id=?", (q1bs[0],))
+                c1.commit()
+            finally:
+                c1.close()
+            e1b = boost_err(lambda: start(sp1b, bid1b, "b1b-run", now1, mv=pv1b["manifest_version"]))
+            check("B01 预览后改词/删词再开始 → 409 manifest_changed，无半场预留/无重复审批",
+                  isinstance(e1, sbb.BoostError) and e1.status_code == 409 and e1.code == "manifest_changed"
+                  and isinstance(e1b, sbb.BoostError) and e1b.status_code == 409 and e1b.code == "manifest_changed"
+                  and len(rows(sp1, "SELECT id FROM shadow_boost_runs")) == 0
+                  and len(rows(sp1, "SELECT batch_id FROM shadow_batch_control")) == 0
+                  and rows(sp1, "SELECT status FROM living_water_batches WHERE id=?", (bid1,))[0]["status"] == "proposed",
+                  str(e1) + " / " + str(e1b))
+
+            # ── B02/ B12 幂等/并发/活动唯一/截止不重置 ──
+            sp2, nid2 = new_sp("b2")
+            bid2a, _ = add_batch(sp2, nid2, "LW-B2-A", ["b2 q1", "b2 q2"])
+            bid2b, _ = add_batch(sp2, nid2, "LW-B2-B", ["b2 b q1"])
+            now2 = datetime(2026, 12, 26, 0, 10, 0)
+            pv2 = preview(sp2, bid2a, now2)
+            st2 = start(sp2, bid2a, "b2-req", now2, mv=pv2["manifest_version"])
+            st2b = start(sp2, bid2a, "b2-req", now2, mv=pv2["manifest_version"])
+            e2_conflict = boost_err(lambda: start(sp2, bid2a, "b2-req", now2,
+                                                  mv=pv2["manifest_version"] + "x"))
+            e2_active = boost_err(lambda: start(sp2, bid2b, "b2-other", now2))
+            # 并发同键：两次同时 start（另建独立 batch 用不同 request? 同键同参在同 batch 已存在，走幂等）
+            conc_results = []
+            def _conc():
+                c = sqlite3.connect(str(sp2)); c.row_factory = sqlite3.Row
+                try:
+                    conc_results.append(sbb.start_boost(
+                        c, {"profile": "trial", "batch_ids": [bid2a], "manifest_version": pv2["manifest_version"],
+                            "request_id": "b2-req", "confirm": True}, now=now2, shadow_path=sp2,
+                        main_db_path=dst, worker_ok=True, activity_path=act))
+                except Exception as ex:  # noqa: BLE001
+                    conc_results.append(ex)
+                finally:
+                    c.close()
+            _conc()
+            c2 = sqlite3.connect(str(sp2)); c2.row_factory = sqlite3.Row
+            unique_active_err = None
+            try:
+                c2.execute("INSERT INTO shadow_boost_runs(request_id,request_fingerprint,business_date,profile,state,deadline_at,config_json,created_at,version) "
+                           "VALUES ('b2-direct','fp','2026-12-26','trial','running','2026-12-26T01:00:00','{}','x',1)")
+                c2.commit()
+            except sqlite3.IntegrityError as ex:
+                unique_active_err = ex
+                c2.rollback()
+            finally:
+                c2.close()
+            check("B02 同 request_id 幂等只建一场；同键异参 409；活动唯一索引只允许一场",
+                  st2["run_id"] == st2b["run_id"] and st2b.get("duplicate") is True
+                  and isinstance(conc_results[0], dict) and conc_results[0].get("run_id") == st2["run_id"]
+                  and isinstance(e2_conflict, sbb.BoostError) and e2_conflict.status_code == 409
+                  and e2_conflict.code == "request_id_conflict"
+                  and isinstance(e2_active, sbb.BoostError) and e2_active.code == "run_active"
+                  and unique_active_err is not None
+                  and len(rows(sp2, "SELECT id FROM shadow_boost_runs")) == 1,
+                  "st=%s dup=%s conc=%s ex=%s" % (st2.get("run_id"), st2b.get("duplicate"), conc_results, e2_conflict))
+            # B12 午夜不足 15 分钟拒绝；启动后 deadline=min(now+60, 当日结束)，过期不发新请求、不重置
+            sp12, nid12 = new_sp("b12")
+            bid12, _ = add_batch(sp12, nid12, "LW-B12", ["b12 q1"])
+            pv_late = preview(sp12, bid12, datetime(2026, 12, 26, 23, 50, 0))
+            e12 = boost_err(lambda: start(sp12, bid12, "b12-late", datetime(2026, 12, 26, 23, 50, 0)))
+            now12 = datetime(2026, 12, 26, 23, 20, 0)
+            st12 = start(sp12, bid12, "b12-run", now12)
+            calls12 = []
+            r12 = make_runner(sp12, nid12, record=calls12)
+            sw.run_once(db_path=sp12, main_db_path=dst, activity_path=act, lock_path=lock_path,
+                        runner=r12, llm_fn=fake_llm, now=datetime(2026, 12, 27, 0, 1, 0))
+            d12 = run_detail(sp12, st12["run_id"], now=datetime(2026, 12, 27, 0, 1, 0))
+            check("B12 距午夜不足 15 分钟拒绝；到点不发新请求、状态保留已耗且不跨日续跑",
+                  "window_too_short" in [b["code"] for b in pv_late.get("blockers", [])]
+                  and isinstance(e12, sbb.BoostError) and e12.code == "window_too_short"
+                  and st12["deadline_at"] == "2026-12-27T00:00:00", str(st12.get("deadline_at")))
+            check("B12 午夜到期无新外部请求、终态保留、deadline 不延长",
+                  len(calls12) == 0 and d12["state"] in ("partial", "failed")
+                  and d12["reason"] == "deadline_exceeded"
+                  and d12["deadline_at"] == st12["deadline_at"], str({k: d12.get(k) for k in ("state","reason","deadline_at")}))
+
+            # ── B05 范围隔离 + 空集跳过 + 其他批次不动 ──
+            sp5, nid5 = new_sp("b5")
+            bid5a, q5a = add_batch(sp5, nid5, "LW-B5-A", ["b5 a q1", "b5 a q2"])
+            bid5b, q5b = add_batch(sp5, nid5, "LW-B5-B", ["b5 b q1"])
+            c5 = sqlite3.connect(str(sp5)); c5.row_factory = sqlite3.Row
+            try:
+                c5.execute("INSERT INTO candidates(source,handle,name,company,domain,root_domain,bucket,status,tree_node_id) "
+                           "VALUES ('websearch','h-b5b','B5B Co','B5B Co','b5b.example','b5b.example','terminal','new',?)", (nid5,))
+                cid5b = c5.execute("SELECT id FROM candidates WHERE domain='b5b.example'").fetchone()[0]
+                c5.execute("INSERT INTO candidate_nodes(candidate_id,tree_node_id,query_id) VALUES (?,?,?)", (cid5b, nid5, q5b[0]))
+                c5.commit()
+            finally:
+                c5.close()
+            b5_b_before = rows(sp5, "SELECT * FROM query_queue WHERE batch_id=? ORDER BY id", (bid5b,))
+            b5_c_before = rows(sp5, "SELECT * FROM candidates WHERE id=?", (cid5b,))
+            cmd5 = []
+            r5 = make_runner(sp5, nid5, fill_f=True, record=cmd5)
+            st5 = start(sp5, bid5a, "b5-run", datetime(2026, 12, 26, 3, 0, 0))
+            drain(sp5, r5, datetime(2026, 12, 26, 3, 0, 0))
+            # 空集批次 C
+            bid5c, _ = add_batch(sp5, nid5, "LW-B5-C", ["b5 c empty"])
+            r5e = make_runner(sp5, nid5, fill_f=True, record=cmd5, shadow_blocks=0)
+            # 让 harvest 返回 0 新域：改用不插入的 runner
+            def r5_empty(cmd, cwd=None, timeout=None):
+                args = [str(x) for x in cmd]
+                cmd5.append(args)
+                script = Path(args[1]).name if len(args) > 1 else ""
+                if script == "harvest_tavily.py":
+                    up = args[args.index("--usage-json") + 1] if "--usage-json" in args else None
+                    if up:
+                        Path(up).write_text(json.dumps({"total": 1, "by_kind": {"search": 1}}), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            st5c = start(sp5, bid5c, "b5-run-empty", datetime(2026, 12, 26, 3, 5, 0))
+            drain(sp5, r5_empty, datetime(2026, 12, 26, 3, 5, 0))
+            # 直接验证 _shadow_backfill 严格空集不回退全库
+            c5 = sqlite3.connect(str(sp5)); c5.row_factory = sqlite3.Row
+            try:
+                llm_calls5 = []
+                bf_empty = sw._shadow_backfill(c5, bid5a, llm_fn=lambda *a: llm_calls5.append(1),
+                                               strict_scope=True, candidate_ids=[])
+            finally:
+                c5.close()
+            b5_b_after = rows(sp5, "SELECT * FROM query_queue WHERE batch_id=? ORDER BY id", (bid5b,))
+            b5_c_after = rows(sp5, "SELECT * FROM candidates WHERE id=?", (cid5b,))
+            scoped_cmds = []
+            for a in cmd5:
+                s = Path(a[1]).name if len(a) > 1 else ""
+                if s in ("harvest_tavily.py", "shadow_websearch.py", "enrich_candidates.py", "classify.py",
+                         "deep_probe.py", "email_hunt.py"):
+                    ok_flag = "--strict-scope" in a and any(x in a for x in ("--query-ids", "--only-ids", "--domains"))
+                    scoped_cmds.append((s, ok_flag, a))
+            check("B05 范围隔离：只处理 A；B/历史逐字段不变；空集不触发全库（含 _shadow_backfill）",
+                  b5_b_before == b5_b_after and b5_c_before == b5_c_after
+                  and bf_empty.get("skipped") == "empty_scope" and not llm_calls5
+                  and all(x[1] for x in scoped_cmds) and len(scoped_cmds) >= 5,
+                  "cmds=%s bf=%s" % ([(x[0], x[1]) for x in scoped_cmds], bf_empty))
+            # B05 空集批次 C 只跑 harvest（不跑后续全库）
+            names_c = [Path(a[1]).name for a in cmd5 if len(a) > 1 and Path(a[1]).suffix == ".py"]
+            # 注意 cmd5 混有 A 的命令，这里只验证没有 --domains '' / 空范围命令
+            check("B05 空集不回退全库：无空 domains/空数组传给下游；全流程命令均带 strict-scope",
+                  not any(("--domains" in a and (a[a.index("--domains") + 1] == "")) for a in cmd5)
+                  and all(("--strict-scope" in a) for a in cmd5 if any(
+                      str(x).endswith("harvest_tavily.py") or str(x).endswith("shadow_websearch.py") or
+                      str(x).endswith("enrich_candidates.py") or str(x).endswith("classify.py") or
+                      str(x).endswith("deep_probe.py") or str(x).endswith("email_hunt.py") for x in a)),
+                  str(names_c)[:200])
+
+            # ── B04 fallback 双重计费 / B06 Boost 路径守卫 ──
+            sp4f, nid4f = new_sp("b4f")
+            bid4f, _ = add_batch(sp4f, nid4f, "LW-B4F", ["b4 fallback q"])
+            cmd4f = []
+            r4f = make_runner(sp4f, nid4f, fill_f=True, harvest_rc=3, record=cmd4f)
+            st4f = start(sp4f, bid4f, "b4f-run", datetime(2026, 12, 26, 4, 0, 0))
+            sw.run_once(db_path=sp4f, main_db_path=dst, activity_path=act, lock_path=lock_path,
+                        runner=r4f, llm_fn=fake_llm, now=datetime(2026, 12, 26, 4, 0, 0))
+            u4f = rows(sp4f, "SELECT kind, units, state FROM shadow_boost_usage WHERE run_id=?", (st4f["run_id"],))
+            s4f = [Path(a[1]).name for a in cmd4f]
+            check("B04 harvest 432 → websearch 兜底唯一决策者，搜索与模型同时记账",
+                  "harvest_tavily.py" in s4f and "shadow_websearch.py" in s4f
+                  and any(x["kind"] == "search" and x["units"] >= 1 for x in u4f)
+                  and any(x["kind"] == "model" and x["units"] >= 1 for x in u4f),
+                  "cmds=%s usage=%s" % (s4f, u4f))
+            # B06 boost preview/start 同库/空路径拒绝 + 主库不可读
+            ep = boost_err(lambda: sbb.start_boost(
+                sqlite3.connect(str(sp4f)), {"profile": "trial", "batch_ids": [bid4f],
+                 "manifest_version": "x", "request_id": "guard", "confirm": True},
+                now=datetime(2026, 12, 26, 4, 1, 0), shadow_path=dst, main_db_path=dst, worker_ok=True))
+            ep2 = boost_err(lambda: sbb.preview_boost(
+                sqlite3.connect(str(sp4f)), {"profile": "trial", "batch_ids": [bid4f]},
+                now=datetime(2026, 12, 26, 4, 1, 0), shadow_path="", main_db_path=dst, worker_ok=True))
+            check("B06 Boost 路径守卫：同一文件/空路径立即拒绝（零联网零写主库）",
+                  isinstance(ep, sbb.BoostError) and ep.code == "combined_db_path"
+                  and isinstance(ep2, sbb.BoostError) and ep2.code == "empty_db_path"
+                  and hashlib.sha256(dst.read_bytes()).hexdigest() == main_sha0)
+
+            # ── B07 进行中停止 + 在途迟到回包不覆盖终态 ──
+            sp7, nid7 = new_sp("b7")
+            bid7, _ = add_batch(sp7, nid7, "LW-B7", ["b7 q1"])
+            started7 = threading.Event(); release7 = threading.Event(); calls7 = []
+            r7 = make_runner(sp7, nid7, record=calls7, delay_started=started7, delay_release=release7)
+            now7 = datetime(2026, 12, 26, 5, 0, 0)
+            st7 = start(sp7, bid7, "b7-run", now7)
+            node_before7 = rows(sp7, "SELECT status FROM tree_nodes WHERE id=?", (nid7,))
+            wres = {}
+            th7 = threading.Thread(target=lambda: wres.setdefault("r", sw.run_once(
+                db_path=sp7, main_db_path=dst, activity_path=act, lock_path=lock_path,
+                runner=r7, llm_fn=fake_llm, now=now7)))
+            th7.start()
+            started7.wait(4)
+            c7 = sqlite3.connect(str(sp7)); c7.row_factory = sqlite3.Row
+            try:
+                det7 = sbb.get_run_detail(c7, st7["run_id"], now=now7)
+                stop7 = sbb.control_run(c7, st7["run_id"], {
+                    "action": "stop", "request_id": "b7-stop",
+                    "expected_version": det7["version"], "reason": "test stop"}, now=now7, activity_path=act)
+            finally:
+                c7.close()
+            release7.set()
+            th7.join(10)
+            d7 = run_detail(sp7, st7["run_id"], now=now7)
+            check("B07 进行中停止：返回 stopping/停止中；迟到回包不覆盖终态；终态 cancelled；不剪枝",
+                  stop7.get("state") == "stopping"
+                  and d7.get("state") == "cancelled"
+                  and d7.get("reason") == "cancelled_by_user"
+                  and len(calls7) == 1 and d7.get("finished_at")
+                  and rows(sp7, "SELECT status FROM tree_nodes WHERE id=?", (nid7,)) == node_before7
+                  and not rows(sp7, "SELECT id FROM shadow_jobs WHERE job_type='boost_step' AND status='queued'"),
+                  "stop=%s detail=%s" % (stop7.get("state"), d7.get("state")))
+            # stop 幂等（已终态重复 stop 只读返回）
+            c7 = sqlite3.connect(str(sp7)); c7.row_factory = sqlite3.Row
+            try:
+                stop7b = sbb.control_run(c7, st7["run_id"], {
+                    "action": "stop", "request_id": "b7-stop2",
+                    "expected_version": d7["version"], "reason": "again"}, now=now7, activity_path=act)
+            finally:
+                c7.close()
+            check("B07 已终态重复 stop 幂等只读返回且不发新请求",
+                  stop7b.get("idempotent") is True and stop7b.get("state") == "cancelled" and len(calls7) == 1)
+
+            # ── B08/B12 心跳对账→interrupted→resume 不重置期限；未知用量保守记账 ──
+            sp8, nid8 = new_sp("b8")
+            bid8, q8s = add_batch(sp8, nid8, "LW-B8", ["b8 q1", "b8 q2"])
+            now8 = datetime(2026, 12, 26, 6, 0, 0)
+            st8 = start(sp8, bid8, "b8-run", now8)
+            r8 = make_runner(sp8, nid8, record=[])
+            sw.run_once(db_path=sp8, main_db_path=dst, activity_path=act, lock_path=lock_path,
+                        runner=r8, llm_fn=fake_llm, now=now8)
+            # 删除已排下一步模拟"完成排下一步前/后崩溃"
+            c8 = sqlite3.connect(str(sp8)); c8.row_factory = sqlite3.Row
+            try:
+                c8.execute("DELETE FROM shadow_jobs WHERE job_type='boost_step' AND status='queued'")
+                c8.commit()
+                d8_before = sbb.get_run_detail(c8, st8["run_id"], now=now8)
+                acts8 = sbb.reconcile_boost_runs(c8, now=datetime(2026, 12, 26, 6, 5, 0), activity_path=act)
+                d8_int = sbb.get_run_detail(c8, st8["run_id"], now=datetime(2026, 12, 26, 6, 5, 0))
+                batch8_int = c8.execute("SELECT status FROM living_water_batches WHERE id=?", (bid8,)).fetchone()[0]
+                res8 = sbb.control_run(c8, st8["run_id"], {
+                    "action": "resume", "request_id": "b8-resume",
+                    "expected_version": d8_int["version"], "reason": "resume"}, now=datetime(2026, 12, 26, 6, 6, 0))
+                d8_after = sbb.get_run_detail(c8, st8["run_id"], now=datetime(2026, 12, 26, 6, 6, 0))
+                jobs8 = c8.execute("SELECT payload_json, status FROM shadow_jobs WHERE job_type='boost_step' ORDER BY id").fetchall()
+                q8_done = c8.execute("SELECT id, status FROM query_queue WHERE id IN (?,?)", tuple(q8s)).fetchall()
+            finally:
+                c8.close()
+            check("B08/B12 心跳过期→interrupted（不自动重跑、不悬挂沙盒）→resume 用游标续跑且 deadline 不重置",
+                  d8_int.get("state") == "interrupted" and d8_int.get("reason") == "heartbeat_stale"
+                  and batch8_int == "failed"
+                  and res8.get("state") in ("queued", "running")
+                  and d8_after.get("deadline_at") == d8_before.get("deadline_at")
+                  and any("enrich" in (j[0] or "") and j[1] == "queued" for j in jobs8)
+                  and all(q[1] == "done" for q in q8_done), "int=%s after=%s jobs=%s" % (
+                      d8_int.get("state"), d8_after.get("state"), [(j[1]) for j in jobs8]))
+            # 中断时 unknown 用量仍占预算且阻塞新启动
+            c8 = sqlite3.connect(str(sp8)); c8.row_factory = sqlite3.Row
+            try:
+                c8.execute("INSERT OR REPLACE INTO shadow_boost_usage(op_id,run_id,batch_id,business_date,kind,units,state,provider,attempt,created_at) "
+                           "VALUES ('op_unknown_b8', ?, ?, '2026-12-26', 'search', 2, 'unknown', 'test', 1, '2026-12-26T06:00:00')", (st8["run_id"], bid8))
+                c8.commit()
+            finally:
+                c8.close()
+            bid8b, _ = add_batch(sp8, nid8, "LW-B8B", ["b8 b q1"])
+            pv8b = preview(sp8, bid8b, datetime(2026, 12, 26, 6, 7, 0))
+            check("B08/B10 unknown 费用保守计入预算，人工对账前阻止新启动",
+                  "shared_budget_unknown" in [b["code"] for b in pv8b.get("blockers", [])])
+            # B08 外部调用中途崩溃：异常不冒充业务失败；reserved 保守转 unknown；无僵尸沙盒
+            sp8c, nid8c = new_sp("b8c")
+            bid8c, q8c = add_batch(sp8c, nid8c, "LW-B8C", ["b8c q1"])
+            st8c = start(sp8c, bid8c, "b8c-run", datetime(2026, 12, 26, 6, 30, 0))
+
+            def r8c_crash(cmd, cwd=None, timeout=None):
+                raise RuntimeError("simulated vendor crash after send")
+
+            sw.run_once(db_path=sp8c, main_db_path=dst, activity_path=act, lock_path=lock_path,
+                        runner=r8c_crash, llm_fn=fake_llm, now=datetime(2026, 12, 26, 6, 30, 0))
+            d8c = run_detail(sp8c, st8c["run_id"], now=datetime(2026, 12, 26, 6, 30, 0))
+            u8c = rows(sp8c, "SELECT kind, units, state FROM shadow_boost_usage WHERE run_id=?", (st8c["run_id"],))
+            bid8d, _ = add_batch(sp8c, nid8c, "LW-B8D", ["b8d q1"])
+            pv8d = preview(sp8c, bid8d, datetime(2026, 12, 26, 6, 31, 0))
+            check("B08 外部调用中途崩溃：interrupted（非业务失败）+ unknown 保守占预算 + 批次不悬挂沙盒",
+                  d8c.get("state") == "interrupted" and str(d8c.get("reason") or "").startswith("step_exception")
+                  and any(x["state"] == "unknown" and x["units"] >= 1 for x in u8c)
+                  and rows(sp8c, "SELECT status FROM living_water_batches WHERE id=?", (bid8c,))[0]["status"] == "stopped"
+                  and not rows(sp8c, "SELECT id FROM shadow_jobs WHERE job_type='boost_step' AND status='queued'")
+                  and "shared_budget_unknown" in [x["code"] for x in pv8d.get("blockers", [])],
+                  "d=%s u=%s" % (d8c.get("state"), u8c))
+            # B10 保护窗口：等待不发起外部请求；窗口结束由 tick 重新入队
+            sp10, nid10 = new_sp("b10")
+            bid10, _ = add_batch(sp10, nid10, "LW-B10", ["b10 q1"])
+            with patch.dict(os.environ, {"JIANBING_BOOST_PROTECT_WINDOWS": "07:10-07:11"}):
+                pv10 = preview(sp10, bid10, datetime(2026, 12, 26, 7, 10, 0))
+                e10 = boost_err(lambda: start(sp10, bid10, "b10-run", datetime(2026, 12, 26, 7, 10, 0)))
+                st10 = start(sp10, bid10, "b10-run", datetime(2026, 12, 26, 6, 50, 0))
+                calls10 = []
+                r10 = make_runner(sp10, nid10, record=calls10)
+                sw.run_once(db_path=sp10, main_db_path=dst, activity_path=act, lock_path=lock_path,
+                            runner=r10, llm_fn=fake_llm, now=datetime(2026, 12, 26, 7, 10, 30))
+                d10 = run_detail(sp10, st10["run_id"], now=datetime(2026, 12, 26, 7, 10, 30))
+                tick10 = sbb.tick_boost(db_path=sp10, main_db_path=dst, activity_path=act,
+                                        now=datetime(2026, 12, 26, 7, 11, 30))
+                queued10 = rows(sp10, "SELECT id FROM shadow_jobs WHERE job_type='boost_step' AND status='queued'")
+            check("B10 主轨保护窗口：标明阻塞依据/进入 waiting、零外部请求，窗口后 tick 重新排入",
+                  "main_protection_window" in [b["code"] for b in pv10.get("blockers", [])]
+                  and isinstance(e10, sbb.BoostError) and e10.code == "main_protection_window"
+                  and d10.get("state") == "waiting" and d10.get("reason") == "main_protection_window"
+                  and len(calls10) == 0 and len(queued10) == 1, str(d10.get("reason")))
+            # B10 限流 → waiting 不当业务失败，不剪枝；60s 后 tick 重排
+            sp10b, nid10b = new_sp("b10b")
+            bid10b, _ = add_batch(sp10b, nid10b, "LW-B10B", ["b10b q1"])
+            now10b = datetime(2026, 12, 26, 9, 0, 0)
+            st10b = start(sp10b, bid10b, "b10b-run", now10b)
+            node10b_before = rows(sp10b, "SELECT status FROM tree_nodes WHERE id=?", (nid10b,))
+            calls10b = []
+            r10b = make_runner(sp10b, nid10b, rate_limit=True, record=calls10b)
+            sw.run_once(db_path=sp10b, main_db_path=dst, activity_path=act, lock_path=lock_path,
+                        runner=r10b, llm_fn=fake_llm, now=now10b)
+            d10b = run_detail(sp10b, st10b["run_id"], now=now10b)
+            sbb.tick_boost(db_path=sp10b, main_db_path=dst, activity_path=act,
+                           now=datetime(2026, 12, 26, 9, 0, 30))
+            sbb.tick_boost(db_path=sp10b, main_db_path=dst, activity_path=act,
+                           now=datetime(2026, 12, 26, 9, 1, 5))
+            queued10b = rows(sp10b, "SELECT id FROM shadow_jobs WHERE job_type='boost_step' AND status='queued'")
+            check("B10 服务商限流：state=waiting + reason=rate_limited，不判业务失败/不剪枝；60s 后 tick 重排",
+                  d10b.get("state") == "waiting" and d10b.get("reason") == "rate_limited"
+                  and len(calls10b) == 1
+                  and rows(sp10b, "SELECT status FROM tree_nodes WHERE id=?", (nid10b,)) == node10b_before
+                  and len(queued10b) == 1, "state=%s reason=%s q=%s" % (d10b.get("state"), d10b.get("reason"), len(queued10b)))
+            # B10 旧 running 残留：不杀旧进程，标阻塞依据
+            sp10c, nid10c = new_sp("b10c")
+            bid10c, _ = add_batch(sp10c, nid10c, "LW-B10C", ["b10c q1"])
+            c10c = sqlite3.connect(str(sp10c)); c10c.row_factory = sqlite3.Row
+            try:
+                c10c.execute("INSERT INTO shadow_jobs(job_type,payload_json,status,created_at) VALUES ('radar_scan','{}','running','2026-12-24T18:27:00')")
+                jid_old = int(c10c.execute("SELECT MAX(id) FROM shadow_jobs").fetchone()[0])
+                c10c.commit()
+            finally:
+                c10c.close()
+            pv10c = preview(sp10c, bid10c, datetime(2026, 12, 26, 10, 0, 0))
+            old_job = rows(sp10c, "SELECT status FROM shadow_jobs WHERE id=?", (jid_old,))
+            check("B10 旧 running 残留：预览标 stale_running_job 阻塞，不自动杀旧进程/不松锁",
+                  "stale_running_job" in [b["code"] for b in pv10c.get("blockers", [])]
+                  and old_job[0]["status"] == "running")
+
+            # ── B09 普通自动/旧入口隔离 ──
+            sp9, nid9 = new_sp("b9")
+            bid9a, q9a = add_batch(sp9, nid9, "LW-B9-A", ["b9 a q1"])
+            bid9b, _ = add_batch(sp9, nid9, "LW-B9-B", ["b9 b q1"])
+            now9 = datetime(2026, 12, 26, 11, 0, 0)
+            st9 = start(sp9, bid9a, "b9-run", now9)
+            c9 = sqlite3.connect(str(sp9)); c9.row_factory = sqlite3.Row
+            try:
+                sdb.set_shadow_settings(c9, {"autopilot_enabled": True})
+                c9.commit()
+                ap9 = sw.autopilot_tick(c9, now=now9, force=True)
+                sched9 = sw.maybe_enqueue_scheduled_jobs(now=datetime(2026, 12, 26, 11, 30, 0), con=c9)
+                e_appr9 = e_edit9 = e_del9 = e_prom9 = e_run9 = None
+                try:
+                    stb.shadow_approve_batch(c9, bid9a, actor="user")
+                except Exception as ex:  # noqa: BLE001
+                    e_appr9 = ex
+                try:
+                    stb.edit_query(c9, q9a[0], "hack")
+                except Exception as ex:  # noqa: BLE001
+                    e_edit9 = ex
+                try:
+                    stb.delete_query(c9, q9a[0])
+                except Exception as ex:  # noqa: BLE001
+                    e_del9 = ex
+                try:
+                    stb.shadow_promote_batch(c9, bid9a)
+                except Exception as ex:  # noqa: BLE001
+                    e_prom9 = ex
+                try:
+                    sw.run_batch_job(c9, {"batch_id": bid9a}, db_path=sp9, main_db_path=dst, activity_path=act)
+                except Exception as ex:  # noqa: BLE001
+                    e_run9 = ex
+                statuses9 = [dict(x) for x in c9.execute("SELECT id,status FROM living_water_batches WHERE id IN (?,?) ORDER BY id", (bid9a, bid9b)).fetchall()]
+            finally:
+                c9.close()
+            check("B09 加速期间暂停普通自动新提案/新批准；旧审批/改词/删词/转正/run_batch 全部拒绝，不连带批准其他 proposed",
+                  ap9.get("paused") == "boost_active" and sched9.get("paused") == "boost_active"
+                  and all(isinstance(x, Exception) for x in (e_appr9, e_edit9, e_del9, e_prom9, e_run9))
+                  and statuses9[1]["status"] == "proposed"
+                  and len(rows(sp9, "SELECT id FROM shadow_boost_runs WHERE state IN ('queued','running')")) == 1,
+                  "ap=%s sched=%s statuses=%s" % (ap9.get("paused"), sched9.get("paused"), statuses9))
+
+            # ── B11 双批对照锁定 + 渠道锁定 ──
+            sp11, nid11 = new_sp("b11")
+            bid11a, _ = add_batch(sp11, nid11, "LW-B11-A", ["b11 a q1", "b11 a q2"])
+            bid11b, _ = add_batch(sp11, nid11, "LW-B11-B", ["b11 b q1", "b11 b q2"])
+            bid11c, _ = add_batch(sp11, nid11, "LW-B11-C", ["b11 c q1"], bucket="channel")
+            c11 = sqlite3.connect(str(sp11)); c11.row_factory = sqlite3.Row
+            try:
+                pv11 = sbb.preview_boost(c11, {"profile": "compare", "batch_ids": [bid11a, bid11b]},
+                                         now=datetime(2026, 12, 26, 12, 0, 0), shadow_path=sp11,
+                                         main_db_path=dst, worker_ok=True)
+                e11 = None
+                try:
+                    sbb.start_boost(c11, {"profile": "compare", "batch_ids": [bid11a, bid11b],
+                                          "manifest_version": pv11.get("manifest_version"),
+                                          "request_id": "b11-run", "confirm": True},
+                                    now=datetime(2026, 12, 26, 12, 0, 0), shadow_path=sp11,
+                                    main_db_path=dst, worker_ok=True)
+                except sbb.BoostError as ex:
+                    e11 = ex
+                pv11c = sbb.preview_boost(c11, {"profile": "trial", "batch_ids": [bid11c]},
+                                          now=datetime(2026, 12, 26, 12, 0, 0), shadow_path=sp11,
+                                          main_db_path=dst, worker_ok=True)
+            finally:
+                c11.close()
+            check("B11 双批对照锁定（preview blocker / start 409 / 零运行零批准）；渠道加速锁定",
+                  pv11.get("eligible") is False
+                  and "profile_locked" in [b["code"] for b in pv11.get("blockers", [])]
+                  and isinstance(e11, sbb.BoostError) and e11.code == "profile_locked"
+                  and pv11c.get("eligible") is False
+                  and "channel_locked" in [b["code"] for b in pv11c.get("blockers", [])]
+                  and len(rows(sp11, "SELECT id FROM shadow_boost_runs")) == 0
+                  and len(rows(sp11, "SELECT batch_id FROM shadow_batch_control")) == 0
+                  and len(rows(sp11, "SELECT id FROM living_water_batches WHERE status IN ('approved','running')")) == 0)
+
+            # ── 2B API 契约（5 条路由） + 旧入口 API 拒绝 ──
+            sp_api, nid_api = new_sp("api")
+            bid_api, q_api = add_batch(sp_api, nid_api, "LW-API", ["api q1", "api q2"])
+            with patch.dict(os.environ, {"JIANBING_SHADOW_WORKER": "0", "JIANBING_REPLY_AUTO_SYNC": "0",
+                                         "JIANBING_BOOST_PROTECT_WINDOWS": "off"}), \
+                    patch.object(wbapp, "SHADOW_DB", sp_api), patch.object(wbapp, "DB", dst), \
+                    patch.object(wbapp, "SHADOW_ACTIVITY_FILE", act), \
+                    patch.object(sbb, "worker_available", lambda: True), \
+                    TestClient(wbapp.app) as client:
+                rpv = client.post("/api/shadow/boost/preview", json={"profile": "trial", "batch_ids": [bid_api]})
+                pvj = rpv.json() if rpv.status_code == 200 else {}
+                rbad = client.post("/api/shadow/boost/start", json={"profile": "trial", "batch_ids": [bid_api],
+                                                                     "manifest_version": pvj.get("manifest_version"),
+                                                                     "request_id": "api-bad", "confirm": False})
+                rst = client.post("/api/shadow/boost/start", json={"profile": "trial", "batch_ids": [bid_api],
+                                                                    "manifest_version": pvj.get("manifest_version"),
+                                                                    "request_id": "api-run", "confirm": True})
+                stj = rst.json() if rst.status_code == 202 else {}
+                rst2 = client.post("/api/shadow/boost/start", json={"profile": "trial", "batch_ids": [bid_api],
+                                                                     "manifest_version": pvj.get("manifest_version"),
+                                                                     "request_id": "api-run", "confirm": True})
+                rlist = client.get("/api/shadow/boost/runs")
+                rdet = client.get("/api/shadow/boost/runs/%s" % stj.get("run_id"))
+                r404 = client.get("/api/shadow/boost/runs/99999")
+                rv = client.post("/api/shadow/boost/runs/%s/control" % stj.get("run_id"),
+                                 json={"action": "stop", "request_id": "api-stop", "expected_version": 999})
+                rstop = client.post("/api/shadow/boost/runs/%s/control" % stj.get("run_id"),
+                                    json={"action": "stop", "request_id": "api-stop", "expected_version": stj.get("version", 1)})
+                rlimit = client.get("/api/shadow/boost/runs", params={"limit": 0})
+                # 旧入口隔离：保留批次 approve/run 均 409；旧 stop 委托取消
+                rold_appr = client.post("/api/shadow/batches/%s/approve" % bid_api, json={})
+                rold_run = client.post("/api/shadow/batches/%s/run" % bid_api, json={})
+                # 路径守卫 API：同文件拒绝
+                with patch.object(wbapp, "SHADOW_DB", dst):
+                    rguard = client.post("/api/shadow/boost/preview", json={"profile": "trial", "batch_ids": [bid_api]})
+            check("2B API 契约：5 条路由 200/202/404/409/422；confirm 必填；同键幂等；旧入口 409；路径守卫 400",
+                  rpv.status_code == 200 and pvj.get("eligible") is True
+                  and rbad.status_code == 400 and rst.status_code == 202 and stj.get("run_id")
+                  and rst2.status_code == 202 and rst2.json().get("duplicate") is True
+                  and rst2.json().get("run_id") == stj.get("run_id")
+                  and rlist.status_code == 200 and (rlist.json().get("active_run_id") == stj.get("run_id"))
+                  and rdet.status_code == 200 and rdet.json().get("evidence") is not None
+                  and r404.status_code == 404 and rv.status_code == 409
+                  and rstop.status_code == 200 and rlimit.status_code == 422
+                  and rold_appr.status_code == 409 and rold_run.status_code == 409
+                  and rguard.status_code == 400 and rguard.json().get("code") == "combined_db_path",
+                  "pv=%s start=%s dup=%s det=%s stop=%s guard=%s" % (
+                      rpv.status_code, rst.status_code, rst2.status_code, rdet.status_code,
+                      rstop.status_code, rguard.status_code))
+
+            # ── 完整单批 trial 端到端（B05/B06 命令契约 + Reoon/SMTP 0 + 主库不变） ──
+            sp_e, nid_e = new_sp("e2e")
+            bid_e, q_e = add_batch(sp_e, nid_e, "LW-E2E", ["e2e q1", "e2e q2"])
+            now_e = datetime(2026, 12, 26, 15, 0, 0)
+            cmds_e = []
+            r_e = make_runner(sp_e, nid_e, fill_f=False, record=cmds_e)
+            st_e = start(sp_e, bid_e, "e2e-run", now_e)
+            with patch.object(sw, "reoon_balance", side_effect=AssertionError("boost must not call reoon")), \
+                    patch.object(wbchat, "smtp_send_default", side_effect=AssertionError("boost must not send smtp")), \
+                    patch.object(wbchat, "archive_sent_default", side_effect=AssertionError("boost must not archive smtp")):
+                drain(sp_e, r_e, now_e)
+            d_e = run_detail(sp_e, st_e["run_id"], now=now_e)
+            call_names_e = [Path(a[1]).name for a in cmds_e if len(a) > 1]
+            check("S3/S4 单批 trial 端到端：harvest→enrich→classify→deep_probe→email_hunt/backfill→finalize，仅单 Worker",
+                  d_e.get("state") == "completed" and d_e["progress"].get("queries_done") == 2
+                  and d_e["progress"].get("new_domains") == 2 and d_e["progress"].get("relevant") == 2
+                  and "harvest_tavily.py" in call_names_e and "enrich_candidates.py" in call_names_e
+                  and "classify.py" in call_names_e and "deep_probe.py" in call_names_e
+                  and (d_e.get("summary") or {}).get("evaluation", {}).get("verdict") in ("green", "yellow", "red", "insufficient")
+                  and (d_e.get("summary") or {}).get("evaluation", {}).get("rule_version") == "exploration_v2"
+                  and all(("--strict-scope" in a) for a in cmds_e),
+                  "state=%s prog=%s cmds=%s eval=%s strict=%s" % (
+                      d_e.get("state"), d_e.get("progress"), call_names_e,
+                      (d_e.get("summary") or {}).get("evaluation"),
+                      all(("--strict-scope" in a) for a in cmds_e)))
+            check("C06/A01 加速全链零 SMTP/零主库写入/零 Reoon；主库 sha256 不变",
+                  hashlib.sha256(dst.read_bytes()).hexdigest() == main_sha0
+                  and not rows(sp_e, "SELECT op_id FROM shadow_boost_usage WHERE run_id=? AND state='unknown'", (st_e["run_id"],))
+                  and (ROOT / "workbench" / "shadow_boost.py").read_text(encoding="utf-8").find("reoon_balance(") < 0)
+
+            # ── C05 前端静态：入口/三步抽屉/进度卡/轮询/隐藏暂停/防连点/无自动重试/响应式 ──
+            html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+            check("S4/C05 前端：保留新建提案 + 新增加速跑入口（默认禁用 + 开关提示）+ 三步抽屉",
+                  all(x in html for x in ('id="btn-shadow-propose"', 'id="btn-shadow-boost"',
+                                          'id="shadow-boost-switch-note"', 'id="boost-drawer"',
+                                          'id="boost-batch-list"', 'id="boost-preview"',
+                                          'id="boost-btn-preview"', 'id="boost-btn-confirm"',
+                                          "加速跑（单批 trial）", "既有 proposed 终端批次",
+                                          "只读预算 / 限制预览", "确认运行")))
+            check("S4/C05 进度卡：普通自动 vs 加速当日用量分列 + 剩余时间 + 已判定/新主域/相关/公开邮箱/表单 + 证据 + 停止",
+                  all(x in html for x in ('id="shadow-boost-progress"', 'id="shadow-boost-progress-body"',
+                                          "普通自动（独立额度", "加速当日用量", "剩余 ", "已判定", "新主域",
+                                          "相关", "公开邮箱", "表单", "查看证据", "停止新增任务",
+                                          "停止中…", "data-boost-stop", "data-boost-evidence")))
+            check("C05 轮询：运行 4s / 空闲 30s；页面隐藏暂停并清理定时器；visibilitychange 恢复",
+                  all(x in html for x in ("const ms = d.active_run_id ? 4000 : 30000",
+                                          "if (state.tab !== 'shadow' || document.hidden) return;",
+                                          "document.addEventListener('visibilitychange'",
+                                          "clearTimeout(state.boost.pollTimer)")))
+            check("C05 操作安全：失败保留选择/request_id 不自动重试；停止中防连点；无障碍按钮/减少动态",
+                  all(x in html for x in ("state.boost.requestId = boostNewRequestId()", "失败不换键自动重试",
+                                          "if (btn && btn.disabled) return;", "disabled = (e && e.status === 409)",
+                                          "@media (max-width: 760px)", "prefers-reduced-motion: reduce"))
+                  and "setInterval(" not in html.split("// v4.3-S4 加速跑入口")[-1][:8000])
+            # 静态控件保持 55（2B 未新增 input/select/textarea）
+            class _SC(HTMLParser):
+                def __init__(self):
+                    super().__init__()
+                    self.n = 0
+                def handle_starttag(self, tag, attrs):
+                    if tag in ("input", "select", "textarea"):
+                        self.n += 1
+            sc = _SC(); sc.feed(html)
+            boost_html = html.split('id="boost-drawer"', 1)[1].split("</aside>", 1)[0]
+            check("2B 前端：未新增静态 input/select/textarea（静态控件基线 55 保持；无 0.0.0.0 / 外链）",
+                  sc.n == 55 and not any(t in boost_html for t in ("<input", "<select", "<textarea"))
+                  and "0.0.0.0" not in html)
+            # 路由总数增量 84（77 -> 79 -> 84）
+            api_routes = [r for r in wbapp.app.routes if getattr(r, "methods", None)
+                          and any(str(m) in ("GET", "POST", "PUT", "PATCH", "DELETE") for m in (r.methods or set()))
+                          and r.path.startswith("/api")]
+            check("2B 路由增量：/api/shadow/boost/* 5 条只读/受控路由，API 总数 79→84",
+                  len(api_routes) == 84 and sum(1 for r in api_routes if r.path.startswith("/api/shadow/boost")) == 5,
+                  str(len(api_routes)))
+            check("主库 sha256 全程零改动；未改 B 线 tools/* / shadow_worker 单 Worker 约束",
+                  hashlib.sha256(dst.read_bytes()).hexdigest() == main_sha0
+                  and "threading.Thread(" not in (ROOT / "workbench" / "shadow_boost.py").read_text(encoding="utf-8"))
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -9155,6 +10098,9 @@ def test_static_page_and_api_alignment():
               for r in wbapp.app.routes if getattr(r, "methods", None) and r.path.startswith("/api")}
     expected = [("GET", "/api/overview"), ("GET", "/api/activity"), ("GET", "/api/preview-card"),
                 ("GET", "/api/tasks"), ("GET", "/api/tasks/{task_id}/runs"),
+                ("POST", "/api/shadow/boost/preview"), ("POST", "/api/shadow/boost/start"),
+                ("GET", "/api/shadow/boost/runs"), ("GET", "/api/shadow/boost/runs/{run_id}"),
+                ("POST", "/api/shadow/boost/runs/{run_id}/control"),
                 ("GET", "/api/tree-and-sources"), ("GET", "/api/candidates"),
                 ("GET", "/api/candidates/{candidate_id}"), ("PATCH", "/api/candidates/{candidate_id}"),
                 ("GET", "/api/drafts"), ("PUT", "/api/drafts/{draft_id}"),
@@ -9175,6 +10121,7 @@ def test_static_page_and_api_alignment():
     missing = [x for x in expected if (tuple(sorted([x[0]])), x[1]) not in routes]
     check("API 对齐: app.py 提供前端用到的全部 %d 条路由" % len(expected), not missing, str(missing))
     needles = ["/api/overview", "/api/activity", "/api/preview-card", "/api/tasks", "/api/tasks/",
+               "/api/shadow/boost/preview", "/api/shadow/boost/start", "/api/shadow/boost/runs",
                "/api/tree-and-sources",
                "/api/tree-graph", "/api/followups/eligible", "/api/followups/generate",
                "/api/candidates", "/api/candidates/' + id", "/api/drafts", "/api/drafts?date=",
@@ -10564,7 +11511,7 @@ def main():
                test_shadow_autopilot_chain_and_prune,
                test_shadow_review_fixes_m29,
                test_overview_lazy_fold_report_quota,
-               test_v43_s1_acceptance, test_v43_2a_h1_task_center, test_static_page_and_api_alignment, test_launcher_m4):
+               test_v43_s1_acceptance, test_v43_2a_h1_task_center, test_v43_2b_boost, test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001
