@@ -3642,6 +3642,28 @@ select.input { padding-right: 6px; }
     }
   }
 
+  async function fbSyncHistory() {
+    const cid = state.feedback.openId;
+    if (!cid) return;
+    const btn = $('#fb-sync-history');
+    if (btn && btn.disabled) return;
+    const oldText = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
+    try {
+      const res = await api('/api/feedback/customers/' + encodeURIComponent(cid) + '/sync-history',
+        { method: 'POST', body: { days: 60 } });
+      if (String(state.feedback.openId) !== String(cid)) return;
+      const wc = (res.warnings || []).length;
+      toast('历史邮件同步完成：企邮手动回复 +' + num(res.manual_added || 0) +
+        ' 条 · 客户来信 +' + num(res.reply_added || 0) + ' 条' + (wc ? ' · 告警 ' + wc + ' 条' : ''));
+      try { await loadReplies(); } catch (e1) { /* 顶部回信列表刷新失败不阻断对话 */ }
+      await fbOpenChat(cid);
+    } catch (e) {
+      showErrorModal('同步历史邮件失败', e);
+      if (btn) { btn.disabled = false; btn.textContent = oldText; }
+    }
+  }
+
   function fbRenderChatHeader() {
     const data = state.feedback.chat || {};
     const c = data.candidate || {};
@@ -3681,9 +3703,12 @@ select.input { padding-right: 6px; }
     headBits.push('节点：' + esc(c.tree_node_id || '—'));
     headBits.push('状态：' + esc(c.status || '—') + ' · 验活：' + esc(c.verify_status || '—'));
     if (web) headBits.push('<a href="' + esc(web) + '" target="_blank" rel="noopener noreferrer">' + esc(web) + '</a>');
-    const tabs = '<div class="seg" id="fb-chat-tabs">' +
+    const tabs = '<div class="row" style="align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
+      '<div class="seg" id="fb-chat-tabs">' +
       '<button type="button" class="seg-btn' + (state.feedback.chatTab === 'emails' ? ' active' : '') + '" data-fbtab="emails">邮件往来（' + emails.length + '）</button>' +
-      '<button type="button" class="seg-btn' + (state.feedback.chatTab === 'research' ? ' active' : '') + '" data-fbtab="research">背调信息</button></div>';
+      '<button type="button" class="seg-btn' + (state.feedback.chatTab === 'research' ? ' active' : '') + '" data-fbtab="research">背调信息</button></div>' +
+      '<button type="button" class="btn sm" id="fb-sync-history" title="回溯近 60 天企邮已发送 + 收件箱/垃圾箱，补齐手动回复与漏抓来信（不受自动同步游标限制）">🔄 同步历史邮件</button>' +
+      '</div>';
     const warnHtml = (data.warnings && data.warnings.length)
       ? '<div class="muted" style="margin-bottom:8px">提示：' + esc(data.warnings.join('；')) + '</div>' : '';
     let content = '';
@@ -5040,6 +5065,11 @@ select.input { padding-right: 6px; }
     if (fbChatBackdrop) fbChatBackdrop.addEventListener('click', fbCloseChat);
     const fbChatBody = $('#fb-chat-body');
     if (fbChatBody) fbChatBody.addEventListener('click', (ev) => {
+      const sb = ev.target.closest('#fb-sync-history');
+      if (sb) {
+        fbSyncHistory();
+        return;
+      }
       const tb = ev.target.closest('[data-fbtab]');
       if (tb) {
         state.feedback.chatTab = tb.getAttribute('data-fbtab') === 'research' ? 'research' : 'emails';

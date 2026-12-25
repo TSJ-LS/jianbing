@@ -42,6 +42,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from workbench import activity as wbact     # noqa: E402
 from workbench import app as wbapp          # noqa: E402
 from workbench import mailbox as wbmailbox  # noqa: E402
+from workbench import customer_chat as wbchat  # noqa: E402
 from workbench import db as wdb             # noqa: E402
 
 PROD_DB = ROOT / "02-线索" / "leads.db"
@@ -2924,6 +2925,270 @@ def test_reply_v21_intent_precision():
           and "replySetIntent" in html and "method: 'PATCH'" in html)
 
 
+def test_manual_sent_sync_and_history():
+    print("\n[M34] 企邮外部手动往来同步 + 历史回溯（source=imap_sent / 改主题挂回 / 重复 0 新增 / 按钮）")
+
+    def prep_tronbots(con):
+        """临时库夹具：Tronbots 首封 + 新联系人 shannan@ 首回；清理该客户旧往来，避免依赖实盘状态。"""
+        row = con.execute("SELECT id FROM candidates WHERE id=863").fetchone()
+        cid = 863 if row else 840
+        cand = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        root = (cand.get("root_domain") or cand.get("domain") or "tronbots.co.nz").strip().lower()
+        email = "info@" + root
+        contact = "shannan@" + root
+        con.execute(
+            "UPDATE candidates SET company='Tronbots', name='Tronbots', verified_email=?, emails=?, "
+            "root_domain=?, domain=?, sent_on='2026-12-22', delivered_on='2026-12-22', status='delivered' "
+            "WHERE id=?", (email, email, root, root, cid))
+        drow = con.execute("SELECT id FROM outreach_drafts WHERE candidate_id=? ORDER BY id LIMIT 1", (cid,)).fetchone()
+        if drow:
+            did = drow[0]
+            con.execute("UPDATE outreach_drafts SET recipient_email=?, subject='HV servos for Tronbots combat kits', "
+                        "sent_message_id='<first-outreach-tron-99002@robotreal.cn>', "
+                        "sent_at='2026-12-22 10:51:29', status='sent', card_date='2026-12-22' WHERE id=?",
+                        (email, did))
+        else:
+            cur = con.execute(
+                "INSERT INTO outreach_drafts (candidate_id, root_domain, recipient_email, subject, body, "
+                "status, card_date, sent_message_id, sent_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (cid, root, email, "HV servos for Tronbots combat kits", "fixture body", "sent",
+                 "2026-12-22", "<first-outreach-tron-99002@robotreal.cn>", "2026-12-22 10:51:29"))
+            did = cur.lastrowid
+        con.execute("DELETE FROM reply_events WHERE candidate_id=?", (cid,))
+        con.execute("DELETE FROM customer_outbound_emails WHERE candidate_id=?", (cid,))
+        con.execute("DELETE FROM reply_event_bodies WHERE reply_event_id NOT IN (SELECT id FROM reply_events)")
+        first_mid = "<cust-first-reply-tron-99002@tronbots.example>"
+        con.execute(
+            "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, from_email, "
+            "subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, "
+            "intent_label, action_required, ai_summary, created_at) "
+            "VALUES ('INBOX','1','4','replied',?,'<first-outreach-tron-99002@robotreal.cn>',?,"
+            "'Re: HV servos for Tronbots combat kits','Hi yes, please send specs and pricing',"
+            "'2026-12-23 02:56:20',?,?,'in_reply_to',1,0,'positive','urgent','客户索要规格报价','2026-12-25 10:00:00')",
+            (first_mid, contact, cid, did))
+        con.commit()
+        return cid, did, email, contact, root, first_mid
+
+    def fake_sent_folder(email, contact, first_mid, manual_mid):
+        original = {"uid": 50, "raw": _mail(
+            ["From: Suzhi Ou <suzhi@robotreal.cn>", "To: \"info\" <" + email + ">",
+             "Subject: HV servos for Tronbots combat kits", "Date: Tue, 22 Dec 2026 10:51:29 +0800",
+             "Message-ID: <first-outreach-tron-99002@robotreal.cn>"], "Cold outreach body")}
+        manual = {"uid": 51, "raw": _mail(
+            ["From: Suzhi Ou <suzhi@robotreal.cn>", "To: Shannan McPeak <" + contact + ">",
+             "Subject: 回复：HV servos for Tronbots combat kits",
+             "Date: Wed, 23 Dec 2026 09:30:00 +0800", "Message-ID: " + manual_mid,
+             "In-Reply-To: " + first_mid,
+             "References: <first-outreach-tron-99002@robotreal.cn> " + first_mid],
+            "Hi Shannan, here are the specs and price details you asked for.")}
+        unrelated = {"uid": 52, "raw": _mail(
+            ["From: Suzhi Ou <suzhi@robotreal.cn>", "To: stranger@unrelated.example",
+             "Subject: unrelated", "Date: Wed, 23 Dec 2026 10:00:00 +0800",
+             "Message-ID: <unrelated-tron-99002@robotreal.cn>"], "not a customer")}
+        return {"Sent": {"flags": "", "uidvalidity": "2", "msgs": [original, manual, unrelated]}}
+
+    def fake_inbox(email, contact, first_mid, manual_mid):
+        first = {"uid": 4, "raw": _mail(
+            ["From: Shannan McPeak <" + contact + ">", "To: suzhi@robotreal.cn",
+             "Subject: Re: HV servos for Tronbots combat kits",
+             "Date: Wed, 23 Dec 2026 07:56:20 +1300", "Message-ID: " + first_mid,
+             "In-Reply-To: <first-outreach-tron-99002@robotreal.cn>"],
+            "Hi yes, please send specs and pricing")}
+        followup = {"uid": 7, "raw": _mail(
+            ["From: Shannan McPeak <" + contact + ">", "To: suzhi@robotreal.cn",
+             "Subject: Question about PWM servo options",
+             "Date: Thu, 24 Dec 2026 10:00:00 +0800",
+             "Message-ID: <cust-followup-tron-99002@tronbots.example>",
+             "In-Reply-To: " + manual_mid,
+             "References: <first-outreach-tron-99002@robotreal.cn> " + first_mid + " " + manual_mid],
+            "Hi Suzhi, thanks for the details. Can you quote 50 pcs and share lead time?")}
+        return {"INBOX": {"flags": "", "uidvalidity": "1", "msgs": [first, followup]}}
+
+    def llm_stub(system_prompt, user_prompt):
+        return {"intent_label": "positive", "action_required": "urgent",
+                "ai_summary": "客户询问 50 套报价与交期", "revisit_days": 0}
+
+    manual_mid = "<manual-reply-tron-99002@robotreal.cn>"
+
+    # 1) source 列迁移（旧表缺列 → 先备份 before-outbound-source，再次幂等）
+    with tempfile.TemporaryDirectory(prefix="wb_msmig_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(customer_outbound_emails)")}
+            if "source" in cols:
+                con.execute("ALTER TABLE customer_outbound_emails DROP COLUMN source")
+                con.commit()
+            bdir = Path(tmp) / "backups"
+            m1 = wbchat.ensure_outbound_source_schema(con, backup_dir=bdir)
+            cols2 = {r[1] for r in con.execute("PRAGMA table_info(customer_outbound_emails)")}
+            m2 = wbchat.ensure_outbound_source_schema(con, backup_dir=bdir)
+            check("M34 source 列迁移：旧表补列先备份 before-outbound-source，二次幂等",
+                  "source" in cols2 and m1.get("added") is True and m1.get("backup")
+                  and len(list(bdir.glob("leads-*-before-outbound-source.db"))) == 1
+                  and m2.get("added") is False and m2.get("backup") is None,
+                  str((m1, m2))[:180])
+        finally:
+            con.close()
+
+    # 2) 外部客户端手动回复：Sent 扫描入库 imap_sent；重复 0 新增；改主题后续回信仍挂回原客户
+    with tempfile.TemporaryDirectory(prefix="wb_msflow_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        act = Path(tmp) / "_activity.jsonl"
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            cid, did, email, contact, root, first_mid = prep_tronbots(con)
+            fake1 = FakeReplyIMAP(fake_sent_folder(email, contact, first_mid, manual_mid))
+            with patch.object(outreach_push, "imap_connect", lambda env: fake1):
+                s1 = wbchat.sync_manual_sent(con, {"MAIL_USER": "suzhi@robotreal.cn"}, days=30,
+                                             activity_path=act)
+            row = _row1(con, "SELECT * FROM customer_outbound_emails WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+                        (cid,))
+            check("M34 企邮 Sent 手动回复 → customer_outbound_emails(source=imap_sent) + 真实 message_id/sent_at/正文",
+                  s1.get("ok") is True and s1.get("new") == 1 and s1.get("deduped") == 1
+                  and s1.get("unmatched") == 1 and bool(row)
+                  and row["source"] == "imap_sent" and row["recipient_email"] == contact
+                  and row["message_id"] == manual_mid and row["in_reply_to"] == first_mid
+                  and row["sent_at"] == "2026-12-23 09:30:00" and row["archive_ok"] == 1
+                  and row["archived_sent"] == 1 and "specs and price" in (row["body"] or "")
+                  and row["draft_id"] == did,
+                  str({k: row.get(k) for k in ("id", "source", "recipient_email", "message_id", "sent_at")} if row else s1))
+            check("M34 手动回复同步全程 readonly=True + BODY.PEEK（无 STORE/EXPUNGE）",
+                  all(c[2] is True for c in fake1.calls if c[0] == "select")
+                  and all("BODY.PEEK" in c[3] for c in fake1.calls if c[0] == "uid" and c[1] == "fetch")
+                  and not any(c[0] == "uid" and c[1] in ("store", "expunge", "copy") for c in fake1.calls))
+            fake2 = FakeReplyIMAP(fake_sent_folder(email, contact, first_mid, manual_mid))
+            with patch.object(outreach_push, "imap_connect", lambda env: fake2):
+                s2 = wbchat.sync_manual_sent(con, {"MAIL_USER": "suzhi@robotreal.cn"}, days=30,
+                                             activity_path=act)
+            cnt = con.execute("SELECT COUNT(*) FROM customer_outbound_emails WHERE candidate_id=?", (cid,)).fetchone()[0]
+            check("M34 重复同步严格按 message_id 幂等：0 新增 / 0 重复行（原首封也被排除）",
+                  s2.get("ok") is True and s2.get("new") == 0 and s2.get("deduped") == 2 and cnt == 1,
+                  "new=%s deduped=%s cnt=%s" % (s2.get("new"), s2.get("deduped"), cnt))
+            hit_mid, _ = rs._find_sent_draft_by_mids(con, [manual_mid])
+            hit_from = rs._find_sent_draft_by_from(con, contact)
+            hit_info = rs._find_sent_draft_by_from(con, email)
+            check("M34 匹配池扩展：outbound(imap_sent).message_id 可反查；from_email 命中 reply_events 新联系人；草稿收件人仍命中",
+                  bool(hit_mid) and hit_mid.get("candidate_id") == cid and hit_mid.get("_via_chat_outbound") is True
+                  and bool(hit_from) and hit_from.get("candidate_id") == cid
+                  and hit_from.get("_from_source") == "reply_event_sender"
+                  and bool(hit_info) and hit_info.get("candidate_id") == cid,
+                  "mid=%s from=%s" % (hit_mid and hit_mid.get("candidate_id"), hit_from))
+            # outbound-only 新邮箱：仅靠 customer_outbound_emails.recipient_email 命中
+            out_only = "outbound-only@" + root
+            con.execute(
+                "INSERT INTO customer_outbound_emails (candidate_id, draft_id, recipient_email, subject, body, "
+                "message_id, in_reply_to, sent_at, archived_sent, archive_ok, archive_error, client_token, "
+                "created_at, source) VALUES (?,?,?,?,?,?,?,?,1,1,'',?,?, 'imap_sent')",
+                (cid, did, out_only, "manual outbound only", "body", "<outbound-only-99002@robotreal.cn>",
+                 "", "2026-12-23 11:00:00", "outbound_only_token", "2026-12-23 11:00:00"))
+            con.commit()
+            hit_out_only = rs._find_sent_draft_by_from(con, out_only)
+            check("M34 _find_sent_draft_by_from 扩展 customer_outbound_emails.recipient_email 匹配池",
+                  bool(hit_out_only) and hit_out_only.get("candidate_id") == cid
+                  and hit_out_only.get("_from_source") == "outbound_recipient",
+                  str(hit_out_only)[:160])
+
+            # 客户再回复该手动邮件且改主题（In-Reply-To 指向上面的 imap_sent 手动回复）→ 挂回原客户
+            fake_hist = FakeReplyIMAP(fake_inbox(email, contact, first_mid, manual_mid))
+            with patch.object(outreach_push, "imap_connect", lambda env: fake_hist), \
+                    patch.object(llm_client, "chat_json", llm_stub):
+                hist = rs.sync_replies_history(con, {"MAIL_USER": "suzhi@robotreal.cn"}, days=60,
+                                               candidate_id=cid, activity_path=act, db_path=dst)
+            new_ev = _row1(con, "SELECT * FROM reply_events WHERE uid='7' ORDER BY id DESC LIMIT 1")
+            check("M34 历史回溯：客户回手动邮件且改主题 → 仍 match in_reply_to_chat_reply 挂回原客户（v2.1 意图 positive）",
+                  hist.get("ok") is True and hist.get("new") == 1 and hist.get("deduped") == 1
+                  and bool(new_ev) and new_ev["candidate_id"] == cid and new_ev["draft_id"] == did
+                  and new_ev["match_method"] == "in_reply_to_chat_reply"
+                  and new_ev["subject"] == "Question about PWM servo options"
+                  and new_ev["intent_label"] == "positive" and new_ev["action_required"] == "urgent",
+                  str(new_ev)[:240] if new_ev else str(hist)[:240])
+        finally:
+            con.close()
+
+    # 3) 自动链：reply_sync.sync_replies 内部先 sync_manual_sent 再扫回信（手动 Message-ID 先入库可锚定）
+    with tempfile.TemporaryDirectory(prefix="wb_msauto_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        act = Path(tmp) / "_activity.jsonl"
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            cid, did, email, contact, root, first_mid = prep_tronbots(con)
+            folders = fake_sent_folder(email, contact, first_mid, manual_mid)
+            folders.update(fake_inbox(email, contact, first_mid, manual_mid))
+            fake = FakeReplyIMAP(folders)
+            with patch.object(outreach_push, "imap_connect", lambda env: fake), \
+                    patch.object(llm_client, "chat_json", llm_stub):
+                summ = rs.sync_replies(con, {"MAIL_USER": "suzhi@robotreal.cn"}, days=30,
+                                       activity_path=act, db_path=dst)
+            ms = summ.get("manual_sent") or {}
+            ev7 = _row1(con, "SELECT * FROM reply_events WHERE uid='7' ORDER BY id DESC LIMIT 1")
+            check("M34 自动链顺序：sync_replies 先入库手动回复（manual_sent.new=1）再扫回信，回信挂 in_reply_to_chat_reply",
+                  summ.get("ok") is True and ms.get("new") == 1 and summ.get("new") == 1
+                  and summ.get("deduped") == 1 and bool(ev7)
+                  and ev7["candidate_id"] == cid and ev7["match_method"] == "in_reply_to_chat_reply",
+                  "manual=%s new=%s ev=%s" % (ms.get("new"), summ.get("new"),
+                                               (ev7 or {}).get("match_method")))
+        finally:
+            con.close()
+
+    # 4) API 按钮端点：单客户回溯近 60 天（忽略 imap_cursors.last_uid），重复点击 0 新增；参数校验
+    with tempfile.TemporaryDirectory(prefix="wb_msapi_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "backups")
+            cid, did, email, contact, root, first_mid = prep_tronbots(con)
+            con.execute("INSERT INTO imap_cursors (folder, uidvalidity, last_uid, updated_at) "
+                        "VALUES ('INBOX','1',999,'2026-12-25 10:00:00') "
+                        "ON CONFLICT(folder) DO UPDATE SET last_uid=999")
+            con.commit()
+            con.close()
+            folders = fake_sent_folder(email, contact, first_mid, manual_mid)
+            folders.update(fake_inbox(email, contact, first_mid, manual_mid))
+            with patch.object(wbapp, "_chat_load_env",
+                              lambda: {"MAIL_USER": "suzhi@robotreal.cn", "MAIL_PASS": "test"}):
+                with patch.object(outreach_push, "sync_sent", lambda con_, env_, days=30: 0), \
+                        patch.object(outreach_push, "imap_connect", lambda env: FakeReplyIMAP(folders)), \
+                        patch.object(llm_client, "chat_json", llm_stub), TestClient(wbapp.app) as client:
+                    r1 = client.post("/api/feedback/customers/%d/sync-history" % cid, json={})
+                    d1 = r1.json() if r1.status_code == 200 else {}
+                    r2 = client.post("/api/feedback/customers/%d/sync-history" % cid, json={"days": 60})
+                    d2 = r2.json() if r2.status_code == 200 else {}
+                    bad = [client.post("/api/feedback/customers/%d/sync-history" % cid, json={"days": v}).status_code
+                           for v in (0, 999, "abc", True)]
+                    nf = client.post("/api/feedback/customers/999999/sync-history", json={})
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            ob = dict(con.execute("SELECT * FROM customer_outbound_emails WHERE source='imap_sent' ORDER BY id DESC LIMIT 1").fetchone())
+            ev7 = dict(con.execute("SELECT * FROM reply_events WHERE uid='7' ORDER BY id DESC LIMIT 1").fetchone())
+            cur_row = dict(con.execute("SELECT * FROM imap_cursors WHERE folder='INBOX'").fetchone())
+            n_ob = con.execute("SELECT COUNT(*) FROM customer_outbound_emails WHERE candidate_id=?", (cid,)).fetchone()[0]
+            n_ev7 = con.execute("SELECT COUNT(*) FROM reply_events WHERE uid='7' AND candidate_id=?", (cid,)).fetchone()[0]
+            con.close()
+            check("M34 端点 sync-history：默认近60天、忽略旧游标补齐手动回复+漏抓来信（200 / manual_added=1 / reply_added=1）",
+                  r1.status_code == 200 and d1.get("ok") is True and d1.get("days") == 60
+                  and d1.get("manual_added") == 1 and d1.get("reply_added") == 1
+                  and ob["candidate_id"] == cid and ob["message_id"] == manual_mid
+                  and ob["source"] == "imap_sent" and ev7["candidate_id"] == cid
+                  and ev7["match_method"] == "in_reply_to_chat_reply" and ev7["intent_label"] == "positive"
+                  and cur_row["last_uid"] == 999,
+                  str({k: d1.get(k) for k in ("manual_added", "reply_added", "days")}))
+            check("M34 端点重复点击幂等：第二次 manual_added=0 / reply_added=0，DB 各 1 行无重复",
+                  r2.status_code == 200 and d2.get("manual_added") == 0 and d2.get("reply_added") == 0
+                  and n_ob == 1 and n_ev7 == 1, str({k: d2.get(k) for k in ("manual_added", "reply_added")}))
+            check("M34 端点参数校验：days 非 1-365/非法/布尔 → 400，客户不存在 → 404",
+                  bad == [400, 400, 400, 400] and nf.status_code == 404, "%s / %s" % (bad, nf.status_code))
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("M34 前端：聊天抽屉「邮件往来(N)」旁有「🔄 同步历史邮件」按钮 + POST /sync-history + 刷新时间线",
+          'id="fb-sync-history"' in html and "🔄 同步历史邮件" in html
+          and "/sync-history" in html and "fbSyncHistory" in html
+          and "days: 60" in html and "await fbOpenChat(cid)" in html)
+    check("M34 前端：会话消息类型区分「企邮手动回复」",
+          "企邮手动回复" in (ROOT / "workbench" / "customer_chat.py").read_text(encoding="utf-8"))
+
+
 def test_reply_api_and_confirm():
     print("\n[M6] /api/replies 列表 / sync / confirm（feedback 入账 / 退信显式 mark_invalid / ignore）")
     with tempfile.TemporaryDirectory(prefix="wb_rapi_", ignore_cleanup_errors=True) as tmp:
@@ -3521,6 +3786,7 @@ def test_touch2_biz_days_and_eligibility():
             # 本组只测 5 工作日资格数学：清掉临时副本里的拦截源，避免生产数据演进导致计数漂移
             con.execute("DELETE FROM followup_drafts")
             con.execute("DELETE FROM reply_events")
+            con.execute("DELETE FROM customer_outbound_emails")
             con.execute("DELETE FROM unsubscribe_blacklist")
             con.execute("DELETE FROM feedback")
             con.execute("UPDATE candidates SET status='delivered' WHERE status IN ('rejected','parked_qdd')")
@@ -8344,6 +8610,7 @@ def main():
                test_reply_sync_migration, test_sync_sent_upgrade, test_reply_sync_scan_and_cursor,
                test_reply_sync_v2_intent_ticket_unsub,
                test_reply_v21_intent_precision,
+               test_manual_sent_sync_and_history,
                test_reply_api_and_confirm, test_reply_frontend_guards,
                test_reply_auto_scheduler, test_review_fixes_round2,
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,

@@ -498,12 +498,41 @@ def _find_reply_by_ticket_id(con, ticket_id):
 
 
 def _find_sent_draft_by_from(con, from_email):
+    """发件人邮箱命中客户：① 首封草稿收件人；② 历史 reply_events.from_email（新联系人，如 shannan@）；
+    ③ customer_outbound_emails.recipient_email（工作台人工回复/企邮手动回复的去向邮箱）。"""
     rows = _dict_rows(
         con,
         "SELECT id, candidate_id, recipient_email, subject FROM outreach_drafts "
         "WHERE LOWER(recipient_email)=LOWER(?) AND COALESCE(sent_message_id,'')<>'' "
         "ORDER BY COALESCE(card_date,'') DESC, id DESC LIMIT 1", (from_email,))
-    return rows[0] if rows else None
+    if rows:
+        return rows[0]
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "reply_events" in tables:
+        rows = _dict_rows(
+            con,
+            "SELECT COALESCE(r.draft_id, (SELECT d2.id FROM outreach_drafts d2 "
+            "WHERE d2.candidate_id=r.candidate_id ORDER BY COALESCE(d2.card_date,'') DESC, d2.id DESC LIMIT 1), 0) AS id, "
+            "r.candidate_id, r.from_email AS recipient_email, COALESCE(d.subject,'') AS subject, "
+            "'reply_event_sender' AS _from_source "
+            "FROM reply_events r LEFT JOIN outreach_drafts d ON d.id=r.draft_id "
+            "WHERE LOWER(COALESCE(r.from_email,''))=LOWER(?) AND r.candidate_id IS NOT NULL "
+            "ORDER BY r.id DESC LIMIT 1", (from_email,))
+        if rows:
+            return rows[0]
+    if "customer_outbound_emails" in tables:
+        rows = _dict_rows(
+            con,
+            "SELECT COALESCE(o.draft_id, (SELECT d2.id FROM outreach_drafts d2 "
+            "WHERE d2.candidate_id=o.candidate_id ORDER BY COALESCE(d2.card_date,'') DESC, d2.id DESC LIMIT 1), 0) AS id, "
+            "o.candidate_id, o.recipient_email, COALESCE(d.subject,'') AS subject, "
+            "'outbound_recipient' AS _from_source "
+            "FROM customer_outbound_emails o LEFT JOIN outreach_drafts d ON d.id=o.draft_id "
+            "WHERE LOWER(COALESCE(o.recipient_email,''))=LOWER(?) AND o.candidate_id IS NOT NULL "
+            "ORDER BY o.id DESC LIMIT 1", (from_email,))
+        if rows:
+            return rows[0]
+    return None
 
 
 def _find_sent_draft_by_domain_subject(con, from_email, subject):
@@ -817,8 +846,11 @@ def _company_of(con, cid):
     return rows[0]["company"] if rows else ""
 
 
-def _process_message(con, folder, uidvalidity, uid, M, llm_fn=None):
-    """处理单条邮件；命中候选 → INSERT OR IGNORE reply_events；返回 (inserted_id or None, info or None)。"""
+def _process_message(con, folder, uidvalidity, uid, M, llm_fn=None, only_candidate_id=None):
+    """处理单条邮件；命中候选 → INSERT OR IGNORE reply_events；返回 (inserted_id or None, info or None)。
+
+    only_candidate_id 供单客户历史回溯：命中其他客户的邮件直接跳过、不落库、不拉正文。
+    """
     raw_hdr = _fetch_headers(M, uid)
     if not raw_hdr:
         return None, None
@@ -836,6 +868,8 @@ def _process_message(con, folder, uidvalidity, uid, M, llm_fn=None):
                   or "delivery-status" in ctype)
     full_raw = _fetch_full(M, uid) if needs_full else None
     cls = _classify(con, msg, full_raw, from_email, subject)
+    if cls is not None and only_candidate_id is not None and cls[1] != int(only_candidate_id):
+        return None, None
     if cls is None and full_raw is None and _extract_ticket_id(subject, ""):
         # 仅带工单号的无引用回复：只对这类邮件多拉一次正文做 ticket_id 反查
         full_raw = _fetch_full(M, uid)
@@ -844,6 +878,8 @@ def _process_message(con, folder, uidvalidity, uid, M, llm_fn=None):
     if cls is None:
         return None, None
     event_type, cid, did, method, parent_reply_id = cls
+    if only_candidate_id is not None and cid != int(only_candidate_id):
+        return None, None
     if full_raw is None:
         full_raw = _fetch_full(M, uid)          # 只对命中候选的邮件拉正文（BODY.PEEK[]）
     body_text = _body_text(full_raw)
@@ -852,6 +888,8 @@ def _process_message(con, folder, uidvalidity, uid, M, llm_fn=None):
         cls2 = _classify(con, msg, full_raw, from_email, subject)
         if cls2 is not None:
             event_type, cid, did, method, parent_reply_id = cls2
+            if only_candidate_id is not None and cid != int(only_candidate_id):
+                return None, None
     fresh_body = _extract_fresh_body(body_text)
     ticket_id = (_extract_ticket_id(subject, fresh_body)
                  or _extract_ticket_id(subject, body_text))
@@ -937,12 +975,20 @@ def sync_replies(con, env, days=30, activity_path=None, db_path=None, llm_fn=Non
     global _ACTIVITY_PATH
     _ACTIVITY_PATH = activity_path
     summary = {"ok": True, "scanned": 0, "new": 0, "deduped": 0, "by_type": {}, "folders": {},
-               "new_items": [], "days": days}
+               "new_items": [], "days": days, "manual_sent": {}}
     try:
         from workbench.db import migrate_reply_sync
         migrate_reply_sync(con, db_path=(db_path or DB))
     except Exception as e:  # noqa: BLE001
         summary["migration_error"] = str(e)
+    # 每小时 :35 自动链顺序：sync_sent（调用方先跑）→ sync_manual_sent → sync_replies；
+    # 先把手动回复的 Message-ID 写入 customer_outbound_emails，紧接着的回信扫描即可锚定线程。
+    try:
+        from workbench import customer_chat as _cc_manual
+        summary["manual_sent"] = _cc_manual.sync_manual_sent(
+            con, env, days=days, activity_path=activity_path)
+    except Exception as e:  # noqa: BLE001
+        summary["manual_sent"] = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
     M = None
     try:
         M = outreach_push.imap_connect(env)
@@ -991,6 +1037,66 @@ def sync_replies(con, env, days=30, activity_path=None, db_path=None, llm_fn=Non
                 (name, uidv, last_uid, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
             con.commit()
             summary["folders"][name] = fstat
+    except Exception as e:  # noqa: BLE001
+        summary["ok"] = False
+        summary["error"] = "%s: %s" % (type(e).__name__, e)
+    finally:
+        if M is not None:
+            try:
+                M.logout()
+            except Exception:
+                pass
+        _ACTIVITY_PATH = None
+    return summary
+
+
+def sync_replies_history(con, env, days=60, candidate_id=None, activity_path=None,
+                         db_path=None, llm_fn=None):
+    """单客户历史回溯：只读扫描 INBOX / 垃圾箱近 days 天（不受 imap_cursors.last_uid 限制）。
+
+    仅写入 candidate_id 命中该客户的缺失来信（reply_events，幂等按 message_id 去重，
+    走 v2.1 规则 + DeepSeek 意向分级）；不更新 imap_cursors，不修改已有事件。
+    """
+    global _ACTIVITY_PATH
+    _ACTIVITY_PATH = activity_path
+    summary = {"ok": True, "scanned": 0, "new": 0, "deduped": 0, "by_type": {}, "folders": {},
+               "new_items": [], "days": int(days or 60), "candidate_id": candidate_id}
+    try:
+        from workbench.db import migrate_reply_sync
+        migrate_reply_sync(con, db_path=(db_path or DB))
+    except Exception as e:  # noqa: BLE001
+        summary["migration_error"] = str(e)
+    M = None
+    try:
+        M = outreach_push.imap_connect(env)
+        folders = [f for f in discover_folders(M) if f.get("kind") in ("inbox", "junk")]
+        since = outreach_push.imap_since_date(int(days or 60))
+        for f in folders:
+            name, kind = f["name"], f["kind"]
+            typ, _ = M.select('"' + name + '"', readonly=True)
+            if typ != "OK":
+                summary["folders"][name] = {"kind": kind, "error": "select failed：%s" % typ}
+                continue
+            uidv = _uidvalidity(M)
+            typ, data = M.uid("search", None, "SINCE", since)
+            uids = sorted(_uid_ints(data[0] if typ == "OK" and data and data[0] else b""))
+            fstat = {"kind": kind, "uidvalidity": uidv, "mode": "history_since", "fetched": 0, "new": 0}
+            for uid in uids:
+                fstat["fetched"] += 1
+                summary["scanned"] += 1
+                new_id, info = _process_message(con, name, uidv, uid, M, llm_fn=llm_fn,
+                                                only_candidate_id=candidate_id)
+                if info and info.get("deduped"):
+                    summary["deduped"] += 1
+                elif new_id is not None:
+                    fstat["new"] += 1
+                    summary["new"] += 1
+                    et = info["event_type"]
+                    summary["by_type"][et] = summary["by_type"].get(et, 0) + 1
+                    if len(summary["new_items"]) < 50:
+                        summary["new_items"].append(info)
+            summary["folders"][name] = fstat
+        con.commit()
     except Exception as e:  # noqa: BLE001
         summary["ok"] = False
         summary["error"] = "%s: %s" % (type(e).__name__, e)

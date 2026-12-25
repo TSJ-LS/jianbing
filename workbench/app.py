@@ -1906,18 +1906,22 @@ def _api_replies_sync_body():
         con.close()
     msgid_filled = msgid_after - msgid_before
     rsum = rsum if isinstance(rsum, dict) else {}
+    manual = rsum.get("manual_sent") if isinstance(rsum.get("manual_sent"), dict) else {}
     replies = {"new": int(rsum.get("new") or 0), "by_type": rsum.get("by_type") or {},
                "folders": rsum.get("folders") or {}, "scanned": int(rsum.get("scanned") or 0),
-               "deduped": int(rsum.get("deduped") or 0)}
+               "deduped": int(rsum.get("deduped") or 0),
+               "manual_sent_new": int(manual.get("new") or 0),
+               "manual_sent": manual}
     rec = wb_activity.log_activity(
         "reply", 0, "sync", company="", field="synced",
-        new_val="新回信/退信 %d 条（%s） · sent_message_id +%d" % (
-            replies["new"], ", ".join("%s=%d" % kv for kv in replies["by_type"].items()) or "无", msgid_filled),
+        new_val="新回信/退信 %d 条（%s） · 企邮手动回复 +%d · sent_message_id +%d" % (
+            replies["new"], ", ".join("%s=%d" % kv for kv in replies["by_type"].items()) or "无",
+            replies["manual_sent_new"], msgid_filled),
         path=ACTIVITY_FILE)
     return {"ok": True,
             "sent": {"count": len(newly), "synced": newly,
                      "sent_message_id_filled": msgid_filled, "sent_message_id_total": msgid_after},
-            "replies": replies, "output": output.getvalue(), "activity": rec,
+            "replies": replies, "manual_sent": manual, "output": output.getvalue(), "activity": rec,
             "schedule_note": SCHEDULE_NOTE}
 
 
@@ -2839,8 +2843,13 @@ def api_feedback_get(date_filter: str = Query("", alias="date"), q: str = Query(
 
 
 def _ensure_customer_chat(con):
-    """幂等确保客户对话表存在（缺表先 backup before-customer-chat）。"""
-    return migrate_customer_chat(con, db_path=DB, backup_dir=BACKUP_DIR)
+    """幂等确保客户对话表存在（缺表先 backup before-customer-chat；旧 outbound 表补 source 列）。"""
+    res = migrate_customer_chat(con, db_path=DB, backup_dir=BACKUP_DIR)
+    try:
+        customer_chat.ensure_outbound_source_schema(con, backup_dir=BACKUP_DIR)
+    except Exception:
+        pass
+    return res
 
 
 def _chat_load_env():
@@ -2866,6 +2875,82 @@ def api_feedback_conversation(candidate_id: int):
         raise HTTPException(e.status_code, detail=str(e))
     finally:
         con.close()
+
+
+def _api_feedback_sync_history_body(candidate_id: int, days: int):
+    """单客户历史回溯执行体：sync_sent → sync_manual_sent → 扫 INBOX/垃圾箱近 days 天（不受游标限制）。"""
+    con = get_conn(DB)
+    try:
+        _ensure_reply_sync(con)
+        _ensure_customer_chat(con)
+        cand = con.execute(
+            "SELECT id, COALESCE(NULLIF(company,''), name, '') AS company, verified_email, root_domain "
+            "FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+        if not cand:
+            raise HTTPException(404, detail="线索不存在：id=%s" % candidate_id)
+        env = _chat_load_env()
+        if not env:
+            raise HTTPException(400, detail="邮箱配置缺失（.env 需 MAIL_USER / MAIL_PASS / MAIL_IMAP_HOST）")
+        warnings = []
+        out_buf = io.StringIO()
+        sent_rc = None
+        try:
+            with contextlib.redirect_stdout(out_buf):
+                sent_rc = outreach_push.sync_sent(con, env, days=days)
+        except Exception as e:  # noqa: BLE001
+            warnings.append("sync_sent 失败：%s" % str(e)[:120])
+        manual = customer_chat.sync_manual_sent(
+            con, env, days=days, candidate_id=candidate_id, activity_path=ACTIVITY_FILE)
+        manual = manual if isinstance(manual, dict) else {}
+        if not manual.get("ok"):
+            raise HTTPException(502, detail="同步企邮已发送手动回复失败：%s" % (manual.get("error") or "unknown"))
+        hist = reply_sync_tool.sync_replies_history(
+            con, env, days=days, candidate_id=candidate_id, activity_path=ACTIVITY_FILE, db_path=DB)
+        hist = hist if isinstance(hist, dict) else {}
+        if not hist.get("ok"):
+            raise HTTPException(502, detail="回溯同步客户来信失败：%s" % (hist.get("error") or "unknown"))
+        warnings.extend([str(x) for x in (manual.get("warnings") or [])][:10])
+        company = cand["company"] or ""
+        manual_new = int(manual.get("new") or 0)
+        reply_new = int(hist.get("new") or 0)
+        rec = wb_activity.log_activity(
+            "reply", candidate_id, "sync_history", company=company, field="history",
+            old_val="", new_val="近 %d 天：企邮手动回复 +%d · 客户来信 +%d" % (days, manual_new, reply_new),
+            path=ACTIVITY_FILE)
+        return {"ok": True, "candidate_id": candidate_id, "company": company, "days": days,
+                "sent_sync": {"rc": sent_rc}, "manual_added": manual_new, "reply_added": reply_new,
+                "manual_sent": manual, "replies": hist, "warnings": warnings,
+                "activity": rec, "schedule_note": SCHEDULE_NOTE}
+    finally:
+        con.close()
+
+
+@app.post("/api/feedback/customers/{candidate_id}/sync-history")
+def api_feedback_sync_history(candidate_id: int, payload: dict = Body(default={})):
+    """单客户回溯同步全部往来：默认近 60 天，不受 imap_cursors.last_uid 限制。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    raw_days = payload.get("days", 60)
+    if isinstance(raw_days, bool):
+        raise HTTPException(400, detail="days 必须是 1–365 的整数")
+    try:
+        days = int(raw_days)
+    except (TypeError, ValueError):
+        raise HTTPException(400, detail="days 必须是 1–365 的整数")
+    if days < 1 or days > 365:
+        raise HTTPException(400, detail="days 必须是 1–365 的整数")
+    if not _REPLY_SYNC_MUTEX.acquire(blocking=False):
+        raise HTTPException(409, detail="已有回信同步在运行，请稍后重试")
+    try:
+        try:
+            with file_lock(OUT_DIR / ".reply_sync_cron.lock", timeout=1.0):
+                return _api_feedback_sync_history_body(candidate_id, days)
+        except TimeoutError:
+            raise HTTPException(409, detail="已有回信同步在运行（外部 cron 或另一工作进程），请稍后重试")
+    finally:
+        _REPLY_SYNC_MUTEX.release()
 
 
 @app.post("/api/feedback/customers/{candidate_id}/ai-reply")

@@ -98,6 +98,33 @@ def _table_exists(con, name):
     return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
+def ensure_outbound_source_schema(con, backup_dir=None):
+    """幂等补 customer_outbound_emails.source 列（旧表补列前先备份 before-outbound-source）。
+
+    source: 'workbench_chat'（工作台人工确认 SMTP 发出） / 'imap_sent'（企邮客户端/网页手动发出回溯）。
+    """
+    if not _table_exists(con, "customer_outbound_emails"):
+        return {"added": False, "backup": None}
+    cols = {r[1] for r in con.execute("PRAGMA table_info(customer_outbound_emails)")}
+    if "source" in cols:
+        return {"added": False, "backup": None}
+    backup_path = None
+    db_file = ""
+    try:
+        row = con.execute("PRAGMA database_list").fetchone()
+        db_file = str(row[2] or "") if row and len(row) > 2 else ""
+    except Exception:
+        db_file = ""
+    if db_file and db_file != ":memory:":
+        from workbench.db import backup_db
+        bdir = Path(backup_dir) if backup_dir else (Path(db_file).parent / "backups")
+        backup_path = backup_db("before-outbound-source", db_path=db_file, backup_dir=bdir)
+    con.execute("ALTER TABLE customer_outbound_emails ADD COLUMN source TEXT DEFAULT 'workbench_chat'")
+    con.execute("UPDATE customer_outbound_emails SET source='workbench_chat' WHERE COALESCE(source,'')=''")
+    con.commit()
+    return {"added": True, "backup": str(backup_path) if backup_path else None}
+
+
 def _valid_email(value):
     s = str(value or "").strip().lower()
     return s if _EMAIL_RE.match(s) else ""
@@ -227,6 +254,288 @@ def _fetch_imap_bodies(events, env):
     return bodies, errors
 
 
+MANUAL_SENT_HEADER_FIELDS = "FROM TO CC DATE SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES"
+
+
+def _mid_with_angles(value):
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    return s if (s.startswith("<") and s.endswith(">")) else "<" + s.strip("<>") + ">"
+
+
+def _mid_tokens(value):
+    s = str(value or "")
+    out = re.findall(r"<[^<>\s]+>", s)
+    if not out:
+        out = [x for x in s.split() if "@" in x]
+    return out
+
+
+def _manual_known_maps(con, candidate_id=None):
+    """构建已交付/已发客户（或指定单客户）的已知邮箱映射、既有 Message-ID 映射与全局已入库 Message-ID。"""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    cand_cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    if candidate_id is not None:
+        cwhere = "c.id=?"
+        cargs = (int(candidate_id),)
+    else:
+        cwhere = ("(COALESCE(c.delivered_on,'')<>'' OR COALESCE(c.sent_on,'')<>'' "
+                  "OR LOWER(COALESCE(c.status,'')) IN ('delivered','sent'))")
+        cargs = ()
+    sel = ["c.id", "COALESCE(c.verified_email,'') AS verified_email", "COALESCE(c.emails,'') AS emails",
+           "COALESCE(c.hunter_email,'') AS hunter_email", "COALESCE(c.company,'') AS company",
+           "COALESCE(c.name,'') AS name", "COALESCE(c.root_domain,'') AS root_domain",
+           "COALESCE(c.domain,'') AS domain"]
+    if "hunter_email2" in cand_cols:
+        sel.append("COALESCE(c.hunter_email2,'') AS hunter_email2")
+    cands = _dict_rows(con.execute("SELECT " + ", ".join(sel) + " FROM candidates c WHERE " + cwhere +
+                                   " ORDER BY c.id", cargs))
+    email_to_cid, msg_to_cid, companies = {}, {}, {}
+    target_domain = ""
+    if candidate_id is not None and cands:
+        c0 = cands[0]
+        target_domain = (c0.get("root_domain") or c0.get("domain") or "").strip().lower()
+        if target_domain.startswith("www."):
+            target_domain = target_domain[4:]
+
+    def add_email(val, cid):
+        for x in _split_emails(val):
+            e = _valid_email(x)
+            if not e:
+                continue
+            if e in email_to_cid:
+                if email_to_cid[e] != cid:
+                    email_to_cid[e] = None
+            else:
+                email_to_cid[e] = cid
+
+    def add_mid(val, cid):
+        key = reply_sync._norm_mid(val)
+        if not key:
+            return
+        if key in msg_to_cid:
+            if msg_to_cid[key] != cid:
+                msg_to_cid[key] = None
+        else:
+            msg_to_cid[key] = cid
+
+    for c in cands:
+        cid = int(c["id"])
+        companies[cid] = c.get("company") or c.get("name") or ""
+        add_email(c.get("verified_email"), cid)
+        add_email(c.get("emails"), cid)
+        add_email(c.get("hunter_email"), cid)
+        add_email(c.get("hunter_email2"), cid)
+    if "outreach_drafts" in tables:
+        for r in _dict_rows(con.execute(
+                "SELECT d.candidate_id, d.recipient_email, d.sent_message_id "
+                "FROM outreach_drafts d JOIN candidates c ON c.id=d.candidate_id WHERE " + cwhere, cargs)):
+            cid = int(r["candidate_id"])
+            add_email(r.get("recipient_email"), cid)
+            add_mid(r.get("sent_message_id"), cid)
+    if "followup_drafts" in tables:
+        for r in _dict_rows(con.execute(
+                "SELECT f.candidate_id, f.recipient_email, f.sent_message_id "
+                "FROM followup_drafts f JOIN candidates c ON c.id=f.candidate_id WHERE " + cwhere, cargs)):
+            cid = int(r["candidate_id"])
+            add_email(r.get("recipient_email"), cid)
+            add_mid(r.get("sent_message_id"), cid)
+    if "reply_events" in tables:
+        for r in _dict_rows(con.execute(
+                "SELECT r.candidate_id, r.from_email, r.message_id "
+                "FROM reply_events r JOIN candidates c ON c.id=r.candidate_id WHERE " + cwhere, cargs)):
+            cid = int(r["candidate_id"])
+            add_email(r.get("from_email"), cid)
+            add_mid(r.get("message_id"), cid)
+    if "customer_outbound_emails" in tables:
+        for r in _dict_rows(con.execute(
+                "SELECT o.candidate_id, o.recipient_email, o.message_id "
+                "FROM customer_outbound_emails o JOIN candidates c ON c.id=o.candidate_id WHERE " + cwhere, cargs)):
+            cid = int(r["candidate_id"])
+            add_email(r.get("recipient_email"), cid)
+            add_mid(r.get("message_id"), cid)
+
+    known_mids = set()
+    if "outreach_drafts" in tables:
+        for r in con.execute("SELECT sent_message_id FROM outreach_drafts WHERE COALESCE(sent_message_id,'')<>''"):
+            k = reply_sync._norm_mid(r[0])
+            if k:
+                known_mids.add(k)
+    if "followup_drafts" in tables:
+        for r in con.execute("SELECT sent_message_id FROM followup_drafts WHERE COALESCE(sent_message_id,'')<>''"):
+            k = reply_sync._norm_mid(r[0])
+            if k:
+                known_mids.add(k)
+    if "customer_outbound_emails" in tables:
+        for r in con.execute("SELECT message_id FROM customer_outbound_emails WHERE COALESCE(message_id,'')<>''"):
+            k = reply_sync._norm_mid(r[0])
+            if k:
+                known_mids.add(k)
+
+    latest_draft = {}
+    for r in con.execute("SELECT candidate_id, MAX(id) AS id FROM outreach_drafts GROUP BY candidate_id"):
+        latest_draft[int(r[0])] = r[1]
+    return email_to_cid, msg_to_cid, known_mids, latest_draft, target_domain, companies
+
+
+def _manual_match_cid(addrs, email_to_cid, cid_filter=None, target_domain=""):
+    for a in addrs:
+        e = _valid_email(a)
+        if not e:
+            continue
+        hit = email_to_cid.get(e)
+        if hit:
+            return int(hit)
+        if cid_filter is not None and target_domain:
+            dom = e.rsplit("@", 1)[-1]
+            if dom == target_domain or dom.endswith("." + target_domain):
+                return int(cid_filter)
+    return None
+
+
+def sync_manual_sent(con, env, days=30, candidate_id=None, activity_path=None):
+    """扫 \Sent（readonly=True + BODY.PEEK[]）识别企邮客户端/网页手动发出的客户回复 → customer_outbound_emails。
+
+    - 按 message_id 严格幂等：排除已在 outreach_drafts.sent_message_id / followup_drafts.sent_message_id /
+      customer_outbound_emails.message_id 中的邮件（重复同步 0 新增）；
+    - 收件人 To/Cc 命中已交付/已发客户的任一已知邮箱（指定 candidate_id 时还按该客户 root_domain 兜底），
+      或 In-Reply-To / References 命中该客户既有任意邮件 Message-ID → 入库 source='imap_sent'；
+    - 全程只读扫描，不修改邮箱状态；审计只记收件人/主题摘要，绝不写正文与密钥。
+    """
+    summary = {"ok": True, "source": "imap_sent", "days": int(days or 30), "scanned": 0,
+               "new": 0, "deduped": 0, "unmatched": 0, "skipped_no_mid": 0,
+               "skipped_no_body": 0, "items": [], "by_candidate": {}, "warnings": []}
+    cid_filter = None
+    if candidate_id is not None:
+        try:
+            cid_filter = int(candidate_id)
+        except (TypeError, ValueError):
+            summary.update(ok=False, error="candidate_id 必须是整数")
+            return summary
+    if not _table_exists(con, "customer_outbound_emails"):
+        summary.update(ok=False, error="customer_outbound_emails 表不存在，请先执行迁移")
+        return summary
+    ensure_outbound_source_schema(con)
+    email_to_cid, msg_to_cid, known_mids, latest_draft, target_domain, companies = \
+        _manual_known_maps(con, cid_filter)
+    _days = max(1, int(days or 30))
+    M = None
+    try:
+        M = outreach_push.imap_connect(env)
+        sent_folder = outreach_push.find_folder(M, "\\Sent", ("sent",))
+        if not sent_folder:
+            summary.update(ok=False, error="找不到已发送文件夹（\\Sent）")
+            return summary
+        typ, _ = M.select('"' + sent_folder.replace('"', '\\"') + '"', readonly=True)
+        if typ != "OK":
+            summary.update(ok=False, error="选择已发送文件夹失败：%s" % typ)
+            return summary
+        since = outreach_push.imap_since_date(_days)
+        typ, data = M.uid("search", None, "SINCE", since)
+        if typ != "OK":
+            summary.update(ok=False, error="搜索已发送邮件失败：%s" % typ)
+            return summary
+        uids = sorted(reply_sync._uid_ints(data[0] if data and data[0] else b""))
+        for uid in uids:
+            summary["scanned"] += 1
+            raw_hdr = reply_sync._fetch_raw(
+                M, uid, "(BODY.PEEK[HEADER.FIELDS (%s)])" % MANUAL_SENT_HEADER_FIELDS)
+            if not raw_hdr:
+                continue
+            try:
+                msg = _email.message_from_bytes(raw_hdr)
+            except Exception:
+                continue
+            mid = _mid_with_angles(reply_sync._hdr(msg, "Message-ID"))
+            if not mid:
+                summary["skipped_no_mid"] += 1
+                continue
+            mid_key = reply_sync._norm_mid(mid)
+            if mid_key in known_mids:
+                summary["deduped"] += 1
+                continue
+            hdr_to = reply_sync._hdr(msg, "To")
+            hdr_cc = reply_sync._hdr(msg, "Cc")
+            addrs = [a for _, a in getaddresses([hdr_to, hdr_cc]) if a]
+            cid = _manual_match_cid(addrs, email_to_cid, cid_filter, target_domain)
+            if cid is None:
+                refs = _mid_tokens(reply_sync._hdr(msg, "In-Reply-To") + " " +
+                                   reply_sync._hdr(msg, "References"))
+                for ref in refs:
+                    hit = msg_to_cid.get(reply_sync._norm_mid(ref))
+                    if hit:
+                        cid = int(hit)
+                        break
+            if cid is None:
+                summary["unmatched"] += 1
+                continue
+            raw_full = reply_sync._fetch_full(M, uid)
+            if raw_full is None:
+                summary["skipped_no_body"] += 1
+                if len(summary["warnings"]) < 10:
+                    summary["warnings"].append("拉取已发送正文失败：UID %s" % uid)
+                continue
+            body = reply_sync._body_text(raw_full)[:MAX_BODY]
+            to_first = [a for _, a in getaddresses([hdr_to]) if _valid_email(a)]
+            cc_first = [a for _, a in getaddresses([hdr_cc]) if _valid_email(a)]
+            recipient = (to_first or cc_first or [""])[0].strip().lower()
+            if not recipient:
+                summary["unmatched"] += 1
+                continue
+            sent_day, sent_dt = reply_sync._parse_mail_date_local(reply_sync._hdr(msg, "Date"))
+            sent_at = sent_dt or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            subject = reply_sync._hdr(msg, "Subject")[:MAX_SUBJECT]
+            in_reply_to = _mid_with_angles(reply_sync._hdr(msg, "In-Reply-To"))
+            token = "imap_sent:" + mid_key
+            try:
+                cur = con.execute(
+                    "INSERT OR IGNORE INTO customer_outbound_emails "
+                    "(candidate_id, draft_id, recipient_email, subject, body, message_id, in_reply_to, "
+                    "sent_at, archived_sent, archive_ok, archive_error, client_token, created_at, source) "
+                    "VALUES (?,?,?,?,?,?,?,?,1,1,'',?,?, 'imap_sent')",
+                    (cid, latest_draft.get(int(cid)), recipient, subject, body, mid, in_reply_to,
+                     sent_at, token, sent_at))
+                con.commit()
+            except Exception as e:  # noqa: BLE001
+                if con.in_transaction:
+                    con.rollback()
+                if len(summary["warnings"]) < 10:
+                    summary["warnings"].append("保存手动回复失败 UID %s：%s" % (uid, str(e)[:80]))
+                continue
+            if cur.rowcount == 0:
+                summary["deduped"] += 1
+                known_mids.add(mid_key)
+                continue
+            row_id = cur.lastrowid
+            known_mids.add(mid_key)
+            summary["new"] += 1
+            item = {"id": row_id, "candidate_id": cid, "company": companies.get(int(cid), ""),
+                    "recipient_email": recipient, "subject": subject, "sent_at": sent_at,
+                    "message_id": mid, "source": "imap_sent", "body_chars": len(body)}
+            summary["items"].append(item)
+            bc = summary["by_candidate"].setdefault(str(cid), {"company": companies.get(int(cid), ""),
+                                                               "new": 0, "ids": []})
+            bc["new"] += 1
+            bc["ids"].append(row_id)
+            try:
+                from workbench.activity import log_activity
+                log_activity("reply", cid, "manual_sent_imported", company=companies.get(int(cid), ""),
+                             field="outbound", old_val="",
+                             new_val="%s | %s" % (recipient, subject[:50]), path=activity_path)
+            except Exception:
+                pass
+    except Exception as e:  # noqa: BLE001
+        summary.update(ok=False, error="%s: %s" % (type(e).__name__, e))
+    finally:
+        if M is not None:
+            try:
+                M.logout()
+            except Exception:
+                pass
+    return summary
+
+
 def load_conversation(con, candidate_id, env=None, fetch_bodies=None, mailbox_from=""):
     """组装客户对话 + 背调。fetch_bodies 可注入：callable(events) -> (dict|None, errors|None)。"""
     try:
@@ -236,6 +545,10 @@ def load_conversation(con, candidate_id, env=None, fetch_bodies=None, mailbox_fr
     cand = _row_dict(con, "SELECT * FROM candidates WHERE id=?", (cid,))
     if not cand:
         raise ChatNotFound("线索不存在：id=%s" % cid)
+    try:
+        ensure_outbound_source_schema(con)
+    except Exception:
+        pass
     drafts = _dict_rows(con.execute(
         "SELECT id, recipient_email, subject, body, card_date, sent_at, sent_message_id, "
         "hook_type, sku_price_tag, route_persona, angle, status, created_at "
@@ -315,9 +628,12 @@ def load_conversation(con, candidate_id, env=None, fetch_bodies=None, mailbox_fr
         rid = int(r["id"])
         body = cached.get(rid) or r.get("snippet") or ""
         intent = r.get("intent_label") or ""
+        et_lbl = r.get("event_type") or ""
+        kind_zh = REPLY_KIND_ZH.get(et_lbl, et_lbl or "客户来信")
+        if et_lbl == "referral" and intent and intent != "referral":
+            kind_zh = "客户回信"      # 旧扫描把「换邮箱本人回复」机械标 referral；意图非转介时按客户回信显示
         emails.append({
-            "id": "reply:%s" % rid, "direction": "in",
-            "kind": REPLY_KIND_ZH.get(r.get("event_type") or "", r.get("event_type") or "客户来信"),
+            "id": "reply:%s" % rid, "direction": "in", "kind": kind_zh,
             "at": r.get("received_at") or r.get("created_at") or "",
             "sort_at": _sort_time(r.get("received_at") or r.get("created_at")),
             "subject": r.get("subject") or "", "body": body,
@@ -333,14 +649,17 @@ def load_conversation(con, candidate_id, env=None, fetch_bodies=None, mailbox_fr
         })
     for o in outbound:
         arch_ok = bool(o.get("archive_ok")) if "archive_ok" in o else bool(o.get("archived_sent"))
+        src = str(o.get("source") or "workbench_chat")
+        is_manual = src == "imap_sent"
         emails.append({
-            "id": "outbound:%s" % o["id"], "direction": "out", "kind": "工作台回复",
+            "id": "outbound:%s" % o["id"], "direction": "out",
+            "kind": "企邮手动回复" if is_manual else "工作台回复",
             "at": o.get("sent_at") or "", "sort_at": _sort_time(o.get("sent_at")),
             "subject": o.get("subject") or "", "body": o.get("body") or "",
             "from": mailbox_from or "Suzhi Ou", "to": o.get("recipient_email") or "",
-            "status": "已发送" if arch_ok else "已发送（归档失败）",
+            "status": "已发送" if (arch_ok or is_manual) else "已发送（归档失败）",
             "meta": {"outbound_id": o["id"], "message_id": o.get("message_id") or "",
-                     "in_reply_to": o.get("in_reply_to") or "",
+                     "in_reply_to": o.get("in_reply_to") or "", "source": src,
                      "archived_sent": bool(o.get("archived_sent")),
                      "archive_ok": arch_ok,
                      "archive_error": o.get("archive_error") or ""},
@@ -592,6 +911,7 @@ def send_chat_email(con, candidate_id, payload, env, smtp_send=None, archive_sen
     cand = _row_dict(con, "SELECT * FROM candidates WHERE id=?", (cid,))
     if not cand:
         raise ChatNotFound("线索不存在：id=%s" % cid)
+    ensure_outbound_source_schema(con)
     to = _valid_email(payload.get("to") or payload.get("recipient"))
     if not to:
         raise ChatError("收件人邮箱格式不正确")
@@ -670,8 +990,8 @@ def send_chat_email(con, candidate_id, payload, env, smtp_send=None, archive_sen
             raise RuntimeError("customer_outbound_emails 表不存在，请先执行迁移")
         cur = con.execute(
             "INSERT INTO customer_outbound_emails (candidate_id, draft_id, recipient_email, subject, body, "
-            "message_id, in_reply_to, sent_at, archived_sent, archive_ok, archive_error, client_token, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "message_id, in_reply_to, sent_at, archived_sent, archive_ok, archive_error, client_token, created_at, source) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'workbench_chat')",
             (cid, drafts[0]["id"] if drafts else None, to, subject, body, mid, in_reply_to,
              sent_at, 1 if archived else 0, 1 if archived else 0, archive_error or "", token, sent_at))
         row_id = cur.lastrowid
