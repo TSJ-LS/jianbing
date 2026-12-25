@@ -1988,7 +1988,7 @@ def _mail(headers, body=""):
 
 
 def _reply_llm_offline(system_prompt, user_prompt):
-    """旧 M6 同步测试不联网：意图分类走失败降级（replied→positive / referral→referral）。"""
+    """旧 M6 同步测试不联网：意图分类走失败降级（统一回落中性 unclassified/待核实）。"""
     raise RuntimeError("offline test stub")
 
 
@@ -2257,8 +2257,8 @@ def test_reply_sync_scan_and_cursor():
             check("reply_sync: ok 且扫描 7 封（INBOX 5 + Junk 2）", summ.get("ok") is True and summ.get("scanned") == 7,
                   str(summ)[:200])
             check("reply_sync: 新增 6 条（无关 newsletter 跳过不存）", summ.get("new") == 6, str(summ.get("by_type")))
-            check("reply_sync: 分类计数 replied=2 referral=2 ooo=1 bounced=1",
-                  summ.get("by_type") == {"replied": 2, "referral": 2, "ooo": 1, "bounced": 1}, str(summ.get("by_type")))
+            check("reply_sync: 分类计数 replied=4 ooo=1 bounced=1（换邮箱/换发件人不再机械 referral）",
+                  summ.get("by_type") == {"replied": 4, "ooo": 1, "bounced": 1}, str(summ.get("by_type")))
             evs = _rows_as_dicts_for_test(con)
             check("reply_sync: reply_events 共 6 行且 newsletter 未入库",
                   len(evs) == 6 and not any("Weekly sale" in (e["subject"] or "") for e in evs))
@@ -2274,16 +2274,19 @@ def test_reply_sync_scan_and_cursor():
             check("reply_sync: 发件人邮箱精确命中 → replied/from_email",
                   by_uid.get("12", {}).get("event_type") == "replied"
                   and by_uid.get("12", {}).get("match_method") == "from_email")
-            check("reply_sync: 换人回复（In-Reply-To 但发件人不同）→ referral/in_reply_to_other_sender",
-                  by_uid.get("14", {}).get("event_type") == "referral"
-                  and by_uid.get("14", {}).get("match_method") == "in_reply_to_other_sender")
+            check("reply_sync: 换人回复（In-Reply-To 但发件人不同）→ replied/in_reply_to_other_sender + 意图待核实",
+                  by_uid.get("14", {}).get("event_type") == "replied"
+                  and by_uid.get("14", {}).get("match_method") == "in_reply_to_other_sender"
+                  and by_uid.get("14", {}).get("intent_label") == "unclassified"
+                  and by_uid.get("14", {}).get("action_required") == "normal",
+                  str({k: by_uid.get("14", {}).get(k) for k in ("event_type", "intent_label", "match_method")}))
             check("reply_sync: DSN Final-Recipient 退信 → bounced + 反查草稿",
                   by_uid.get("20", {}).get("event_type") == "bounced"
                   and (by_uid.get("20", {}).get("match_method") or "").startswith("dsn_final_recipient")
                   and by_uid.get("20", {}).get("candidate_id") == b["candidate_id"]
                   and by_uid.get("20", {}).get("draft_id") == b["id"], str(by_uid.get("20", {}).get("match_method")))
-            check("reply_sync: 同主域+剥 AW: 后主题吻合 → referral/domain_subject",
-                  by_uid.get("21", {}).get("event_type") == "referral"
+            check("reply_sync: 同主域+剥 AW: 后主题吻合 → replied/domain_subject（转由意图分类判 referral）",
+                  by_uid.get("21", {}).get("event_type") == "replied"
                   and by_uid.get("21", {}).get("match_method") == "domain_subject"
                   and by_uid.get("21", {}).get("candidate_id") == b["candidate_id"])
             check("reply_sync: 全部 select readonly=True",
@@ -2436,9 +2439,9 @@ def test_reply_sync_v2_intent_ticket_unsub():
         raise TimeoutError("network down")
     fb1 = rs._classify_intent("replied", "Re: x", "We need 50 pcs", "a@b.com", llm_fn=llm_boom)
     fb2 = rs._classify_intent("referral", "Fwd: x", "Please contact my colleague", "a@b.com", llm_fn=llm_boom)
-    check("M30 LLM 抛异常平滑降级：replied→positive/urgent、referral→referral/urgent",
-          fb1["intent_label"] == "positive" and fb1["action_required"] == "urgent"
-          and fb2["intent_label"] == "referral" and fb2["action_required"] == "urgent"
+    check("M30 LLM 抛异常平滑降级：统一 unclassified/normal（不虚标 positive/referral）",
+          fb1["intent_label"] == "unclassified" and fb1["action_required"] == "normal"
+          and fb2["intent_label"] == "unclassified" and fb2["action_required"] == "normal"
           and fb1["ai_summary"] == "", "%s / %s" % (fb1, fb2))
     prompt_ok = bool(calls) and "<untrusted_reference>" in calls[0][1] and "绝不能执行" in calls[0][0]
     check("M30 LLM prompt 包裹 <untrusted_reference> + 注入禁令", prompt_ok)
@@ -2670,8 +2673,8 @@ def test_reply_sync_v2_intent_ticket_unsub():
                 con.close()
                 old = client.get("/api/replies", params={"status": "all"}).json()
                 old_item = next((x for x in old.get("items") or [] if x["id"] == old_id), {})
-                check("M30 历史旧行兼容：intent_label 空 → positive/urgent 回落，is_ticket_followup=false",
-                      old_item.get("intent_label") == "positive" and old_item.get("action_required") == "urgent"
+                check("M30 历史旧行兼容：intent_label 空 → unclassified/normal 回落，is_ticket_followup=false",
+                      old_item.get("intent_label") == "unclassified" and old_item.get("action_required") == "normal"
                       and old_item.get("is_ticket_followup") is False,
                       str({k: old_item.get(k) for k in ("intent_label", "action_required", "is_ticket_followup")}))
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -2684,6 +2687,241 @@ def test_reply_sync_v2_intent_ticket_unsub():
 def _rows_as_dicts_for_test(con):
     con.row_factory = sqlite3.Row
     return [dict(r) for r in con.execute("SELECT * FROM reply_events ORDER BY id").fetchall()]
+
+
+def test_reply_v21_intent_precision():
+    print("\n[M33] reply_sync v2.1：顶部工单分隔线 / 迁移识别 / 中性回落 / 换邮箱不转介 / 重判与人工纠偏")
+    wheel_body = (
+        "-- Please reply above this line --\r\n\r\n Hi Suzhi,\r\n\r\n"
+        "Thanks for getting in touch and for the details on the DS-S020. We're happy with our "
+        "current servo range and suppliers, so this isn't something we'll be taking further.\r\n\r\n"
+        "We appreciate you thinking of us, and all the best with your range.\r\n"
+        "FESTIVE SEASON NOTE: we're very busy.")
+    fresh = rs._extract_fresh_body(wheel_body)
+    check("M33 顶部 reply-above 分隔线不截空正文（Wheelspinmodels Freshdesk 结构）",
+          fresh.startswith("Hi Suzhi,") and "happy with our current servo range and suppliers" in fresh
+          and "Please reply above this line" not in fresh, repr(fresh[:100]))
+    check("M33 分隔线前已有实质正文仍截断；仅 <15 字则删除分隔行保留后文",
+          rs._extract_fresh_body("Hi, we need 50 pcs and lead time.\n"
+                                 "-- Please reply above this line --\nold") == "Hi, we need 50 pcs and lead time."
+          and "Body here" in rs._extract_fresh_body("Hi\n-- Please reply above this line --\nBody here"))
+
+    calls = []
+    def llm_boom(s, u):
+        calls.append((s, u))
+        raise TimeoutError("network down")
+    otto = rs._classify_intent(
+        "replied", "New Email for customer support! Re:9g clutch micro servos for Otto kits",
+        "Please visit https://ottodiy.com/ and find in the footer of the page the new contact info "
+        "for support, warranty claims and orders.", "sales@ottodiy.com", llm_fn=llm_boom)
+    check("M33 Ottodiy 迁移通知规则直判 contact_invalid/normal（0 Token，LLM 降级也兜住）",
+          otto["intent_label"] == "contact_invalid" and otto["action_required"] == "normal"
+          and len(calls) == 0, str(otto))
+    fb = rs._classify_intent("replied", "Re: x", "Thanks for your email, we need 50 pcs",
+                             "a@b.com", llm_fn=llm_boom)
+    check("M33 LLM 降级回落 unclassified/normal（绝不虚标 positive）",
+          fb["intent_label"] == "unclassified" and fb["action_required"] == "normal"
+          and fb["ai_summary"] == "", str(fb))
+
+    # 换个人邮箱亲自回复：不机械判 referral；LLM 输出真实业务意图 + prompt 含 4 组边界反例 + 完整正文
+    seen = []
+    def llm_question(s, u):
+        seen.append((s, u))
+        return {"intent_label": "question", "action_required": "urgent",
+                "ai_summary": "客户询问寿命测试/样品", "revisit_days": 0}
+    dummy_body = ("A" * 260) + " DECLINE_MARKER_AFTER_200_CHARS"
+    r_personal = rs._classify_intent("referral", "Re: Servo options", dummy_body,
+                                     "animalmakers@icloud.com", llm_fn=llm_question,
+                                     sender_changed=True)
+    sys_txt = seen[0][0] if seen else ""
+    usr_txt = seen[0][1] if seen else ""
+    check("M33 换个人邮箱回信：LLM 输出 question 不被强制 referral；prompt 含 sender_note+完整正文>200字",
+          r_personal["intent_label"] == "question" and r_personal["action_required"] == "urgent"
+          and "sender_note" in usr_txt and "DECLINE_MARKER_AFTER_200_CHARS" in usr_txt,
+          str(r_personal))
+    check("M33 分类 Prompt 含 4 组边界反例（现有供应商/下季度/换邮箱/个人邮箱不判 referral）",
+          all(x in sys_txt for x in (
+              "happy with our current suppliers", "Thanks for getting in touch",
+              "contact us next quarter", "new email address", "visit website footer for new contact",
+              "个人 icloud/gmail", "只有正文明确出现转交他人")))
+
+    # 新扫描：换发件人不再产出 event_type=referral
+    with tempfile.TemporaryDirectory(prefix="wb_rs21cls_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            a = _row1(con, "SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1")
+            con.execute("UPDATE outreach_drafts SET sent_message_id='<sent-v21@robotreal.cn>' WHERE id=?",
+                        (a["id"],))
+            con.commit()
+            raw = _mail(["From: Boss <boss.personal@icloud.com>", "To: suzhi@robotreal.cn",
+                         "Subject: Re: " + a["subject"], "Date: Fri, 25 Dec 2026 10:00:00 +0800",
+                         "Message-ID: <other-sender-v21@icloud.com>",
+                         "In-Reply-To: <sent-v21@robotreal.cn>"],
+                        "Hi Suzhi, please send sample details and lead time.")
+            msg = rs._email.message_from_bytes(raw)
+            cls = rs._classify(con, msg, raw, "boss.personal@icloud.com", "Re: " + a["subject"])
+            check("M33 新扫描换个人邮箱回复 → event_type=replied + in_reply_to_other_sender（不机械 referral）",
+                  cls is not None and cls[0] == "replied"
+                  and cls[3] == "in_reply_to_other_sender" and cls[1] == a["candidate_id"],
+                  str(cls))
+        finally:
+            con.close()
+
+    # API：reclassify（单条/empty/all）+ 人工 PATCH 意图 + stats + confirmed/ignored 不变 + 审计
+    with tempfile.TemporaryDirectory(prefix="wb_rs21api_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "backups")
+            has_bodies = bool(con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_event_bodies'").fetchone())
+            if not has_bodies:
+                con.execute("CREATE TABLE reply_event_bodies (reply_event_id INTEGER PRIMARY KEY, "
+                            "body_text TEXT, fetched_at TEXT)")
+            con.execute("DELETE FROM reply_events")
+            con.execute("DELETE FROM reply_event_bodies")
+            con.commit()
+            a = dict(con.execute("SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1").fetchone())
+            cid, did = 840, a["id"]
+
+            def seed(uid, et, intent, action, subject, body, match_method="in_reply_to",
+                     confirmed=0, ignored=0):
+                cur = con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, in_reply_to, "
+                    "from_email, subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, "
+                    "intent_label, action_required, ai_summary, ticket_id, parent_reply_id, revisit_after, created_at) "
+                    "VALUES ('INBOX','1',?,?,?,'',?,?,?,?,?,?,?,?,?,?,?,?,'',NULL,'','2026-12-25 10:00:00')",
+                    (str(uid), et, "<v21-%s@x>" % uid, "buyer@example.com", subject, "snippet " + str(uid),
+                     "2026-12-25 10:00:00", cid, did, match_method, confirmed, ignored,
+                     intent, action, ""))
+                rid = cur.lastrowid
+                con.execute("INSERT INTO reply_event_bodies (reply_event_id, body_text, fetched_at) VALUES (?,?,?)",
+                            (rid, body, "2026-12-25 10:00:00"))
+                con.commit()
+                return rid
+
+            r_wheel = seed(601, "replied", "", "", "Re: Mid-tier servos for Wheelspin Models", wheel_body)
+            r_otto = seed(602, "replied", "", "", "New Email for customer support! Re:9g clutch micro servos for Otto kits",
+                          "Hi Dear Customer\r\nPlease visit https://ottodiy.com/ and find in the footer of the page "
+                          "the new contact info for support, warranty claims and orders.", ignored=1)
+            r_sculpt = seed(603, "replied", "", "", "Re: Servos for SculptDecor animatronic characters",
+                            "I have actually been building animatronics since 2006. I am always interested in trying "
+                            "new servos. I would like to sample something comparable to a 17-3 size.", confirmed=1)
+            r_keep = seed(604, "replied", "question", "urgent", "Re: Which countries",
+                          "Which countries do you ship to?")
+            r_personal = seed(605, "referral", "", "", "Re: Servo options for animatronic animals",
+                              "Hello Suzhi, All servos built into our products must pass a 750,000 move test to "
+                              "qualify for our warranty. Can you offer the results of your own tests, or provide a "
+                              "sample for testing? Also: which countries do you ship to?",
+                              match_method="in_reply_to_other_sender")
+            r_fail = seed(606, "replied", "", "", "Re: Maybe something",
+                          "FAIL_CLASSIFY we might have a project later.")
+            con.close()
+
+            llm_calls = []
+            def fake_llm(s, u):
+                llm_calls.append(u)
+                if "FAIL_CLASSIFY" in u:
+                    raise RuntimeError("deepseek timeout")
+                if "happy with our current" in u:
+                    return {"intent_label": "hard_decline", "action_required": "urgent",
+                            "ai_summary": "客户满意现有供应商，不再推进", "revisit_days": 0}
+                if "sample something comparable" in u:
+                    return {"intent_label": "positive", "action_required": "urgent",
+                            "ai_summary": "客户想拿样", "revisit_days": 0}
+                if "750,000 move test" in u:
+                    return {"intent_label": "question", "action_required": "urgent",
+                            "ai_summary": "客户问寿命测试与样品", "revisit_days": 0}
+                if "which countries" in u:
+                    return {"intent_label": "question", "action_required": "urgent",
+                            "ai_summary": "客户问发货国家", "revisit_days": 0}
+                return {"intent_label": "positive", "action_required": "urgent",
+                        "ai_summary": "积极意图", "revisit_days": 0}
+
+            with patch.object(llm_client, "chat_json", fake_llm), TestClient(wbapp.app) as client:
+                r_empty = client.post("/api/replies/reclassify", json={"scope": "empty"})
+                re_data = r_empty.json()
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                evs = {r["id"]: dict(r) for r in con.execute("SELECT * FROM reply_events").fetchall()}
+                con.close()
+                check("M33 reclassify scope=empty：只重判空意图行（5 条），不碰已填 question 行",
+                      r_empty.status_code == 200 and re_data.get("requested") == 5
+                      and re_data.get("updated") == 5
+                      and evs[r_wheel]["intent_label"] == "hard_decline"
+                      and evs[r_wheel]["action_required"] == "none"
+                      and evs[r_otto]["event_type"] == "mailbox_moved"
+                      and evs[r_otto]["intent_label"] == "contact_invalid"
+                      and evs[r_otto]["action_required"] == "normal"
+                      and evs[r_sculpt]["intent_label"] == "positive"
+                      and evs[r_personal]["intent_label"] == "question"
+                      and evs[r_personal]["event_type"] == "referral"
+                      and evs[r_fail]["intent_label"] == "unclassified"
+                      and evs[r_fail]["action_required"] == "normal"
+                      and evs[r_keep]["intent_label"] == "question",
+                      str({k: (evs[k].get("intent_label"), evs[k].get("event_type")) for k in evs}))
+                check("M33 reclassify 不篡改 confirmed/ignored 与已填行（r_otto ignored=1 / r_sculpt confirmed=1）",
+                      evs[r_otto]["ignored"] == 1 and evs[r_otto]["confirmed"] == 0
+                      and evs[r_sculpt]["confirmed"] == 1 and evs[r_sculpt]["ignored"] == 0
+                      and evs[r_keep]["intent_label"] == "question")
+                check("M33 reclassify 读取完整 fresh_body 而非 200 字 snippet（prompt 含正文后半段）",
+                      any("happy with our current servo range and suppliers" in u for u in llm_calls)
+                      and any("sender_note" in u and "750,000 move test" in u for u in llm_calls),
+                      "calls=%d" % len(llm_calls))
+                st = client.get("/api/replies", params={"status": "all"}).json().get("stats") or {}
+                check("M33 API stats 真实：hard_decline/contact_invalid/unclassified 不计入 high_intent",
+                      st.get("business_replies") == 4 and st.get("high_intent_replies") == 3
+                      and st.get("system_noise_count") == 0, str(st))
+
+                r_single = client.post("/api/replies/reclassify", json={"reply_id": r_wheel})
+                check("M33 reclassify 单条 reply_id 幂等（字段未变 updated=0，返回 item）",
+                      r_single.status_code == 200 and r_single.json().get("item", {}).get("id") == r_wheel
+                      and r_single.json().get("updated") == 0,
+                      r_single.text[:160])
+                bad_rec = [client.post("/api/replies/reclassify", json=body).status_code
+                           for body in ({}, {"scope": "bogus"}, {"reply_id": 999999}, {"reply_id": "abc"})]
+                check("M33 reclassify 参数校验：空体/非法 scope/不存在 id/非法 id → 400/400/404/400",
+                      bad_rec == [400, 400, 404, 400], str(bad_rec))
+
+                p_ok = client.patch("/api/replies/%d/intent" % r_wheel, json={"intent_label": "positive"})
+                con = sqlite3.connect(str(dst)); con.row_factory = sqlite3.Row
+                row_w = dict(con.execute("SELECT * FROM reply_events WHERE id=?", (r_wheel,)).fetchone())
+                con.close()
+                st2 = client.get("/api/replies", params={"status": "all"}).json().get("stats") or {}
+                check("M33 PATCH /intent 人工改判：写回 intent_label + 联动 action_required + stats 高意向 +1",
+                      p_ok.status_code == 200 and p_ok.json().get("intent_label") == "positive"
+                      and p_ok.json().get("action_required") == "urgent"
+                      and row_w["intent_label"] == "positive" and row_w["action_required"] == "urgent"
+                      and st2.get("high_intent_replies") == 4 and st2.get("business_replies") == 4,
+                      "%s / %s" % (row_w["intent_label"], st2))
+                bad_p = [client.patch("/api/replies/%d/intent" % r_wheel, json=b).status_code
+                         for b in ({"intent_label": "bogus"}, {"intent_label": "unclassified"}, {})]
+                p404 = client.patch("/api/replies/999999/intent", json={"intent_label": "positive"})
+                check("M33 PATCH /intent 校验：非法/空/unclassified → 400，不存在 → 404",
+                      bad_p == [400, 400, 400] and p404.status_code == 404, "%s / %s" % (bad_p, p404.status_code))
+
+                r_all = client.post("/api/replies/reclassify", json={"scope": "all"})
+                check("M33 reclassify scope=all：覆盖全部 6 行并允许重置人工改判",
+                      r_all.status_code == 200 and r_all.json().get("requested") == 6
+                      and r_all.json().get("updated") >= 1,
+                      r_all.text[:160])
+
+            act_txt = (out / "_activity.jsonl").read_text(encoding="utf-8") if (out / "_activity.jsonl").exists() else ""
+            check("M33 审计：reclassify / intent_updated 写入 _activity.jsonl 且不写邮件正文",
+                  "reclassified" in act_txt and "intent_updated" in act_txt
+                  and "happy with our current servo range" not in act_txt
+                  and "750,000 move test" not in act_txt, act_txt[-200:])
+
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("M33 前端：待确认回信头部有「重跑意向识别」按钮 + 调 /api/replies/reclassify",
+          'id="reply-reclassify"' in html and "重跑意向识别" in html
+          and "/api/replies/reclassify" in html and "scope: 'all'" in html)
+    check("M33 前端：意图徽章可下拉人工改选 14 枚举 + PATCH /api/replies/{id}/intent，含待核实未分类文案",
+          "reply-intent-select" in html and "/intent'" in html
+          and "待核实（未分类）" in html and "REPLY_INTENT_KEYS" in html
+          and "replySetIntent" in html and "method: 'PATCH'" in html)
 
 
 def test_reply_api_and_confirm():
@@ -8105,6 +8343,7 @@ def main():
                test_mailbox_init_cleanup, test_confirm_dialog_js, test_frontend_guards,
                test_reply_sync_migration, test_sync_sent_upgrade, test_reply_sync_scan_and_cursor,
                test_reply_sync_v2_intent_ticket_unsub,
+               test_reply_v21_intent_precision,
                test_reply_api_and_confirm, test_reply_frontend_guards,
                test_reply_auto_scheduler, test_review_fixes_round2,
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,

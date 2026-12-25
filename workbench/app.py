@@ -1763,9 +1763,10 @@ def _api_sync_sent_body():
 _REPLY_RESULT_MAP = {"replied": "有回复", "referral": "有回复", "ooo": "OOO休假", "bounced": "退信",
                      "mailbox_moved": "邮箱迁移", "auto_ack": "自动回执"}
 _REPLY_TYPES = ("replied", "referral", "ooo", "bounced", "mailbox_moved", "auto_ack")
-_LEGACY_EVENT_INTENT = {"replied": "positive", "referral": "referral", "ooo": "system_ooo",
+_LEGACY_EVENT_INTENT = {"replied": "unclassified", "referral": "unclassified", "ooo": "system_ooo",
                         "bounced": "system_bounce", "auto_ack": "system_auto_ack",
                         "mailbox_moved": "contact_invalid"}
+_REPLY_INTENT_FILTER_LABELS = set(getattr(reply_sync_tool, "INTENT_ALL_LABELS", ()))
 _REPLY_ACTION_LABELS = ("urgent", "normal", "none")
 _REPLY_GROUPS = ("urgent", "nurture", "risk", "system")
 _HIGH_INTENT_LABELS = {"meeting", "positive", "question", "referral", "negotiation"}
@@ -1774,7 +1775,7 @@ _BUSINESS_INTENT_LABELS = set(reply_sync_tool.INTENT_BUSINESS_LABELS)
 
 def _reply_effective_intent(ev):
     raw = str(ev.get("intent_label") or "").strip().lower()
-    if raw in reply_sync_tool.INTENT_LABELS:
+    if raw in reply_sync_tool.INTENT_ALL_LABELS:
         return raw
     return _LEGACY_EVENT_INTENT.get(str(ev.get("event_type") or "").strip().lower(), "")
 
@@ -1932,8 +1933,8 @@ def api_replies(status: str = "pending", event_type: Optional[str] = None, limit
     if action_required and action_required not in _REPLY_ACTION_LABELS:
         raise HTTPException(400, detail="action_required 只允许 urgent / normal / none")
     intent_label = str(intent_label or "").strip().lower()
-    if intent_label and intent_label not in reply_sync_tool.INTENT_LABELS:
-        raise HTTPException(400, detail="intent_label 只允许 %s" % " / ".join(reply_sync_tool.INTENT_LABELS))
+    if intent_label and intent_label not in _REPLY_INTENT_FILTER_LABELS:
+        raise HTTPException(400, detail="intent_label 只允许 %s" % " / ".join(reply_sync_tool.INTENT_ALL_LABELS))
     group = str(group or "").strip().lower()
     if group and group != "all" and group not in _REPLY_GROUPS:
         raise HTTPException(400, detail="group 只允许 urgent / nurture / risk / system / all")
@@ -1992,6 +1993,229 @@ def api_replies(status: str = "pending", event_type: Optional[str] = None, limit
     items = items[:limit]
     return {"total": len(items), "counts": counts, "stats": stats,
             "items": items, "scheduler": reply_scheduler_status()}
+
+
+def _reply_body_cache_exists(con):
+    return bool(con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_event_bodies'").fetchone())
+
+
+def _reply_reclassify_rows(rows, con, env, fetch_bodies=None):
+    """重判前取完整正文：优先 reply_event_bodies 缓存，缺的批量 IMAP readonly BODY.PEEK 拉取并回填缓存。
+
+    返回 (bodies_by_id, sources_by_id, warnings)。IMAP/配置失败不阻断：缺正文行回落 snippet。
+    """
+    warnings = []
+    bodies, sources = {}, {}
+    cached = {}
+    if _reply_body_cache_exists(con):
+        cached = {int(r["reply_event_id"]): (r["body_text"] or "")
+                  for r in con.execute("SELECT reply_event_id, body_text FROM reply_event_bodies")}
+    missing = []
+    for r in rows:
+        rid = int(r["id"])
+        text = cached.get(rid, "")
+        if str(text).strip():
+            bodies[rid] = text
+            sources[rid] = "cache"
+        else:
+            missing.append(r)
+    if missing:
+        got, errs = {}, []
+        if fetch_bodies is not None:
+            got = fetch_bodies(missing) or {}
+        else:
+            if env is None:
+                errs = ["邮箱配置不可用，缺少正文的回信改用 snippet 摘要重判"]
+            else:
+                got, errs = customer_chat._fetch_imap_bodies(missing, env)
+        warnings.extend([str(x) for x in (errs or [])])
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for r in missing:
+            rid = int(r["id"])
+            text = got.get(rid) or ""
+            if not str(text).strip():
+                continue
+            bodies[rid] = text
+            sources[rid] = "imap"
+            if _reply_body_cache_exists(con):
+                con.execute(
+                    "INSERT INTO reply_event_bodies (reply_event_id, body_text, fetched_at) "
+                    "VALUES (?,?,?) ON CONFLICT(reply_event_id) DO UPDATE SET "
+                    "body_text=excluded.body_text, fetched_at=excluded.fetched_at",
+                    (rid, text, stamp))
+        if got:
+            con.commit()
+    for r in rows:
+        rid = int(r["id"])
+        if rid not in bodies:
+            bodies[rid] = str(r.get("snippet") or "")
+            sources[rid] = "snippet"
+    return bodies, sources, warnings
+
+
+def _reply_reclassify_one(con, ev, body_text, source="cache", llm_fn=None):
+    """用规则 + DeepSeek 重判一条回信；只更新 intent/action/summary/event_type(仅 mailbox_moved 升级)，
+    不改 confirmed/ignored。返回结果字典（含 changed 标记）。"""
+    rid = int(ev["id"])
+    old_intent = str(ev.get("intent_label") or "").strip().lower()
+    old_action = str(ev.get("action_required") or "").strip().lower()
+    old_summary = str(ev.get("ai_summary") or "")
+    old_event_type = str(ev.get("event_type") or "").strip().lower()
+    old_revisit = str(ev.get("revisit_after") or "")
+    subject = str(ev.get("subject") or "")
+    fresh_body = reply_sync_tool._extract_fresh_body(body_text)
+    if not fresh_body.strip():
+        fresh_body = str(body_text or "")
+    topic_text = subject + "\n" + fresh_body
+    moved = bool(reply_sync_tool._MOVED_RE.search(topic_text))
+    auto_ack = bool(reply_sync_tool._AUTO_ACK_RE.search(topic_text)) and old_event_type != "bounced"
+    new_event_type = "mailbox_moved" if moved else old_event_type
+    intent_event_type = "mailbox_moved" if moved else ("auto_ack" if auto_ack else old_event_type)
+    match_method = str(ev.get("match_method") or "")
+    sender_changed = ("other_sender" in match_method or match_method == "domain_subject")
+    intent = reply_sync_tool._classify_intent(
+        intent_event_type, subject, fresh_body, str(ev.get("from_email") or ""),
+        llm_fn=llm_fn, sender_changed=sender_changed)
+    new_intent = intent.get("intent_label") or reply_sync_tool.INTENT_UNCLASSIFIED
+    new_action = intent.get("action_required") or reply_sync_tool.INTENT_ACTION.get(new_intent, "normal")
+    new_summary = intent.get("ai_summary") or ""
+    new_revisit = intent.get("revisit_after") or ""
+    changed = (new_intent != old_intent or new_action != old_action or
+               new_summary != old_summary or new_event_type != old_event_type or
+               new_revisit != old_revisit)
+    if changed:
+        con.execute(
+            "UPDATE reply_events SET intent_label=?, action_required=?, ai_summary=?, "
+            "event_type=?, revisit_after=? WHERE id=?",
+            (new_intent, new_action, new_summary, new_event_type, new_revisit, rid))
+        con.commit()
+    return {"id": rid, "candidate_id": ev.get("candidate_id"),
+            "company": ev.get("company") or "", "changed": changed,
+            "event_type_before": old_event_type, "event_type_after": new_event_type,
+            "event_type_upgraded": bool(moved and old_event_type != "mailbox_moved"),
+            "intent_before": old_intent or _reply_effective_intent(ev),
+            "intent_after": new_intent,
+            "action_before": old_action or _reply_effective_action(ev),
+            "action_after": new_action, "ai_summary": new_summary,
+            "revisit_after": new_revisit, "body_source": source}
+
+
+@app.post("/api/replies/reclassify")
+def api_replies_reclassify(payload: dict = Body(default={})):
+    """一键重判回信意向：支持 reply_id 单条，或 scope='empty' (旧空意图行) / 'all' 批量。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    raw_rid = payload.get("reply_id")
+    reply_id = None
+    if raw_rid is not None and raw_rid != "":
+        if isinstance(raw_rid, bool):
+            raise HTTPException(400, detail="reply_id 必须是整数")
+        try:
+            reply_id = int(raw_rid)
+        except (TypeError, ValueError):
+            raise HTTPException(400, detail="reply_id 必须是整数")
+        if reply_id <= 0:
+            raise HTTPException(400, detail="reply_id 必须是正整数")
+    scope = str(payload.get("scope") or "").strip().lower()
+    if reply_id is None:
+        if scope not in ("empty", "all"):
+            raise HTTPException(400, detail="需提供 reply_id，或 scope=empty / all")
+    con = get_conn(DB)
+    try:
+        _ensure_reply_sync(con)
+        base_sql = ("SELECT r.*, COALESCE(NULLIF(c.company,''), c.name, '') AS company "
+                    "FROM reply_events r LEFT JOIN candidates c ON c.id = r.candidate_id ")
+        if reply_id is not None:
+            rows = [dict(x) for x in con.execute(base_sql + "WHERE r.id=?", (reply_id,)).fetchall()]
+            if not rows:
+                raise HTTPException(404, detail="回信事件不存在：id=%s" % reply_id)
+            scope_out = "single"
+        else:
+            cond = "WHERE COALESCE(TRIM(r.intent_label),'')=''" if scope == "empty" else ""
+            rows = [dict(x) for x in con.execute(
+                base_sql + cond + " ORDER BY r.id").fetchall()]
+            scope_out = scope
+        env = _chat_load_env()
+        fetch_fn = payload.get("_fetch_bodies") if callable(payload.get("_fetch_bodies")) else None
+        bodies, sources, warnings = _reply_reclassify_rows(rows, con, env, fetch_bodies=fetch_fn)
+        results = []
+        updated = 0
+        for ev in rows:
+            rid = int(ev["id"])
+            res = _reply_reclassify_one(con, ev, bodies.get(rid, ""), source=sources.get(rid, "cache"))
+            results.append(res)
+            if res.get("changed"):
+                updated += 1
+                try:
+                    wb_activity.log_activity(
+                        "reply", rid, "reclassified", company=res.get("company") or "",
+                        field="intent_label", old_val=res.get("intent_before") or "(空)",
+                        new_val=res.get("intent_after") or "", path=ACTIVITY_FILE)
+                except Exception:  # noqa: BLE001
+                    pass
+    finally:
+        con.close()
+    out = {"ok": True, "scope": scope_out, "requested": len(rows), "updated": updated,
+           "items": results, "warnings": warnings, "schedule_note": SCHEDULE_NOTE}
+    if reply_id is not None and results:
+        out["item"] = results[0]
+    return out
+
+
+@app.patch("/api/replies/{reply_id}/intent")
+def api_reply_intent(reply_id: int, payload: dict = Body(default={})):
+    """人工纠偏：改选 14 个标准意图枚举之一，联动 action_required，不改 confirmed/ignored。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    lbl = str(payload.get("intent_label") or "").strip().lower()
+    if lbl not in reply_sync_tool.INTENT_LABELS:
+        raise HTTPException(400, detail="intent_label 只允许 %s" % " / ".join(reply_sync_tool.INTENT_LABELS))
+    new_action = reply_sync_tool.INTENT_ACTION.get(lbl, "normal")
+    con = get_conn(DB)
+    company = ""
+    old_label = ""
+    info = None
+    try:
+        _ensure_reply_sync(con)
+        if con.in_transaction:
+            con.rollback()
+        con.execute("BEGIN IMMEDIATE")
+        r = con.execute(
+            "SELECT r.*, COALESCE(NULLIF(c.company,''), c.name, '') AS company "
+            "FROM reply_events r LEFT JOIN candidates c ON c.id = r.candidate_id WHERE r.id=?",
+            (reply_id,)).fetchone()
+        if not r:
+            raise HTTPException(404, detail="回信事件不存在：id=%s" % reply_id)
+        ev = dict(r)
+        old_label = _reply_effective_intent(ev)
+        company = ev.get("company") or ""
+        con.execute("UPDATE reply_events SET intent_label=?, action_required=? WHERE id=?",
+                    (lbl, new_action, reply_id))
+        con.commit()
+        row2 = con.execute(
+            "SELECT r.*, COALESCE(NULLIF(c.company,''), c.name, '') AS company "
+            "FROM reply_events r LEFT JOIN candidates c ON c.id = r.candidate_id WHERE r.id=?",
+            (reply_id,)).fetchone()
+        # 补业务字段（company）保持与列表一致的返回结构
+        d = dict(row2)
+        d["company"] = d.get("company") or ""
+        info = _reply_dict(d)
+    except HTTPException:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    rec = wb_activity.log_activity(
+        "reply", reply_id, "intent_updated", company=company, field="intent_label",
+        old_val=old_label or "(空)", new_val=lbl, path=ACTIVITY_FILE)
+    return {"ok": True, "id": reply_id, "intent_label": lbl,
+            "action_required": new_action, "item": info, "activity": rec,
+            "schedule_note": SCHEDULE_NOTE}
 
 
 @app.post("/api/replies/{reply_id}/migrate")
@@ -2236,7 +2460,7 @@ def api_reply_confirm(reply_id: int, payload: dict = Body(default={})):
             bits.append("回信同步确认（%s）" % old_type)
             if ev.get("match_method"):
                 bits.append("匹配=%s" % ev["match_method"])
-            if old_type == "referral":
+            if old_type == "referral" and intent_label == "referral":
                 bits.append("转介回信")
             if intent_label == "soft_decline" and ev.get("revisit_after"):
                 bits.append("建议回访=%s" % ev["revisit_after"])

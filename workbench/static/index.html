@@ -102,6 +102,7 @@ h1, h2, h3, p { margin: 0; }
 .reply-groups { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 0 10px; }
 .reply-groups .pill { padding: 4px 10px; font-size: 12px; }
 .reply-groups .rg-cnt { margin-left: 3px; opacity: .75; font-variant-numeric: tabular-nums; }
+.reply-intent-select { font: inherit; font-size: 12px; padding: 2px 4px; border-radius: 999px; border: 1px solid var(--border, #CBD5E1); background: var(--card, #fff); color: var(--text, #0f172a); cursor: pointer; max-width: 180px; }
 .reply-ai-summary { margin-top: 3px; font-size: 12px; color: var(--text-secondary); white-space: normal; }
 .reply-ticket-badge { margin-top: 4px; display: inline-flex; gap: 5px; flex-wrap: wrap; align-items: center; }
 /* 出卡优先级徽章（P0 插队 = 钴蓝实心；P1 绿；P2 蓝；P3/P4 灰） */
@@ -778,7 +779,7 @@ select.input { padding-right: 6px; }
   <!-- ═══════════ 5. 销售反馈回填 ═══════════ -->
   <section class="tab" id="view-feedback">
     <div class="card">
-      <div class="card-title"><span>待确认回信 / 退信 <span class="sub">IMAP 只读同步（readonly + BODY.PEEK）· 需人工确认后才入账 feedback / 标失效</span></span><span class="sub"><span id="reply-count"></span> · <span id="reply-sched"></span></span></div>
+      <div class="card-title"><span>待确认回信 / 退信 <span class="sub">IMAP 只读同步（readonly + BODY.PEEK）· 需人工确认后才入账 feedback / 标失效</span></span><span class="sub"><button class="btn sm" id="reply-reclassify" title="重新跑规则 + DeepSeek 重判全部回信意向（含历史旧行）；不改变已确认/已忽略状态">重跑意向识别</button> · <span id="reply-count"></span> · <span id="reply-sched"></span></span></div>
       <div class="reply-groups" id="reply-groups">
         <button class="pill active" data-rgroup="urgent">今日必回<span class="rg-cnt" data-rg-cnt="urgent"></span></button>
         <button class="pill" data-rgroup="nurture">养鱼与清洗<span class="rg-cnt" data-rg-cnt="nurture"></span></button>
@@ -3260,8 +3261,12 @@ select.input { padding-right: 6px; }
     soft_decline: { label: '软拒绝', cls: 'warn' }, hard_decline: { label: '硬拒绝', cls: 'muted' },
     contact_invalid: { label: '联系失效', cls: 'warn' }, risk_unsub: { label: '要求退订', cls: 'risk' },
     risk_alert: { label: '风险预警', cls: 'risk' }, system_auto_ack: { label: '工单自动回执', cls: 'muted' },
-    system_ooo: { label: 'OOO 自动回复', cls: 'muted' }, system_bounce: { label: '退信', cls: 'muted' }
+    system_ooo: { label: 'OOO 自动回复', cls: 'muted' }, system_bounce: { label: '退信', cls: 'muted' },
+    unclassified: { label: '待核实（未分类）', cls: 'muted' }
   };
+  const REPLY_INTENT_KEYS = ['meeting', 'positive', 'question', 'referral', 'negotiation', 'catalog_only',
+    'soft_decline', 'hard_decline', 'contact_invalid', 'risk_unsub', 'risk_alert',
+    'system_auto_ack', 'system_ooo', 'system_bounce'];
   const REPLY_ACTION_META = {
     urgent: { label: '必回', cls: 'hot' }, normal: { label: '跟进', cls: 'warn' },
     none: { label: '免回', cls: 'muted' }
@@ -3325,12 +3330,22 @@ select.input { padding-right: 6px; }
       return;
     }
     tbody.innerHTML = list.map(r => {
-      const meta = REPLY_TYPE_META[r.event_type] || { label: r.event_type || '—', cls: 'muted' };
-      const intent = r.intent_label || '';
+      const intent = r.intent_label || 'unclassified';
+      const senderChanged = r.event_type === 'referral' && intent !== 'referral';
+      const meta = senderChanged ? { label: '回信（换邮箱）', cls: 'ok' }
+        : (REPLY_TYPE_META[r.event_type] || { label: r.event_type || '—', cls: 'muted' });
       const imeta = REPLY_INTENT_META[intent] || { label: intent || meta.label, cls: meta.cls || 'muted' };
       const ameta = REPLY_ACTION_META[r.action_required] || null;
       const intentCls = intent === 'meeting' ? 'hot'
         : (intent === 'risk_unsub' || intent === 'risk_alert' ? 'risk' : imeta.cls);
+      let intentOpts = '';
+      if (!REPLY_INTENT_KEYS.includes(intent)) {
+        intentOpts += '<option value="' + esc(intent) + '" selected>' + esc(imeta.label) + '</option>';
+      }
+      intentOpts += REPLY_INTENT_KEYS.map(k => {
+        const km = REPLY_INTENT_META[k] || { label: k };
+        return '<option value="' + k + '"' + (k === intent ? ' selected' : '') + '>' + esc(km.label) + '</option>';
+      }).join('');
       const isBounce = r.event_type === 'bounced';
       const isMoved = r.event_type === 'mailbox_moved';
       const isAutoAck = r.event_type === 'auto_ack';
@@ -3369,7 +3384,7 @@ select.input { padding-right: 6px; }
         (r.ai_summary ? '<div class="reply-ai-summary">AI 摘要：' + esc(r.ai_summary) + '</div>' : '') +
         (r.revisit_after ? '<div class="muted">建议回访：' + esc(r.revisit_after) + '</div>' : '');
       return '<tr data-rid="' + esc(r.id) + '">' +
-        '<td><span class="badge ' + intentCls + '">' + esc(imeta.label) + '</span>' +
+        '<td><select class="reply-intent-select badge ' + intentCls + '" data-rid="' + esc(r.id) + '" title="点击下拉人工纠偏意向">' + intentOpts + '</select>' +
           (ameta ? ' <span class="badge ' + ameta.cls + '">' + esc(ameta.label) + '</span>' : '') +
           '<div class="muted" style="margin-top:3px"><span class="badge ' + meta.cls + '">' + esc(meta.label) + '</span></div></td>' +
         '<td><strong>' + esc(r.company || (r.candidate_id ? ('#' + r.candidate_id) : '未匹配')) + '</strong>' +
@@ -3380,6 +3395,43 @@ select.input { padding-right: 6px; }
         '<td>' + esc(r.received_at || '—') + '</td>' +
         '<td>' + actHtml + '</td></tr>';
     }).join('');
+  }
+
+  async function replyReclassify() {
+    const ok = await confirmDialog({
+      title: '重跑意向识别？',
+      html: '将重新跑规则 + DeepSeek 重判<strong>全部回信（含历史旧行）</strong>，写回意向/动作/摘要/事件类型（仅邮箱迁移会升级 event_type）；<br><span class="muted">不会改变已确认/已忽略状态，也不会发送任何邮件。</span>',
+      confirmText: '开始重判'
+    });
+    if (!ok) return;
+    const btn = $('#reply-reclassify');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/replies/reclassify', { method: 'POST', body: { scope: 'all' } });
+      const wc = (res.warnings || []).length;
+      toast('意向重判完成：共 ' + num(res.requested) + ' 条，实际更新 ' + num(res.updated) + ' 条' + (wc ? ' · 告警 ' + wc + ' 条' : ''));
+      await loadReplies();
+    } catch (e) {
+      showErrorModal('重跑意向识别失败', e);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function replySetIntent(rid, value, sel) {
+    if (sel) sel.disabled = true;
+    try {
+      const res = await api('/api/replies/' + encodeURIComponent(rid) + '/intent',
+        { method: 'PATCH', body: { intent_label: value } });
+      const im = REPLY_INTENT_META[res.intent_label] || { label: res.intent_label };
+      toast('已人工改判意向：' + im.label);
+      await loadReplies();
+    } catch (e) {
+      showErrorModal('修改意图失败', e);
+      await loadReplies();
+    } finally {
+      if (sel) sel.disabled = false;
+    }
   }
 
   async function replyMigrate(rid, target, rowEl) {
@@ -5008,6 +5060,8 @@ select.input { padding-right: 6px; }
     if (fbSendBtn) fbSendBtn.addEventListener('click', fbSendMail);
 
     // 待确认回信 / 退信 四组切换
+    const replyReclassifyBtn = $('#reply-reclassify');
+    if (replyReclassifyBtn) replyReclassifyBtn.addEventListener('click', replyReclassify);
     const replyGroups = $('#reply-groups');
     if (replyGroups) replyGroups.addEventListener('click', (ev) => {
       const b = ev.target.closest('[data-rgroup]');
@@ -5016,6 +5070,12 @@ select.input { padding-right: 6px; }
       if (state.replyGroup === g) return;
       state.replyGroup = g;
       loadReplies();
+    });
+    // 待确认回信 / 退信 意图下拉人工纠偏
+    $('#reply-tbody').addEventListener('change', (ev) => {
+      const sel = ev.target.closest('.reply-intent-select');
+      if (!sel) return;
+      replySetIntent(sel.getAttribute('data-rid'), sel.value, sel);
     });
     // 待确认回信 / 退信 行内操作
     $('#reply-tbody').addEventListener('click', (ev) => {
