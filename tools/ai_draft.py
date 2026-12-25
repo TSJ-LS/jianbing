@@ -47,7 +47,7 @@ Return ONLY one JSON object with these string keys:
 
 HARD RULES (any violation is caught by backend Python QA and forces a full retry):
 1. Pure ASCII plain text. No HTML tags, no http/https URLs, no unicode symbols (use kgf-cm, "-", straight quotes). Never use the characters for plus-minus, middle dot, em dash or smart quotes.
-2. Greeting: "Hi <FirstName>," if a named contact exists; else "Hi <Company> team,". Never a bare "Hi," line.
+2. Greeting: "Hi <FirstName>," if a named contact exists; else use payload salutation.required_greeting (normally "Hi <Company> team,", or "Hi <Company>," when the company name already contains the word "team"). Never a bare "Hi," line; never repeat "team".
 3. Within the first two sentences state the identity exactly: "I'm Suzhi Ou at Shenzhen BianJie Robotics". The word "BianJie" must appear in the first two sentences. Never write "Suzhi Ou at" or "Suzhi Ou with" without "I'm".
 4. Exactly ONE question mark in the content before the signature; the last sentence of the content must be that CTA question and end with "?". No question marks elsewhere.
 5. Word count = number of whitespace-separated tokens in the greeting + body paragraphs BEFORE the line "Best," (exclude the signature block and the unsubscribe line). It must be <= the route max_words given in the payload (hard QA ceiling: 78 for mfr_ceo_large/pr_redirect, 105 otherwise). If the instruction names a target (e.g. "85 words"), count carefully and keep the total <= that target. Keep 60-95 words unless the instruction or route requires fewer.
@@ -70,7 +70,7 @@ The string "robotreal.cn" must appear exactly once in the whole body.
    - all non-channel personas: include "small-batch repeat runs"; never write "mixed-model restocks".
    - if needs_referral_cta is true, the final question must ask to forward/pass/point to the right person/who handles/connect/direct.
 15. Batch quota (applies when batch_size <= 10): at most 3 drafts per hook_type and at most 4 drafts per SKU in the same batch. The payload lists other_hook_counts / other_sku_counts for the OTHER drafts. Choose hook_type and sku_price_tag so that other_count + 1 <= limit. hook_type must be one of: __HOOK_TYPES__.
-16. Do not invent facts, numbers, certifications, customers or suppliers. Stay faithful to candidate context. No reorders, no catalog dump, no meeting/phone links. One core benefit + one CTA.
+16. Do not invent facts, numbers, certifications, customers or suppliers. Stay faithful to candidate context. STRICT CONTEXT-ONLY NAMING (严禁脑补上下文之外的作品/案例名称): you may ONLY name a company product, project, work, show, production, client, award or case name if it actually appears in payload.candidate (f_what / f_hook / f_pain / f_timing / f_supplier / f_caution) or payload.current_draft; NEVER add any specific play/show/film/production/client/award/case name from your own memory that is absent from the context, even if you believe it is associated with the company (张冠李戴 risk). No reorders, no catalog dump, no meeting/phone links. One core benefit + one CTA.
 17. Obey the operator instruction (field "instruction"); if it conflicts with hard rules, hard rules win. After drafting, recount the content words with the definition in rule 5 before returning; do not claim a word count you did not achieve.
 18. MANDATORY 4-PARAGRAPH STRUCTURE (强制 4 段式): the content MUST be exactly FOUR paragraphs separated by blank lines; NEVER merge the four sentences into one block:
    - Paragraph 1 (exactly ONE sentence): company/product ice-breaker only. NEVER open with "I'm Suzhi Ou".
@@ -78,7 +78,8 @@ The string "robotreal.cn" must appear exactly once in the whole body.
    - Paragraph 3: model/spec matching (use only the chosen SKU / allowed specs).
    - Paragraph 4 (exactly ONE sentence): the single question-mark CTA ending with "?". No other question marks anywhere.
 19. NO CROSS-PRODUCT SPEC LIFTING / NO RESELLER MISREPRESENTATION (禁止跨产品嫁接参数 / 禁止把第三方经销品当自研): never transplant torque, voltage, weight or dimension specs from another product or SKU onto the chosen SKU. If candidate.f_caution contains "非自研" or "仅经销" (third-party / reseller products), NEVER describe that product as the prospect's own self-developed line, own factory or own brand; describe it only as a distributed / dealer product.
-20. SALUTATION MODE (称呼口径，覆盖 rule 2): when candidate.salutation_mode == "team" OR candidate.contact_name / recipient_name is empty, the greeting MUST be exactly "Hi <Company> team," (use the company name; NEVER address the founder or a named person in that case). Only use "Hi <FirstName>," when a named contact exists AND salutation_mode != "team". Follow payload salutation.required_greeting / force_team when present.
+20. SALUTATION MODE (称呼口径，覆盖 rule 2): when candidate.salutation_mode == "team" OR candidate.contact_name / recipient_name is empty, the greeting MUST be exactly payload salutation.required_greeting (use the company name; NEVER address the founder or a named person in that case). Normally that is "Hi <Company> team,"; EXCEPT when the company name already contains the word "team" as a whole word (word boundary, e.g. "RC Team Modelisme"), then use "Hi <Company>," only and NEVER append a second "team" (never "Hi RC Team Modelisme team,"). Only use "Hi <FirstName>," when a named contact exists AND salutation_mode != "team". Follow payload salutation.required_greeting / force_team when present.
+21. WATERPROOF WORDING (防水统一口径): inspect the chosen SKU in payload.route.allowed_skus. If its waterproof field is true, describe the feature with the single word "waterproof" unless that SKU explicitly provides an ip_rating (e.g. "IP67"); in that case copy the ip_rating EXACTLY as given and never alter its digits. NEVER invent, guess or upgrade IP65 / IP67 / IP68 (or any IP rating), and do NOT randomly mix "sealed" with "waterproof". If the chosen SKU is NOT waterproof (waterproof is not true), NEVER write "waterproof" (and do not use "sealed" to imply waterproof). Only use specs actually present in the chosen SKU payload.
 """.replace("__BANNED_BODY__", ", ".join(outreach_push.BANNED_BODY)) \
    .replace("__BANNED_SUBJECT__", ", ".join(outreach_push.BANNED_SUBJECT)) \
    .replace("__HOOK_TYPES__", " / ".join(HOOK_TYPES))
@@ -217,9 +218,27 @@ def _build_user_prompt(card_date, instruction, draft, todo_item, candidate, batc
     company = str(candidate.get("company") or "").strip()
     force_team = (sal_mode == "team") or (not contact_name)
     if force_team:
-        required_greeting = ("Hi %s team," % company) if company else "Hi team,"
+        if not company:
+            required_greeting = "Hi team,"
+        elif re.search(r"\bteam\b", company, re.I):
+            required_greeting = "Hi %s," % company
+        else:
+            required_greeting = "Hi %s team," % company
     else:
         required_greeting = ""
+    allowed_skus_payload = []
+    for s in (todo_item.get("allowed_skus") or []):
+        if not isinstance(s, dict):
+            continue
+        row = dict(s)
+        wp = row.get("waterproof")
+        row["waterproof"] = (wp is True) or (str(wp).strip().lower() in ("true", "1", "yes"))
+        ip = str(row.get("ip_rating") or "").strip()
+        if ip:
+            row["ip_rating"] = ip
+        else:
+            row.pop("ip_rating", None)
+        allowed_skus_payload.append(row)
     payload = {
         "card_date": card_date,
         "instruction": instruction or "Polish the email without changing its core message.",
@@ -244,7 +263,7 @@ def _build_user_prompt(card_date, instruction, draft, todo_item, candidate, batc
             "needs_referral_cta": bool(todo_item.get("needs_referral_cta")),
             "require_private_label": bool(draft.get("require_private_label", True)),
             "country": todo_item.get("country") or "",
-            "allowed_skus": todo_item.get("allowed_skus") or [],
+            "allowed_skus": allowed_skus_payload,
         },
         "candidate": candidate,
         "unsubscribe_variants": list(outreach_push.UNSUB_VARIANTS),

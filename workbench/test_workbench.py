@@ -4659,6 +4659,60 @@ def test_v34_prompt_and_qa_warnings():
           "const rwarns = Array.isArray(r.warnings)" in html and "人工复核提示（不阻断采纳）" in html)
 
 
+def test_ai_draft_guardrails_m32():
+    print("\n[M32] ai_draft 3 项防呆：称呼不重复 team / 防水统一口径 / 禁止脑补上下文外作品名")
+    sp = ai_draft.SYSTEM_PROMPT
+    check("M32 SYSTEM_PROMPT：称呼规则禁止公司名已含 team 时重复追加",
+          "NEVER append a second \"team\"" in sp and "RC Team Modelisme team" in sp
+          and "word boundary" in sp and "Hi <Company>," in sp)
+    check("M32 SYSTEM_PROMPT：防水统一口径（waterproof 单词 / 禁编造 IP 等级 / 不混用 sealed / 非防水禁写）",
+          "WATERPROOF WORDING" in sp and "waterproof" in sp and "ip_rating" in sp
+          and "IP65 / IP67 / IP68" in sp and "sealed" in sp
+          and "waterproof is not true" in sp and 'NEVER write "waterproof"' in sp)
+    check("M32 SYSTEM_PROMPT：规则 16 禁止引入上下文之外的作品/项目/客户/奖项名",
+          "STRICT CONTEXT-ONLY NAMING" in sp and "payload.candidate" in sp
+          and "f_what / f_hook / f_pain / f_timing / f_supplier / f_caution" in sp
+          and "from your own memory" in sp and "NEVER add any specific" in sp
+          and "严禁脑补上下文之外的作品/案例名称" in sp)
+
+    fake_cand = {"candidate_id": 583, "company": "RC Team Modelisme", "contact_name": "John Founder",
+                 "salutation_mode": "team"}
+    draft = {"subject": "s", "body": "b", "require_private_label": True}
+    base_todo = {"route_persona": "mfr_pragmatic", "route_label": "x", "angle": "x", "country": "France",
+                 "allowed_skus": [
+                     {"id": "DS-W1", "price_tag": "DS-W1|$9", "waterproof": True, "ip_rating": " IP67 "},
+                     {"id": "DS-W2", "price_tag": "DS-W2|$8", "waterproof": True},
+                     {"id": "DS-W3", "price_tag": "DS-W3|$7", "waterproof": "false"},
+                     {"id": "DS-W4", "price_tag": "DS-W4|$6"},
+                 ],
+                 "needs_referral_cta": False, "max_words": 100,
+                 "company": "RC Team Modelisme", "salutation_mode": "team", "recipient_name": "John Founder"}
+    p = json.loads(ai_draft._build_user_prompt("2026-12-25", "", draft, base_todo, fake_cand, [], 583))
+    check("M32 required_greeting：RC Team Modelisme 不重复拼接 team",
+          p["salutation"]["force_team"] is True
+          and p["salutation"]["required_greeting"] == "Hi RC Team Modelisme,"
+          and "team team" not in p["salutation"]["required_greeting"].lower(),
+          str(p.get("salutation")))
+    cases = [("Acme Servos", "Hi Acme Servos team,"), ("Teamwork Ltd", "Hi Teamwork Ltd team,"),
+             ("The Team", "Hi The Team,"), ("", "Hi team,")]
+    got = []
+    for comp, want in cases:
+        c2 = dict(fake_cand, company=comp)
+        t2 = dict(base_todo, company=comp)
+        pp = json.loads(ai_draft._build_user_prompt("2026-12-25", "", draft, t2, c2, [], 583))
+        got.append((comp, pp["salutation"]["required_greeting"], want,
+                    pp["salutation"]["required_greeting"] == want))
+    check("M32 required_greeting：非 team 公司仍拼 team / 词边界不误伤 Teamwork / 空公司回退 Hi team,",
+          all(x[3] for x in got), str([(x[0], x[1]) for x in got]))
+    skus = p["route"]["allowed_skus"]
+    check("M32 allowed_skus 软兼容：ip_rating 有则 trim 透传、缺字段安全降级、waterproof 归一布尔",
+          skus[0]["waterproof"] is True and skus[0].get("ip_rating") == "IP67"
+          and skus[1]["waterproof"] is True and "ip_rating" not in skus[1]
+          and skus[2]["waterproof"] is False and skus[3]["waterproof"] is False,
+          str(skus)[:260])
+
+
+
 def test_living_water_review_fixes():
     print("\n[M18] P1/P2 审查修复：评估口径 / promote 状态 / 预检缺列 / 并发沙盒锁 / None / actor / 称呼 / Excel 告警")
     # 1) P1-1 + P2-9 evaluate_batch：with_email 仅 live_rows + live_rate 按去重 root_domain
@@ -7761,7 +7815,7 @@ def main():
                test_living_water_migration, test_living_water_propose_guards,
                test_living_water_approval_edit_stop_promote, test_living_water_evaluate,
                test_living_water_api_tree_and_touch2_ignored, test_living_water_frontend_static,
-               test_v34_prompt_and_qa_warnings,
+               test_v34_prompt_and_qa_warnings, test_ai_draft_guardrails_m32,
                test_living_water_review_fixes, test_v341_reply_migration,
                test_v341_final_patch, test_living_water_quote_cleaning,
                test_shadow_phase2_forest_and_living_water,
