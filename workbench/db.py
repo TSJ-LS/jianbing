@@ -680,6 +680,7 @@ CREATE TABLE IF NOT EXISTS customer_outbound_emails (
   in_reply_to TEXT DEFAULT '',
   sent_at TEXT NOT NULL DEFAULT '',
   archived_sent INTEGER DEFAULT 0,
+  archive_ok INTEGER DEFAULT 0,
   archive_error TEXT DEFAULT '',
   client_token TEXT UNIQUE,
   created_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -701,15 +702,29 @@ def migrate_customer_chat(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
     """
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     missing = [t for t in ("customer_outbound_emails", "reply_event_bodies") if t not in tables]
-    if not missing:
-        return {"created_tables": [], "backup": None}
+    added_cols = []
+    if "customer_outbound_emails" in tables:
+        have = {r[1] for r in con.execute("PRAGMA table_info(customer_outbound_emails)")}
+        if "archive_ok" not in have:
+            added_cols.append("archive_ok")
+    if not missing and not added_cols:
+        return {"created_tables": [], "added_columns": [], "backup": None}
     backup_path = None
     if Path(db_path).exists() and str(db_path) != ":memory:":
-        backup_path = backup_db("before-customer-chat", db_path=db_path, backup_dir=backup_dir, keep=keep)
+        tag = "before-customer-chat" if missing else "before-customer-chat-archive-ok"
+        backup_path = backup_db(tag, db_path=db_path, backup_dir=backup_dir, keep=keep)
     if "customer_outbound_emails" in missing:
         con.execute(CUSTOMER_OUTBOUND_DDL)
         con.execute("CREATE INDEX IF NOT EXISTS idx_cust_out_candidate ON customer_outbound_emails(candidate_id)")
     if "reply_event_bodies" in missing:
         con.execute(REPLY_EVENT_BODIES_DDL)
+    if added_cols:
+        try:
+            con.execute("ALTER TABLE customer_outbound_emails ADD COLUMN archive_ok INTEGER DEFAULT 0")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e).lower():
+                raise
+        con.execute("UPDATE customer_outbound_emails SET archive_ok=COALESCE(archived_sent,0)")
     con.commit()
-    return {"created_tables": missing, "backup": str(backup_path) if backup_path else None}
+    return {"created_tables": missing, "added_columns": added_cols,
+            "backup": str(backup_path) if backup_path else None}

@@ -1227,10 +1227,11 @@ def test_feedback_chat_m5():
           and 'id="fb-ai-reply"' in html and 'id="fb-mail-send"' in html
           and "fbOpenChat" in html and "fbRenderChat" in html and "fbGenAiReply" in html and "fbSendMail" in html
           and "/conversation" in html and "/ai-reply" in html and "/mail-reply" in html)
-    check("M5 前端静态：消息正文 whitespace pre-wrap + 转义 + 二次确认",
+    check("M5 前端静态：消息正文 whitespace pre-wrap + 转义 + 二次确认 + 归档失败告警",
           ".fb-chat-msg-body { white-space: pre-wrap" in html and "esc(bodyText)" in html
           and "确认发送邮件" in html and "confirm: true" in html and "AI 生成回复" in html
-          and "发送前会二次确认" in html)
+          and "发送前会二次确认" in html and "archive_ok" in html
+          and "已发送但归档失败" in html and "请勿重复发送" in html)
     check("M5 前端静态：无 /send 路径（发送走 /mail-reply）", "/send" not in html)
 
     with tempfile.TemporaryDirectory(prefix="wb_fbchat_", ignore_cleanup_errors=True) as tmp:
@@ -1247,7 +1248,16 @@ def test_feedback_chat_m5():
               and sorted(mres["created_tables"]) == ["customer_outbound_emails", "reply_event_bodies"]
               and any("before-customer-chat" in x.name for x in bdir.glob("leads-*.db")), str(mres))
         mres2 = wdb.migrate_customer_chat(mc, db_path=mp, backup_dir=bdir)
-        check("M5 迁移：第二次幂等无新备份", mres2["created_tables"] == [] and mres2["backup"] is None, str(mres2))
+        check("M5 迁移：第二次幂等无新备份", mres2["created_tables"] == [] and mres2["added_columns"] == [] and mres2["backup"] is None, str(mres2))
+        mc.execute("ALTER TABLE customer_outbound_emails DROP COLUMN archive_ok")
+        mc.commit()
+        mres3 = wdb.migrate_customer_chat(mc, db_path=mp, backup_dir=bdir)
+        acols = {r[1] for r in mc.execute("PRAGMA table_info(customer_outbound_emails)")}
+        mres4 = wdb.migrate_customer_chat(mc, db_path=mp, backup_dir=bdir)
+        check("M5 迁移：旧表补 archive_ok 列 + before-customer-chat-archive-ok 备份，二次幂等",
+              mres3.get("added_columns") == ["archive_ok"] and "archive_ok" in acols
+              and mres4.get("added_columns") == [] and mres4.get("backup") is None
+              and any("before-customer-chat-archive-ok" in x.name for x in bdir.glob("leads-*.db")), str(mres3))
         mc.close()
 
         with api_env(tmp) as (dst, out, tools, envfile):
@@ -1398,28 +1408,54 @@ def test_feedback_chat_m5():
                         patch.object(wbapp.customer_chat, "archive_sent_default", side_effect=fake_archive):
                     r_s = client.post("/api/feedback/customers/%d/mail-reply" % cid, json=payload)
                     gs = r_s.json()
-                    check("M5 发送：200 + Message-ID/In-Reply-To/已归档",
+                    check("M5 发送：200 + Message-ID/In-Reply-To/已归档/archive_ok",
                           r_s.status_code == 200 and gs.get("ok") is True and gs.get("message_id", "").startswith("<")
-                          and gs.get("in_reply_to") == "<reply1@fixture.example>" and gs.get("archived_sent") is True,
-                          r_s.text[:200])
+                          and gs.get("in_reply_to") == "<reply1@fixture.example>" and gs.get("archived_sent") is True
+                          and gs.get("archive_ok") is True, r_s.text[:200])
                     raw0, to0 = sent_calls[0] if sent_calls else (b"", "")
                     txt = raw0.decode("utf-8", "replace") if isinstance(raw0, bytes) else str(raw0)
-                    check("M5 发送：SMTP raw 含 In-Reply-To/Subject/To 与正确信封收件人",
+                    check("M5 发送：SMTP raw 含 In-Reply-To + 完整 References 线程链 + Subject/To",
                           to0 == "buyer@fixture.example" and "In-Reply-To: <reply1@fixture.example>" in txt
+                          and "References: <sent-fixture@robotreal.cn> <reply1@fixture.example>" in txt
                           and "Subject:" in txt and "To: buyer@fixture.example" in txt)
                     r_dup = client.post("/api/feedback/customers/%d/mail-reply" % cid, json=payload)
                     check("M5 发送：同 client_token 幂等返回 duplicate 且不重复发 SMTP",
                           r_dup.status_code == 200 and r_dup.json().get("duplicate") is True and len(sent_calls) == 1,
                           str(len(sent_calls)))
+                af_calls = []
+                def fake_smtp_af(env_, raw_, to_):
+                    af_calls.append(to_)
+                def fake_arch_fail(env_, raw_):
+                    return False, "append timeout"
+                payload_af = {"to": "buyer@fixture.example", "subject": "Re: Servo quote for Fixture Robots",
+                              "body": "Archive fail body", "confirm": True, "client_token": "tok-fixture-archfail"}
+                with patch.object(wbapp, "_chat_load_env", lambda: fake_env), \
+                        patch.object(wbapp.customer_chat, "smtp_send_default", side_effect=fake_smtp_af), \
+                        patch.object(wbapp.customer_chat, "archive_sent_default", side_effect=fake_arch_fail):
+                    r_af = client.post("/api/feedback/customers/%d/mail-reply" % cid, json=payload_af)
+                    gaf = r_af.json()
+                    check("M5 半成功：SMTP 成功但归档失败 → 200 落盘 archive_ok=false（不回滚为未发送）",
+                          r_af.status_code == 200 and gaf.get("ok") is True and gaf.get("archived_sent") is False
+                          and gaf.get("archive_ok") is False and gaf.get("archive_error") == "append timeout"
+                          and len(af_calls) == 1, r_af.text[:200])
+                    r_af2 = client.post("/api/feedback/customers/%d/mail-reply" % cid, json=payload_af)
+                    check("M5 半成功：同 client_token 重试幂等返回 duplicate，不因归档失败重复发信",
+                          r_af2.status_code == 200 and r_af2.json().get("duplicate") is True and len(af_calls) == 1,
+                          str(len(af_calls)))
                 con = sqlite3.connect(str(dst))
                 con.row_factory = sqlite3.Row
-                out_row = dict(con.execute("SELECT * FROM customer_outbound_emails WHERE candidate_id=?", (cid,)).fetchone())
+                out_row = dict(con.execute("SELECT * FROM customer_outbound_emails WHERE candidate_id=? ORDER BY id LIMIT 1", (cid,)).fetchone())
+                af_row = dict(con.execute("SELECT * FROM customer_outbound_emails WHERE client_token='tok-fixture-archfail'").fetchone())
                 cand_row = dict(con.execute("SELECT sent_on FROM candidates WHERE id=?", (cid,)).fetchone())
                 draft_row = dict(con.execute("SELECT sent_message_id, sent_at FROM outreach_drafts WHERE id=?", (did,)).fetchone())
-                check("M5 发送落库：outbound 行 + candidate.sent_on（不改首封草稿 sent_message_id）",
+                check("M5 发送落库：outbound 行 archive_ok=1 + candidate.sent_on（不改首封草稿 sent_message_id）",
                       out_row["recipient_email"] == "buyer@fixture.example" and out_row["archived_sent"] == 1
-                      and cand_row["sent_on"] == gs["sent_at"][:10] and draft_row["sent_message_id"] == "",
+                      and out_row["archive_ok"] == 1 and cand_row["sent_on"] == gs["sent_at"][:10]
+                      and draft_row["sent_message_id"] == "",
                       str({"cand": cand_row, "draft": draft_row}))
+                check("M5 半成功落库：归档失败行仍保留 archived_sent=0/archive_ok=0 + archive_error",
+                      af_row["archived_sent"] == 0 and af_row["archive_ok"] == 0
+                      and af_row["archive_error"] == "append timeout", str(af_row)[:180])
                 act_lines = [json.loads(x) for x in (out / "_activity.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
                 sent_acts = [x for x in act_lines if x.get("type") == "reply_customer_email_sent"]
                 check("M5 发送审计：reply_customer_email_sent 记录，不含正文",
@@ -1435,7 +1471,7 @@ def test_feedback_chat_m5():
                 con2 = sqlite3.connect(str(dst))
                 out_cnt = con2.execute("SELECT COUNT(*) FROM customer_outbound_emails WHERE candidate_id=?", (cid,)).fetchone()[0]
                 con2.close()
-                check("M5 发送失败：502 + 不落发送记录", r_f.status_code == 502 and out_cnt == 1, r_f.text[:100])
+                check("M5 发送失败：502 + 不落发送记录", r_f.status_code == 502 and out_cnt == 2, r_f.text[:100])
 
                 # 发送后会话显示工作台回复，且 reply_sync 能按聊天回复 Message-ID 挂回客户
                 r_cv = client.get("/api/feedback/customers/%d/conversation" % cid)
@@ -1455,6 +1491,13 @@ def test_feedback_chat_m5():
                 check("M5 reply_sync：回复工作台邮件匹配 in_reply_to_chat_reply",
                       cls is not None and cls[0] == "replied" and cls[1] == cid and cls[3] == "in_reply_to_chat_reply",
                       str(cls))
+                t2_parent = {"candidate_id": cid, "id": did, "recipient_email": "buyer@fixture.example",
+                             "sent_at": "2026-12-25 10:00:00", "sent_message_id": "<sent-fixture@robotreal.cn>"}
+                t2_cand = {"id": cid, "root_domain": "fixture.example", "status": "delivered",
+                           "bucket": "terminal", "verify_status": "valid"}
+                t2_locks = touch2._check_locks(con, t2_parent, t2_cand, include_status_lock=False)
+                check("M5 Touch2 锁：已有工作台人工回复记录 → customer_outbound:manual_reply 拦截",
+                      "customer_outbound:manual_reply" in t2_locks["blocked"], str(t2_locks))
                 con.close()
 
 
@@ -3805,6 +3848,12 @@ def test_v32_tree_graph_and_overview():
                     _c0.execute("DELETE FROM living_water_events")
                 if "living_water_batches" in _t0:
                     _c0.execute("DELETE FROM living_water_batches")
+                # 隔离实盘漂移：在临时副本固化 lab-automation 夹具（待跑词归零 + 候选全 rejected）
+                if "query_queue" in _t0:
+                    _c0.execute("UPDATE query_queue SET status='done' WHERE tree_node_id='industry/lab-automation' "
+                                "AND status='pending'")
+                _c0.execute("UPDATE candidates SET status='rejected', sent_on=NULL, delivered_on=NULL "
+                            "WHERE tree_node_id='industry/lab-automation'")
                 _c0.commit()
             finally:
                 _c0.close()
@@ -3826,11 +3875,12 @@ def test_v32_tree_graph_and_overview():
                   and all(n["trunk"] == t["id"] for t in d["trunks"] for n in t["leaves"])
                   and [t["id"] for t in d["trunks"]][:3] == ["industry", "ecosystem", "geo"],
                   "%d leaves / trunks=%s" % (len(leaves), [t["id"] for t in d["trunks"]]))
-            check("tree-graph: 状态自动推演（core 示例 ptz/kit-shop/hands-grippers/specialty-motion；stopped 示例 agri/fixture/crowdfunding）",
+            check("tree-graph: 状态自动推演（临时库固化 lab-automation 后：core 示例 ptz/kit-shop/hands-grippers/specialty-motion；stopped 示例 agri/lab/fixture/crowdfunding）",
                   all(by.get(k, {}).get("status") == "core" for k in
                       ("industry/ptz", "ecosystem/kit-shop", "industry/hands-grippers", "industry/specialty-motion"))
                   and all(by.get(k, {}).get("status") == "stopped" for k in
-                          ("industry/agri-automation", "industry/fixture", "ecosystem/crowdfunding")),
+                          ("industry/agri-automation", "industry/lab-automation", "industry/fixture",
+                           "ecosystem/crowdfunding")),
                   str({k: (by.get(k) or {}).get("status") for k in ("industry/ptz", "industry/agri-automation")}))
             con = wdb.get_conn(dst)
             try:

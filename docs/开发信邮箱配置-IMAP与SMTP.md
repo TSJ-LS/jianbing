@@ -1,9 +1,9 @@
 # 开发信邮箱配置与使用说明：IMAP / SMTP
 
 > 适用项目：外贸获客系统（尖兵）  
-> 文档日期：2026-12-22  
+> 文档日期：2026-12-25
 > 发信邮箱：`Suzhi Ou <suzhi@robotreal.cn>`  
-> 当前模式：**IMAP 写草稿箱，销售审核后手动发送；SMTP 自动发送暂未启用**
+> 当前模式：**冷开发首封 / Touch 2 仍只写草稿箱（IMAP），由销售审核后手动发送；仅工作台「销售反馈回填」的 1 对 1 客户对话经人工确认后启用 SMTP 单封回复**
 
 ---
 
@@ -12,7 +12,7 @@
 | 协议 | 作用 | 当前状态 |
 |---|---|---|
 | **IMAP** | 读写邮箱文件夹：把开发信放进草稿箱，读取已发送回填 `sent_on` | ✅ 已启用 |
-| **SMTP** | 真正把邮件投递到客户收件服务器 | ❌ 暂未启用 |
+| **SMTP** | 真正把邮件投递到客户收件服务器 | ⚠️ 限定启用：仅工作台客户对话人工确认后单封回复（冷开发 / Touch 2 / 影子轨仍严禁直发） |
 
 **当前不是自动群发系统，而是「半自动草稿系统」：**
 
@@ -21,6 +21,8 @@
 3. 通过 IMAP 把邮件 `APPEND` 到 `suzhi@robotreal.cn` 的草稿箱；
 4. 销售登录企业邮箱，审核内容后手动点击发送；
 5. 销售发完后，系统可通过 IMAP 扫 `Sent` 回填发送记录。
+
+> 2026-12-25 起新增：销售反馈页 1 对 1 客户对话可在工作台内由 AI 生成或手工编辑回复，经操作员二次确认后由 SMTP 单封发送并归档 `\Sent`；**冷开发首封 / Touch 2 / 影子轨任何自动化仍严禁 SMTP 直发**。
 
 这样设计的目的：每封对外邮件都经过人工审核，避免自动发送造成错发、群发或口径事故。
 
@@ -298,33 +300,30 @@ python tools/reply_sync_cron.py
 
 ---
 
-## 三、SMTP 配置（自动发送，当前未启用）
+## 三、SMTP 配置（仅工作台 1 对 1 客户对话人工确认后启用）
 
-### 3.1 SMTP 的职责
+### 3.1 职责与红线
 
-IMAP 只管「邮箱文件夹读写」，不负责把邮件送到客户那里。  
-SMTP 才是真正的发信协议：连接发信服务器 → 登录 → 提交发件人 / 收件人 / 邮件内容 → 对方服务器接收。
+IMAP 只管「邮箱文件夹读写」，不负责把邮件送到客户那里；SMTP 才是把邮件投递到客户收件服务器的协议。
 
-当前项目属于**有意不启用 SMTP**：
+**当前边界（2026-12-25 起）：**
 
-- `.env` 只配置了 IMAP，没有 SMTP 配置；
-- 代码里没有 `smtplib` 自动发送逻辑；
-- 每封客户信都必须由销售在企邮草稿箱审核后手动发出。
+- **冷开发首封**（`tools/outreach_push.py` 推草稿）、**Touch 2 跟进**（`tools/touch2.py`）、**影子实验室 / 影子 Worker 任何步骤**：仍**严禁** SMTP 直发，只允许 IMAP 写 `\Drafts` 由销售人工发送；
+- **仅** `workbench/customer_chat.py::send_chat_email()` 在销售反馈页「客户对话」抽屉里，由操作员对单封回复点「发送邮件」并在弹窗二次确认（后端 `confirm === true`）后启用 SMTP；单封发送、不做批量/自动群发；
+- 发送前硬校验：收件人必须属于该客户已知邮箱列表、命中 `unsubscribe_blacklist`（邮箱/域名）直接 409、`client_token` 幂等防双击/重试重发；
+- 审计只记 `reply_customer_email_sent` / `reply_customer_email_failed` 摘要（收件人 + 主题截断），绝不写正文或密钥。
 
-### 3.2 阿里企业邮 SMTP 参考配置
+### 3.2 阿里企业邮配置
 
 | 配置项 | 值 |
 |---|---|
-| SMTP 服务器 | `smtp.qiye.aliyun.com`（以企业邮箱后台实际显示为准） |
-| SSL 端口 | `465` |
-| STARTTLS 端口 | `587` |
-| 账号 | `suzhi@robotreal.cn` |
-| 密码 | 同一个**三方客户端安全密码** |
-| 发件人 | `Suzhi Ou <suzhi@robotreal.cn>` |
+| SMTP 服务器 | `smtp.qiye.aliyun.com`（以企业邮箱后台实际显示为准；`customer_chat` 未配 `MAIL_SMTP_HOST` 时会由 `MAIL_IMAP_HOST=imap.qiye.aliyun.com` 推导 `smtp.`） |
+| SSL 端口 | `465`（默认；也可用 587 STARTTLS） |
+| 账号 | `MAIL_SMTP_USER` 或回退 `MAIL_USER`（`suzhi@robotreal.cn`） |
+| 密码 | `MAIL_SMTP_PASS` 或回退 `MAIL_PASS`（同一个三方客户端安全密码） |
+| 发件人 | `MAIL_SMTP_FROM` 或 `MAIL_USER`；显示名 `MAIL_SMTP_FROM_NAME` 或 `MAIL_SENDER_NAME`（`Suzhi Ou`） |
 
-> 说明：当前尚未在项目 `.env` 中配置这些项，也不是现网生效配置。
-
-### 3.3 如果启用自动发送：`.env` 需新增
+`.env` 可显式配置（当前生产已用 IMAP 配置 + 推导 host + 回退账号/密码验证通过，可选补这些覆盖项）：
 
 ```env
 MAIL_SMTP_HOST=smtp.qiye.aliyun.com
@@ -335,94 +334,43 @@ MAIL_SMTP_FROM=suzhi@robotreal.cn
 MAIL_SMTP_FROM_NAME=Suzhi Ou
 ```
 
-### 3.4 建议的 SMTP 发送代码（未启用，仅供评审）
+> 不在文档/日志/接口里返回明文密码；接口只返回发件邮箱地址（`mailbox.from_email`）。
 
-以下代码是将来新增独立发送命令时的参考实现，**不要直接接到当前流程里**：
+### 3.3 工作台客户对话回复发送链路（已实现）
 
-```python
-import smtplib
-import ssl
+入口：`POST /api/feedback/customers/{candidate_id}/mail-reply`，body `{to, subject, body, confirm: true, client_token?, reply_to_event_id?}`。
 
-def smtp_send(env, to_addr, subject, body):
-    """通过 SMTP 真正投递一封邮件；返回 raw bytes 供 IMAP 归档到 Sent。"""
-    raw = build_msg(env, to_addr, subject, body)   # 复用现有构造逻辑
-    host = env["MAIL_SMTP_HOST"]
-    port = int(env.get("MAIL_SMTP_PORT", "465"))
-    user = env.get("MAIL_SMTP_USER") or env["MAIL_USER"]
-    pwd = env.get("MAIL_SMTP_PASS") or env["MAIL_PASS"]
+1. **人工确认**：前端 `confirmDialog` 展示收件人/主题/字数 + 「经企业邮箱 SMTP 真实发送并归档到已发送，发出后无法撤回」；后端拒绝 `confirm !== true`。
+2. **线程头**：`build_raw_reply()` 写 `From / To / Subject / Date / Message-ID`；若该客户有历史来信，自动 `In-Reply-To: <最近来信 Message-ID>`、`References: <前序 In-Reply-To> <最近来信 Message-ID>`（保持原线程不断链）；无来信时回退最近已发首封 `sent_message_id`。
+3. **投递**：`smtp_send_default()` 465 SSL（或 587 STARTTLS）登录并 `sendmail()`，拒收返回 502。
+4. **归档**：成功后 `archive_sent_default()` 通过 IMAP `APPEND "\Sent"` 加 `\Seen` 留档。
+5. **落盘（半成功不回滚）**：SMTP 成功后落 `customer_outbound_emails`（含 `message_id / in_reply_to / sent_at / archived_sent / archive_ok / archive_error / client_token`）；即使 `\Sent` 归档失败，行仍保留 `archive_ok=0` + `archive_error`，接口返回 200 + `archive_ok=false`，前端弹出 `warn` 警告并在消息上标「已发送但归档失败」——**绝不回滚为未发送、不诱导重复点击**；同一 `client_token` 重试返回 `duplicate=true` 不再发 SMTP。
+6. **联动**：首次给未发候选发信会补 `candidates.sent_on`；`reply_sync._find_sent_draft_by_mids()` 末级反查 `customer_outbound_emails.message_id`，客户回信自动挂回原候选（`match_method='in_reply_to_chat_reply'`）；`touch2._check_locks()` 见该候选有人工回复记录即加 `customer_outbound:manual_reply` 免打扰锁。
 
-    ctx = ssl.create_default_context()
+实测（2026-12-25）：向 `suzhi@robotreal.cn` 本人发送自检邮件，SMTP 成功、INBOX 收到、`\Sent` 归档确认（测试邮件留在邮箱）。
 
-    if port == 465:
-        # 465：SMTP over SSL
-        with smtplib.SMTP_SSL(host, port, context=ctx, timeout=30) as S:
-            S.login(user, pwd)
-            S.sendmail(env["MAIL_USER"], [to_addr], raw)
-    else:
-        # 587：STARTTLS
-        with smtplib.SMTP(host, port, timeout=30) as S:
-            S.starttls(context=ctx)
-            S.login(user, pwd)
-            S.sendmail(env["MAIL_USER"], [to_addr], raw)
+### 3.4 冷开发 / Touch 2 / 影子轨为何仍禁用 SMTP
 
-    return raw
-```
-
-### 3.5 自动发送后，补写已发送文件夹
-
-SMTP 发送成功不等于邮箱的 `\Sent` 里一定有副本，建议发送成功后通过 IMAP `APPEND` 归档：
-
-```python
-def append_sent(M, folder, raw):
-    typ, data = M.append('"' + folder + '"', "\\Seen",
-                         imaplib.Time2Internaldate(time.time()), raw)
-    return typ
-```
-
-调用示例：
-
-```python
-raw = smtp_send(env, to_addr, subject, body)
-
-M = imap_connect(env)
-sent_folder = find_folder(M, "\\Sent", ("sent",))
-if sent_folder:
-    append_sent(M, sent_folder, raw)
-M.logout()
-```
-
-### 3.6 启用自动发送前必须补齐的控制
-
-1. **人工审核开关**：默认只写草稿；自动发送必须显式开启。
-2. **先测本人**：`--test-to` 发给自己，确认发件人、正文、附件、SPF/DKIM 正常。
-3. **单封/小批量**：先 1 封，再 5–10 封，不直接批量。
-4. **发送限频**：控制单账号频率和每日上限，防止企业邮被风控。
-5. **失败处理**：记录失败数量、错误码，失败时非零退出并停止批量。
-6. **退信回流**：对接退信，不把硬退地址继续发送。
-7. **退订处理**：退订请求即时写入黑名单。
-8. **审计留痕**：发送时间、收件人、主题、Message-ID、发送结果均落库。
-9. **立即停发开关**：出现异常时能一键暂停 SMTP 发送，不影响 IMAP 草稿。
+冷开发信是批量外发，一旦没有核验/限频/停发开关，容易把行业判断错误、SKU 错误、称呼错误或不符合客户语气的信直接发给客户；Touch 2 与影子轨同属自动链路，继续坚持 IMAP 草稿箱 + 人工发送。后续若要放开批量自动发送，需要独立 SMTP 通道与人工审核开关、限频、失败停发、退信回流，当前不在本轮范围。
 
 ---
 
 ## 四、IMAP 与 SMTP 流程对比
 
-### 当前流程（仅 IMAP）
+### 冷开发 / Touch 2 / 影子轨（仅 IMAP）
 
 ```text
-系统写稿 → 质检通过 → IMAP APPEND \Drafts → 销售审核 → 销售手动点发送
+系统写稿 → 质检通过 → IMAP APPEND \Drafts → 销售审核 → 销售手动点发送 → IMAP 扫 \Sent 回填
 ```
 
-### 将来流程（IMAP + SMTP）
+### 工作台 1 对 1 客户对话回复（人工确认 SMTP）
 
 ```text
-系统写稿 → 质检通过 → 人工审核确认
-                           ↓
-                    SMTP 发送给客户
-                           ↓
-               IMAP APPEND \Sent 留档
-                           ↓
-                回填 sent_on + 发送结果
+反馈页点客户 → 看邮件往来 + 背调 → AI 生成回复 或 手工输入
+             → 操作员点「发送邮件」+ confirmDialog 二次确认
+             → SMTP 单封发送 → IMAP APPEND \Sent 归档
+             → customer_outbound_emails 落盘（archive_ok / archive_error）
+             → 回信自动挂回客户 + Touch 2 锁（customer_outbound:manual_reply）
 ```
 
 ---
@@ -434,10 +382,10 @@ M.logout()
 IMAP 是邮箱读写协议，只能管理草稿、收件箱、已发送等文件夹；它不能把邮件投递给客户。  
 投递必须走 SMTP（或网页邮箱手动点击发送）。
 
-### Q2：为什么现在不自动发送？
+### Q2：为什么冷开发 / Touch 2 仍不自动发送？
 
-当前业务要求「每封信人工审核」。自动发送一旦没有审核，容易把行业判断错误、SKU 错误、称呼错误或不符合客户语气的信直接发给客户，风险高于节省的人力。  
-先跑通 IMAP 草稿 + 人工发送，确认转化和话术后，再评估是否增加 SMTP 自动发送。
+批量自动发送一旦没有逐封人工审核，容易把行业判断错误、SKU 错误、称呼错误或不符合客户语气的信直接发给客户，风险高于节省的人力。
+2026-12-25 起仅在工作台「销售反馈回填 → 客户对话」开放 SMTP：每封回复都要求操作员二次确认、收件人白名单、退订黑名单与幂等令牌，且不做批量；冷开发首封 / Touch 2 / 影子轨仍只写草稿箱。
 
 ### Q3：为什么企业邮箱要使用三方客户端安全密码？
 
@@ -470,14 +418,16 @@ IMAP 协议对非 ASCII 文件夹名使用 modified UTF-7 编码。代码通过 
 - [x] 草稿箱可写入、已发送可读取
 - [x] 12-22 批次 10 封已推草稿箱；12-21 批次 10 封已发送；当前草稿箱 39 封待审核
 
-### SMTP 自动发送前检查
+### SMTP（仅工作台客户对话人工确认回复）检查
 
-- [ ] 确认企业邮箱 SMTP 地址与端口（465 / 587）
-- [ ] 配置 SMTP 账号与三方客户端安全密码
-- [ ] 新增独立 SMTP 发送脚本与 `--dry-run` / `--test-to`
-- [ ] 增加人工审核开关、发送限频、停发开关
-- [ ] 增加已发送归档、退信回流、退订黑名单
-- [ ] 先发测试信验证 SPF/DKIM/显示名，再小批量放量
+- [x] SMTP 地址与端口（`smtp.qiye.aliyun.com:465`；可由 `MAIL_IMAP_HOST` 推导，可 `MAIL_SMTP_*` 覆盖）
+- [x] 账号与三方客户端安全密码复用 `MAIL_USER` / `MAIL_PASS` 并验证登录成功
+- [x] 单封发送入口仅 `POST /api/feedback/customers/{id}/mail-reply`，必须 `confirm: true` + 前端二次确认
+- [x] 已实现：收件人白名单、退订黑名单拦截、`client_token` 幂等、线程头 `In-Reply-To`/`References`
+- [x] 已实现：`\Sent` 归档；归档失败仍落盘 `archive_ok=0` 并前端告警，不回滚、不重复发
+- [x] 已实现：发送审计（不记正文）、回信挂回原客户、Touch 2 `customer_outbound:manual_reply` 锁
+- [x] 已实测：向本人发送自检邮件，INBOX 与 `\Sent` 均确认
+- [ ] 批量自动发送（冷开发 / Touch 2 / 影子轨）：本轮仍禁止，未启用
 
 ---
 
@@ -486,6 +436,7 @@ IMAP 协议对非 ASCII 文件夹名使用 modified UTF-7 编码。代码通过 
 | 内容 | 位置 |
 |---|---|
 | IMAP 连接 / 草稿推送 / 已发送回填（sent_on + sent_message_id） | `tools/outreach_push.py` |
+| 工作台客户对话：会话/背调、DeepSeek 回复、人工确认 SMTP 单封发送与归档 | `workbench/customer_chat.py`（路由见 `workbench/app.py`） |
 | 回信 / 退信只读同步（INBOX + 垃圾邮件 + Archive） | `tools/reply_sync.py`（单次脚本 `tools/reply_sync_cron.py`；工作台内置后台定时器见 `workbench/app.py`；手册 `docs/回信退信同步-reply_sync.md`） |
 | 邮件配置项 | `.env`（不入文档、不截图、不转发） |
 | 开发信草稿引擎说明 | `00-方案/17-开发信草稿引擎.md` |
@@ -494,4 +445,4 @@ IMAP 协议对非 ASCII 文件夹名使用 modified UTF-7 编码。代码通过 
 ---
 
 **一句话总结：**  
-当前系统用 **IMAP 把开发信写入企业邮箱草稿箱**，销售审核后手动发送；**SMTP 自动发送尚未启用**，如后续要启用，需要新增独立 SMTP 通道并保留人工审核、限频和停发开关。
+当前系统：**冷开发首封 / Touch 2 / 影子轨仍只通过 IMAP 把邮件写入企业邮箱草稿箱，销售审核后手动发送**；**仅工作台销售反馈页的 1 对 1 客户对话在人工二次确认后启用 SMTP 单封回复并归档 `\Sent`**（支持归档失败不回滚告警、幂等、退订黑名单与线程头）。批量自动发送仍禁止。

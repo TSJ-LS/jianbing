@@ -106,16 +106,18 @@ def ensure_touch2_migration():
 
 
 def ensure_customer_chat_migration():
-    """客户对话表（customer_outbound_emails / reply_event_bodies）缺失时先 backup 再迁移。"""
+    """客户对话表（customer_outbound_emails / reply_event_bodies）缺表或缺 archive_ok 列时先 backup 再迁移。"""
     try:
         con = _ro_conn()
         try:
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            co_cols = ({r[1] for r in con.execute("PRAGMA table_info(customer_outbound_emails)")}
+                       if "customer_outbound_emails" in tables else set())
         finally:
             con.close()
     except sqlite3.Error:
         return None
-    if {"customer_outbound_emails", "reply_event_bodies"} <= tables:
+    if {"customer_outbound_emails", "reply_event_bodies"} <= tables and "archive_ok" in co_cols:
         return None
     from workbench.db import get_conn, migrate_customer_chat
     con = get_conn(DB)

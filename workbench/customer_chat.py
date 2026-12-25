@@ -332,15 +332,17 @@ def load_conversation(con, candidate_id, env=None, fetch_bodies=None, mailbox_fr
                      "has_full_body": bool(cached.get(rid))},
         })
     for o in outbound:
+        arch_ok = bool(o.get("archive_ok")) if "archive_ok" in o else bool(o.get("archived_sent"))
         emails.append({
             "id": "outbound:%s" % o["id"], "direction": "out", "kind": "工作台回复",
             "at": o.get("sent_at") or "", "sort_at": _sort_time(o.get("sent_at")),
             "subject": o.get("subject") or "", "body": o.get("body") or "",
             "from": mailbox_from or "Suzhi Ou", "to": o.get("recipient_email") or "",
-            "status": "已发送" if not o.get("archive_error") else "已发送（归档失败）",
+            "status": "已发送" if arch_ok else "已发送（归档失败）",
             "meta": {"outbound_id": o["id"], "message_id": o.get("message_id") or "",
                      "in_reply_to": o.get("in_reply_to") or "",
                      "archived_sent": bool(o.get("archived_sent")),
+                     "archive_ok": arch_ok,
                      "archive_error": o.get("archive_error") or ""},
         })
     emails.sort(key=lambda m: (m.get("sort_at") or "", m.get("id") or ""))
@@ -464,7 +466,7 @@ def _smtp_config(env):
     return {"host": host, "port": port, "user": user, "password": pwd, "from_email": from_email}
 
 
-def build_raw_reply(env, to_addr, subject, body, in_reply_to=""):
+def build_raw_reply(env, to_addr, subject, body, in_reply_to="", references=""):
     cfg = _smtp_config(env)
     sender_name = str(env.get("MAIL_SMTP_FROM_NAME") or env.get("MAIL_SENDER_NAME") or "Suzhi Ou")
     msg = MIMEText(body, "plain", "utf-8")
@@ -477,7 +479,13 @@ def build_raw_reply(env, to_addr, subject, body, in_reply_to=""):
     if in_reply_to:
         norm = _norm_at(in_reply_to)
         msg["In-Reply-To"] = norm
-        msg["References"] = norm
+        refs_src = references.strip() or norm
+        refs = []
+        for part in refs_src.split():
+            n = _norm_at(part)
+            if n and n not in refs:
+                refs.append(n)
+        msg["References"] = " ".join(refs) if refs else norm
     return msg.as_bytes(), str(msg["Message-ID"] or "").strip()
 
 
@@ -519,29 +527,43 @@ def archive_sent_default(env, raw):
                 pass
 
 
-def _in_reply_to_for(con, candidate_id, reply_to_event_id=None):
+def _thread_headers_for(con, candidate_id, reply_to_event_id=None):
+    """返回 (in_reply_to, references)：优先挂最近一封客户来信，References 带前序 Message-ID 保持线程。"""
+    row = None
     if reply_to_event_id is not None:
         try:
             rid = int(reply_to_event_id)
         except (TypeError, ValueError):
             raise ChatError("reply_to_event_id 必须是整数")
-        row = _row_dict(con, "SELECT message_id FROM reply_events WHERE id=? AND candidate_id=?",
+        row = _row_dict(con, "SELECT message_id, in_reply_to FROM reply_events WHERE id=? AND candidate_id=?",
                         (rid, candidate_id))
         if not row:
             raise ChatError("reply_to_event_id 不属于该客户")
-        if str(row.get("message_id") or "").strip():
-            return str(row["message_id"]).strip()
-    row = _row_dict(con, "SELECT message_id FROM reply_events WHERE candidate_id=? "
-                         "AND COALESCE(message_id,'')<>'' ORDER BY COALESCE(received_at,''), id DESC LIMIT 1",
-                    (candidate_id,))
+    if row is None or not str(row.get("message_id") or "").strip():
+        row = _row_dict(con, "SELECT message_id, in_reply_to FROM reply_events WHERE candidate_id=? "
+                             "AND COALESCE(message_id,'')<>'' "
+                             "ORDER BY COALESCE(NULLIF(received_at,''), created_at), id DESC LIMIT 1",
+                        (candidate_id,))
     if row and str(row.get("message_id") or "").strip():
-        return str(row["message_id"]).strip()
+        latest = _norm_at(str(row["message_id"]).strip())
+        prev = _norm_at(str(row.get("in_reply_to") or "").strip()) if str(row.get("in_reply_to") or "").strip() else ""
+        refs = []
+        if prev:
+            refs.append(prev)
+        if latest and latest not in refs:
+            refs.append(latest)
+        return latest, " ".join(refs)
     row = _row_dict(con, "SELECT sent_message_id FROM outreach_drafts WHERE candidate_id=? "
                          "AND COALESCE(sent_message_id,'')<>'' ORDER BY COALESCE(card_date,'') DESC, id DESC LIMIT 1",
                     (candidate_id,))
     if row and str(row.get("sent_message_id") or "").strip():
-        return str(row["sent_message_id"]).strip()
-    return ""
+        norm = _norm_at(str(row["sent_message_id"]).strip())
+        return norm, norm
+    return "", ""
+
+
+def _in_reply_to_for(con, candidate_id, reply_to_event_id=None):
+    return _thread_headers_for(con, candidate_id, reply_to_event_id)[0]
 
 
 def _check_blacklist(con, email):
@@ -615,10 +637,11 @@ def send_chat_email(con, candidate_id, payload, env, smtp_send=None, archive_sen
                     "subject": existing["subject"], "message_id": existing.get("message_id") or "",
                     "sent_at": existing.get("sent_at") or "",
                     "archived_sent": bool(existing.get("archived_sent")),
+                    "archive_ok": bool(existing.get("archive_ok")) if "archive_ok" in existing else bool(existing.get("archived_sent")),
                     "archive_error": existing.get("archive_error") or ""}
 
-    in_reply_to = _in_reply_to_for(con, cid, payload.get("reply_to_event_id"))
-    raw, mid = build_raw_reply(env, to, subject, body, in_reply_to)
+    in_reply_to, references = _thread_headers_for(con, cid, payload.get("reply_to_event_id"))
+    raw, mid = build_raw_reply(env, to, subject, body, in_reply_to, references)
     sent_at = str(now) if now else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     sender = smtp_send or smtp_send_default
     try:
@@ -647,10 +670,10 @@ def send_chat_email(con, candidate_id, payload, env, smtp_send=None, archive_sen
             raise RuntimeError("customer_outbound_emails 表不存在，请先执行迁移")
         cur = con.execute(
             "INSERT INTO customer_outbound_emails (candidate_id, draft_id, recipient_email, subject, body, "
-            "message_id, in_reply_to, sent_at, archived_sent, archive_error, client_token, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "message_id, in_reply_to, sent_at, archived_sent, archive_ok, archive_error, client_token, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (cid, drafts[0]["id"] if drafts else None, to, subject, body, mid, in_reply_to,
-             sent_at, 1 if archived else 0, archive_error or "", token, sent_at))
+             sent_at, 1 if archived else 0, 1 if archived else 0, archive_error or "", token, sent_at))
         row_id = cur.lastrowid
         if not str(cand.get("sent_on") or "").strip():
             con.execute("UPDATE candidates SET sent_on=? WHERE id=? AND COALESCE(sent_on,'')=''",
@@ -668,5 +691,6 @@ def send_chat_email(con, candidate_id, payload, env, smtp_send=None, archive_sen
         pass
     return {"ok": True, "duplicate": False, "id": row_id, "candidate_id": cid, "to": to,
             "subject": subject, "message_id": mid, "in_reply_to": in_reply_to,
-            "sent_at": sent_at, "archived_sent": archived, "archive_error": archive_error or "",
+            "sent_at": sent_at, "archived_sent": archived, "archive_ok": archived,
+            "archive_error": archive_error or "",
             "db_warning": db_warning, "schedule_note": "发送完成；写操作避开 07:00 / 08:15 / 13:00 窗口"}

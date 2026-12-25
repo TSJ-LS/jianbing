@@ -1,7 +1,7 @@
 # Touch 2 二次轻跟进 + 工作台 v3.2（信息减负 / SVG 知识图谱 / 活水预留槽位）
 
 > 2026-12-22 上线。v3.1 阶段 1 = 纯后端 + 数据迁移 + API（commit `abf8bf5`）；v3.2 阶段 2 = Web 工作台改版 + Touch 2 前端工作区 + 知识图谱（commit `2f46f8e`）。
-> 红线：工作台只推草稿箱、绝不自动发信；生成只落 `draft`，必须人工确认推箱；不新增 Hermes cron；不碰 B 线采集 / 出卡脚本；`outreach_drafts` 的 `UNIQUE(candidate_id, recipient_email)` 与首封审稿逻辑零改动。
+> 红线：冷开发 / Touch 2 只推草稿箱、绝不自动发信（工作台独有的 SMTP 仅限「销售反馈 → 客户对话」1 对 1 人工确认单封回复，与 Touch 2 隔离）；Touch 2 生成只落 `draft`，必须人工确认推箱；不新增 Hermes cron；不碰 B 线采集 / 出卡脚本；`outreach_drafts` 的 `UNIQUE(candidate_id, recipient_email)` 与首封审稿逻辑零改动。
 
 ## 1. 数据表 `followup_drafts`
 
@@ -29,6 +29,7 @@
 | 6 | 推箱二次复查 | `POST /api/followups/{id}/push` 前 `precheck_push` 走 `_evaluate(today)` 实时重跑 1–4 项，并补 `ooo_pending` → `ooo_gate` 与 30 天超窗 → `out_of_window`（防生成后客户恰好回信 / 退信 / 回 OOO / 跨窗） |
 
 - `upcoming`：已发但未满 5 个工作日且未命锁的封数（仅预览，`/api/followups/eligible` 同时返回 `upcoming_items` 供 UI 展示，含 `biz_days` / `biz_days_left` / `wait_reason` / `ooo_gate_date`）。
+- **工作台人工回复锁（2026-12-25 新增，第 7 锁）**：`customer_outbound_emails` 表存在且该候选已有工作台「销售反馈 → 客户对话」人工发出记录时，`_check_locks` 追加 `customer_outbound:manual_reply`，与既有锁同样阻断 Touch 2 / `blocked_summary` / `upcoming`；表不存在时安全跳过。
 
 ## 3. 生成、角度与硬 QA
 
@@ -99,13 +100,13 @@ Touch 2 子视图操作步骤：
 
 ## 8. 回归与验收
 
-- `python workbench/test_workbench.py` → **798 通过 / 0 失败**（2026-12-25：v3.4.1 + v4.0-Shadow P1/P2/P3/P4 + P4 审查修复 + 影子 UI 可视化/拖拽 + DeepSeek 搜索兜底/总控 UI/晚间审查修复 + 雷达 DeepSeek 兜底/Phase 4.2 Autopilot/质量门禁 + 代码审查 11 条 [M29] 8 条 + reply_sync v2 [M30] 23 条后；v3.2 阶段 2：tree-graph 三层 / 状态 / 漏斗 / 查询词 / 活水预留 / sandbox·pending_approval 注入、overview 5 计数、Touch 2 前端静态 DOM、qa 覆盖态 `persisted=false`、API 路由 31 条；审查修复 `[M9]` 18 条：首封无 Re: 不命中 followup、父子同 Message-ID 拒写、多 parent 按 `imap_pushed_on <= sent_day` 消歧、`bucket='hard_reject'` 仍被拦、小写新 SKU 拦且 `low-cost` 不误伤、`precheck_push` 拦 OOO 顺延与 30 天超窗、`ensure_touch2_migration` 缺列补修、前端 4 项静态）
+- `python workbench/test_workbench.py` → **838 通过 / 0 失败**（2026-12-25：v3.4.1 + v4.0-Shadow P1/P2/P3/P4 + P4 审查修复 + 影子 UI 可视化/拖拽 + DeepSeek 搜索兜底/总控 UI/晚间审查修复 + 雷达 DeepSeek 兜底/Phase 4.2 Autopilot/质量门禁 + 代码审查 11 条 [M29] 8 条 + reply_sync v2 [M30] 23 条 + 销售反馈客户对话 [M5] 34 条（含 Touch 2 `customer_outbound:manual_reply` 锁）+ ai_draft 防呆 [M32] 6 条后；v3.2 阶段 2：tree-graph 三层 / 状态 / 漏斗 / 查询词 / 活水预留 / sandbox·pending_approval 注入、overview 5 计数、Touch 2 前端静态 DOM、qa 覆盖态 `persisted=false`、API 路由 31 条；审查修复 `[M9]` 18 条：首封无 Re: 不命中 followup、父子同 Message-ID 拒写、多 parent 按 `imap_pushed_on <= sent_day` 消歧、`bucket='hard_reject'` 仍被拦、小写新 SKU 拦且 `low-cost` 不误伤、`precheck_push` 拦 OOO 顺延与 30 天超窗、`ensure_touch2_migration` 缺列补修、前端 4 项静态）
 - `node --check`（内联 JS）0 报错；`python tools/test_invariants.py` 当前 **420 ✅**（12-25 B 线 5359436 后）；`python tools/health_check.py` ✅
 - 8788 端到端冒烟（临时库快照 + 真实前后端）：5 页 console 0 报错；首封审稿列表 / 编辑区 / QA 灯零回归；Touch 2 冷却中 32 + 拦截 1 + 首封摘要；图谱 33 叶 + ptz 溯源抽屉（漏斗 / 11 条查询词 / 活水空态）；线索池 6 列 + 25 行详情；反馈 112 行 + 归因统计。
 
 ## 9. 红线
 
-- 只推草稿箱、不代发（无 SMTP 发送、无 `/send`）；推箱必须过 `confirmDialog` 二次确认。
+- Touch 2 只推草稿箱、不代发（Touch 2 链路无 SMTP 发送、无 `/send`）；推箱必须过 `confirmDialog` 二次确认。工作台独有的 SMTP 仅用于「销售反馈 → 客户对话」1 对 1 人工确认单封回复，与 Touch 2 隔离。
 - 生成只落 `draft`；`push` 前二次复查免打扰锁 + `qa_passed`。
 - 绝不误删首封草稿（只删同收件人 + 同 `Re:` 主题旧草稿）。
 - 不修改 `candidates.status` / `verify_status`（除人工在反馈页确认退信时显式 `mark_invalid`）。

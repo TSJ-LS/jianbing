@@ -2273,6 +2273,7 @@ select.input { padding-right: 6px; }
     'verify_status:invalid': '邮箱验证 invalid', 'verify_status:spamtrap': '邮箱 spamtrap',
     'candidate_status:rejected': '线索已判死 rejected', 'candidate_status:parked_qdd': '已转关节电机储备',
     'candidate_bucket:hard_reject': 'bucket=hard_reject（B 线已发单判硬剔）',
+    'customer_outbound:manual_reply': '工作台客户对话已人工回复（锁 Touch 2）',
     'followup_status:pushed': '已有跟进已推草稿箱', 'followup_status:sent': '已有跟进已发', 'followup_status:skipped': '已有跟进已跳过',
     out_of_window: '超出 30 天窗口', not_sent: '首封缺真实发信 ID / sent_at', sent_at_unparseable: 'sent_at 无法解析'
   };
@@ -3666,6 +3667,8 @@ select.input { padding-right: 6px; }
           if (meta.intent_zh) badges.push('<span class="badge ' + (meta.intent_label === 'meeting' ? 'hot' : (meta.intent_label === 'risk_unsub' || meta.intent_label === 'risk_alert' ? 'risk' : 'info')) + '">' + esc(meta.intent_zh) + '</span>');
           if (meta.action_zh) badges.push('<span class="badge ' + (meta.action_required === 'urgent' ? 'hot' : (meta.action_required === 'normal' ? 'warn' : 'muted')) + '">' + esc(meta.action_zh) + '</span>');
           if (meta.ticket_id) badges.push('<span class="badge info">工单 #' + esc(meta.ticket_id) + '</span>');
+        } else if (meta.archive_ok === false) {
+          badges.push('<span class="badge warn">已发送但归档失败' + (meta.archive_error ? '：' + esc(meta.archive_error) : '') + '</span>');
         }
         const bodyText = String(m.body || '');
         const expanded = !!state.feedback.expanded[m.id] || bodyText.length <= 1200;
@@ -3736,8 +3739,13 @@ select.input { padding-right: 6px; }
       });
       if (String(state.feedback.openId) !== String(cid)) return;
       state.feedback.sendToken = fbNewToken();
-      const arch = res.archived_sent ? '已归档到已发送' : ('已发送（归档提示：' + (res.archive_error || '未知') + '）');
-      toast('邮件已发送给 ' + (res.to || to) + ' · ' + arch + (res.duplicate ? '（幂等返回）' : ''));
+      const archiveOk = res.archive_ok === true || (res.archive_ok == null && res.archived_sent === true);
+      if (archiveOk) {
+        toast('邮件已发送给 ' + (res.to || to) + ' · 已归档到已发送' + (res.duplicate ? '（幂等返回）' : ''));
+      } else {
+        toast('邮件已发送给 ' + (res.to || to) + '，但归档到已发送失败：' +
+          (res.archive_error || '未知') + '（已发送成功，请勿重复发送）', 'warn');
+      }
       if (res.db_warning) toast(res.db_warning, 'warn');
       try {
         const data = await api('/api/feedback/customers/' + encodeURIComponent(cid) + '/conversation');

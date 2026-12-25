@@ -219,6 +219,11 @@ def _check_locks(con, parent, cand, exclude_followup_id=None, include_status_loc
     if (cand.get("bucket") or "").strip().lower() == "hard_reject":
         if "candidate_bucket:hard_reject" not in reasons:
             reasons.append("candidate_bucket:hard_reject")
+    # 工作台客户对话已人工发出回复 → 锁 Touch 2，避免重复跟进（表不存在时安全跳过）
+    if cid is not None and "customer_outbound_emails" in tables:
+        co = _dict_rows(con, "SELECT 1 FROM customer_outbound_emails WHERE candidate_id=? LIMIT 1", (cid,))
+        if co and "customer_outbound:manual_reply" not in reasons:
+            reasons.append("customer_outbound:manual_reply")
     if include_status_lock and "followup_drafts" in tables:
         extra, args = "", []
         if exclude_followup_id is not None:
