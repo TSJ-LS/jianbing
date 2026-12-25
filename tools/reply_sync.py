@@ -407,7 +407,8 @@ def _match_by_addr(con, addr):
 
 def _find_sent_draft_by_mids(con, mids):
     """In-Reply-To / References 命中已发 Message-ID：先 outreach_drafts（首封），
-    再 followup_drafts（Touch 2），最后反查 reply_events.message_id（工单回执等前序事件）。
+    再 followup_drafts（Touch 2），再反查 reply_events.message_id（工单回执等前序事件），
+    最后反查工作台客户对话人工回复 customer_outbound_emails.message_id。
     命中前序 reply_event 时带回 _parent_reply_id；Touch 2 命中仍回填 parent_draft_id。"""
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for mid in mids:
@@ -447,6 +448,20 @@ def _find_sent_draft_by_mids(con, mids):
                 r = rrows[0]
                 r["_via_reply_event"] = True
                 return r, mid
+        if "customer_outbound_emails" in tables:
+            orows = _dict_rows(
+                con,
+                "SELECT o.id AS _outbound_id, o.candidate_id, "
+                "COALESCE(o.draft_id, (SELECT d2.id FROM outreach_drafts d2 "
+                "WHERE d2.candidate_id=o.candidate_id ORDER BY COALESCE(d2.card_date,'') DESC, d2.id DESC LIMIT 1), "
+                "0) AS id, o.recipient_email, o.subject FROM customer_outbound_emails o "
+                "WHERE COALESCE(o.message_id,'')<>'' AND "
+                "REPLACE(REPLACE(LOWER(COALESCE(o.message_id,'')),'<',''),'>','')=? "
+                "AND o.candidate_id IS NOT NULL ORDER BY o.id DESC LIMIT 1", (key,))
+            if orows:
+                o = orows[0]
+                o["_via_chat_outbound"] = True
+                return o, mid
     return None, None
 
 
@@ -721,6 +736,8 @@ def _classify(con, msg, full_raw, from_email, subject):
             method = "in_reply_to_touch2" if same_sender else "in_reply_to_touch2_other_sender"
         elif d.get("_via_reply_event"):
             method = "in_reply_to_reply_event" if same_sender else "in_reply_to_reply_event_other_sender"
+        elif d.get("_via_chat_outbound"):
+            method = "in_reply_to_chat_reply" if same_sender else "in_reply_to_chat_reply_other_sender"
         else:
             method = "in_reply_to" if same_sender else "in_reply_to_other_sender"
         matched = (d["candidate_id"], d["id"], method, not same_sender)

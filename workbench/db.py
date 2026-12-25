@@ -665,3 +665,51 @@ def migrate_living_water(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
     return {"created_tables": created_tables, "added_columns": added_columns,
             "query_queue_added_columns": qq_added,
             "backup": str(backup_path) if backup_path else None}
+
+
+# ─────────────────────────── 客户对话 / 人工回复发送表 ───────────────────────────
+CUSTOMER_OUTBOUND_DDL = """
+CREATE TABLE IF NOT EXISTS customer_outbound_emails (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  candidate_id INTEGER NOT NULL,
+  draft_id INTEGER,
+  recipient_email TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  message_id TEXT DEFAULT '',
+  in_reply_to TEXT DEFAULT '',
+  sent_at TEXT NOT NULL DEFAULT '',
+  archived_sent INTEGER DEFAULT 0,
+  archive_error TEXT DEFAULT '',
+  client_token TEXT UNIQUE,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+)
+"""
+REPLY_EVENT_BODIES_DDL = """
+CREATE TABLE IF NOT EXISTS reply_event_bodies (
+  reply_event_id INTEGER PRIMARY KEY,
+  body_text TEXT DEFAULT '',
+  fetched_at TEXT DEFAULT ''
+)
+"""
+
+
+def migrate_customer_chat(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
+    """客户对话（反馈页聊天/背调）增量迁移（幂等）：新建 customer_outbound_emails + reply_event_bodies 两张表。
+
+    只在缺表时先 backup_db("before-customer-chat")；已存在则无备份、无变更。
+    """
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    missing = [t for t in ("customer_outbound_emails", "reply_event_bodies") if t not in tables]
+    if not missing:
+        return {"created_tables": [], "backup": None}
+    backup_path = None
+    if Path(db_path).exists() and str(db_path) != ":memory:":
+        backup_path = backup_db("before-customer-chat", db_path=db_path, backup_dir=backup_dir, keep=keep)
+    if "customer_outbound_emails" in missing:
+        con.execute(CUSTOMER_OUTBOUND_DDL)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_cust_out_candidate ON customer_outbound_emails(candidate_id)")
+    if "reply_event_bodies" in missing:
+        con.execute(REPLY_EVENT_BODIES_DDL)
+    con.commit()
+    return {"created_tables": missing, "backup": str(backup_path) if backup_path else None}

@@ -276,6 +276,34 @@ select.input { padding-right: 6px; }
 .fb-result.active { background: var(--accent); border-color: var(--accent); color: #fff; }
 .fb-actions { display: flex; flex-wrap: wrap; gap: 4px; max-width: 300px; }
 .fb-table td { vertical-align: middle; }
+.fb-table tbody tr[data-fbrow] { cursor: pointer; }
+.fb-table tbody tr[data-fbrow]:hover { background: var(--bg-subtle); }
+.fb-open { border: 0; background: transparent; padding: 0; text-align: left; color: var(--text-primary); font-weight: 600; font-size: inherit; cursor: pointer; }
+.fb-open:hover { color: var(--accent); text-decoration: underline; }
+.fb-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; }
+.fb-filters .input { width: auto; min-width: 150px; }
+.fb-filters .input.wide { min-width: 260px; flex: 1; }
+.fb-chat-drawer { width: 760px; }
+.fb-chat-head-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; }
+.fb-chat-msg { border: 1px solid var(--border-default); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; background: var(--bg-surface); }
+.fb-chat-msg.out { background: var(--accent-soft); border-color: #BFDBFE; }
+.fb-chat-msg-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-muted); margin-bottom: 4px; }
+.fb-chat-msg-subj { font-weight: 600; font-size: 12.5px; margin: 3px 0 6px; color: var(--text-primary); }
+.fb-chat-msg-body { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; line-height: 1.65; color: var(--text-primary); }
+.fb-chat-msg-body.collapsed { max-height: 260px; overflow: hidden; }
+.fb-chat-more { margin-top: 5px; }
+.fb-chat-msg .reply-ai-summary { margin-top: 4px; }
+.fb-research-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; font-size: 12.5px; }
+.fb-research-item { border-bottom: 1px dashed var(--border-default); padding: 5px 0; }
+.fb-research-item .k { color: var(--text-muted); font-size: 11.5px; }
+.fb-research-item .v { white-space: pre-wrap; word-break: break-word; margin-top: 2px; }
+.fb-research-full { grid-column: 1 / -1; }
+.fb-chat-foot { display: flex; flex-direction: column; gap: 7px; }
+.fb-chat-foot .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.fb-chat-foot textarea { min-height: 84px; }
+.fb-send-note { font-size: 11px; color: var(--text-muted); }
+.fb-chat-empty { padding: 18px; text-align: center; color: var(--text-muted); font-size: 12.5px; }
+@media (max-width: 900px) { .fb-research-grid { grid-template-columns: 1fr; } }
 .fb-note { min-width: 150px; }
 
 
@@ -454,7 +482,7 @@ select.input { padding-right: 6px; }
   </nav>
   <div class="sidebar-foot">
     仅监听 127.0.0.1 · 单操作员工位<br>
-    v1 只推草稿箱，不代发邮件<br>
+    首封只推草稿箱，不代发邮件；销售反馈页的客户对话回复经人工确认后发送<br>
     写操作避开 07:00 / 08:15 / 13:00
   </div>
 </aside>
@@ -794,7 +822,14 @@ select.input { padding-right: 6px; }
     </div>
     <div id="fb-sub-fill">
     <div class="card">
-      <div class="card-title"><span>已出卡 / 已发信客户 <span class="sub">点选结果标签 + 备注后保存</span></span><span class="sub" id="fb-count"></span></div>
+      <div class="card-title"><span>已出卡 / 已发信客户 <span class="sub">点选结果标签 + 备注后保存；点击客户查看全部邮件往来、背调并回复</span></span><span class="sub" id="fb-count"></span></div>
+      <div class="fb-filters">
+        <label class="muted" for="fb-date">出卡日期</label>
+        <select class="input" id="fb-date"><option value="">全部日期</option></select>
+        <input class="input wide" id="fb-q" type="search" placeholder="搜索客户 / 邮箱 / 域名 / 主题 / 节点..." aria-label="搜索客户">
+        <button class="btn sm" id="fb-filter-reset" type="button">重置</button>
+        <span class="muted" id="fb-filter-hint"></span>
+      </div>
       <div class="table-wrap table-scroll">
         <table class="table fb-table" id="fb-table">
           <thead><tr><th>客户</th><th>tree_node_id</th><th>发信 / 邮箱</th><th>最近草稿</th><th>结果标签</th><th>备注</th><th></th></tr></thead>
@@ -912,6 +947,33 @@ select.input { padding-right: 6px; }
 </main>
 
 <!-- 线索背调抽屉 -->
+<div class="backdrop hidden" id="fb-chat-backdrop"></div>
+<aside class="drawer fb-chat-drawer" id="fb-chat-drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <h2 id="fb-chat-title">客户邮件对话</h2>
+      <div class="muted" id="fb-chat-sub"></div>
+    </div>
+    <button class="btn ghost sm" id="fb-chat-close" type="button">关闭</button>
+  </div>
+  <div class="drawer-body" id="fb-chat-body">
+    <div class="fb-chat-empty">点击客户查看邮件往来与背调信息</div>
+  </div>
+  <div class="drawer-foot fb-chat-foot" id="fb-chat-foot">
+    <div class="row">
+      <span class="muted">收件人</span>
+      <select class="input" id="fb-mail-to" style="min-width:240px;width:auto"></select>
+      <span class="muted">发件</span><span class="mono" id="fb-mail-from">—</span>
+    </div>
+    <input class="input" id="fb-mail-subject" placeholder="邮件主题" maxlength="300">
+    <textarea class="input" id="fb-mail-body" rows="4" placeholder="在聊天框里输入回复，或点「AI 生成回复」基于邮件往来 + 背调生成回复，再确认发送"></textarea>
+    <div class="row">
+      <button class="btn" id="fb-ai-reply" type="button">✨ AI 生成回复</button>
+      <button class="btn primary" id="fb-mail-send" type="button">发送邮件</button>
+      <span class="fb-send-note">经企业邮箱 SMTP 真实发送并归档到已发送；发送前会二次确认</span>
+    </div>
+  </div>
+</aside>
 <div class="backdrop hidden" id="drawer-backdrop"></div>
 <aside class="drawer" id="candidate-drawer" aria-hidden="true">
   <div class="drawer-head">
@@ -1140,7 +1202,8 @@ select.input { padding-right: 6px; }
     drafts: { dates: [], card_date: '', list: [], currentId: null, qa: null, rewrite: null, qaSeq: 0, rewriteSeq: 0, listSeq: 0, subtab: 'first' },
     t2: { filter: 'eligible', eligible: null, followups: null, selected: null, parent: null, followup: null, angle: '', qaSeq: 0, genSeq: 0, qaTimer: null },
     queue: { tree_node_id: '', status: '' },
-    feedback: { data: null, picks: {}, notes: {} },
+    feedback: { data: null, picks: {}, notes: {}, date: '', q: '', loadSeq: 0, searchTimer: null,
+                openId: null, chat: null, chatSeq: 0, chatTab: 'emails', expanded: {}, sendToken: '' },
     replies: { items: [], counts: {} },
     replyGroup: 'urgent',
     drawer: { candidateId: null, data: null, seq: 0 },
@@ -3155,23 +3218,33 @@ select.input { padding-right: 6px; }
     if (sum) sum.classList.toggle('hidden', s !== 'summary');
   }
 
-  async function loadFeedbackTab(preserveEdits) {
+  async function loadFeedbackTab(preserveEdits, opts) {
     if (preserveEdits) {
       $$('#fb-tbody .fb-note').forEach(el => {
         const cid = el.getAttribute('data-cid');
         if (cid != null) state.feedback.notes[String(cid)] = el.value;
       });
     }
+    const seq = ++state.feedback.loadSeq;
     try {
-      const data = await api('/api/feedback');
+      const params = new URLSearchParams();
+      if (state.feedback.date) params.set('date', state.feedback.date);
+      if (state.feedback.q) params.set('q', state.feedback.q);
+      const qs = params.toString();
+      const data = await api('/api/feedback' + (qs ? '?' + qs : ''));
+      if (seq !== state.feedback.loadSeq) return;
       state.feedback.data = data;
       if (!preserveEdits) {
         state.feedback.picks = {};
         state.feedback.notes = {};
       }
+      renderFbDateOptions(data);
       renderFeedback();
-    } catch (e) { toast('反馈加载失败：' + e.message, 'err'); }
-    await loadReplies();
+    } catch (e) {
+      if (seq === state.feedback.loadSeq) toast('反馈加载失败：' + e.message, 'err');
+      return;
+    }
+    if (!opts || !opts.skipReplies) await loadReplies();
   }
 
   const REPLY_TYPE_META = {
@@ -3361,6 +3434,23 @@ select.input { padding-right: 6px; }
     finally { btns.forEach(b => { b.disabled = false; }); }
   }
 
+  function renderFbDateOptions(data) {
+    const sel = $('#fb-date');
+    if (!sel) return;
+    const dates = (data && data.dates) || [];
+    const counts = (data && data.date_counts) || {};
+    const cur = state.feedback.date || '';
+    sel.innerHTML = '<option value="">全部日期</option>' + dates.map(d =>
+      '<option value="' + esc(d) + '">' + esc(d) + '（' + num(counts[d]) + '）</option>').join('');
+    if (cur && dates.includes(cur)) sel.value = cur;
+    else {
+      sel.value = '';
+      if (cur) state.feedback.date = '';
+    }
+    const qEl = $('#fb-q');
+    if (qEl && qEl.value !== (state.feedback.q || '')) qEl.value = state.feedback.q || '';
+  }
+
   function renderFeedback() {
     const data = state.feedback.data;
     if (!data) return;
@@ -3370,9 +3460,23 @@ select.input { padding-right: 6px; }
     $('#fb-sum-tree').innerHTML = sum.by_tree_node.length ? sum.by_tree_node.map(g => row(g, 'tree_node_id')).join('') : '<tr><td colspan="6"><div class="empty">暂无归因数据</div></td></tr>';
     $('#fb-sum-hook').innerHTML = sum.by_hook_type.length ? sum.by_hook_type.map(g => row(g, 'hook_type')).join('') : '<tr><td colspan="6"><div class="empty">暂无归因数据</div></td></tr>';
     const list = data.customers || [];
-    $('#fb-count').textContent = '共 ' + list.length + ' 家 · 已发 ' + ((sum.totals || {}).sent || 0) + ' · 反馈 ' + ((sum.totals || {}).feedback || 0) + ' 条';
+    const totalAll = data.total_all == null ? list.length : data.total_all;
+    const flt = data.filter || {};
+    const isFiltered = !!(flt.date || flt.q);
+    $('#fb-count').textContent = (isFiltered ? ('筛选 ' + list.length + ' / 共 ' + totalAll + ' 家') : ('共 ' + list.length + ' 家')) +
+      ' · 已发 ' + ((sum.totals || {}).sent || 0) + ' · 反馈 ' + ((sum.totals || {}).feedback || 0) + ' 条';
+    const hint = $('#fb-filter-hint');
+    if (hint) {
+      const bits = [];
+      if (flt.date) bits.push('出卡 ' + flt.date);
+      if (flt.q) bits.push('搜索「' + flt.q + '」');
+      hint.textContent = bits.join(' · ');
+    }
     const tbody = $('#fb-tbody');
-    if (!list.length) { tbody.innerHTML = '<tr><td colspan="7"><div class="empty">暂无已出卡 / 已发信客户</div></td></tr>'; return; }
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">' + (isFiltered ? '当前筛选条件下暂无客户' : '暂无已出卡 / 已发信客户') + '</div></td></tr>';
+      return;
+    }
     tbody.innerHTML = list.map(c => {
       const latest = c.latest_feedback;
       const picked = state.feedback.picks[c.id] || (latest && FB_RESULTS.includes(latest.result) ? latest.result : '');
@@ -3380,10 +3484,13 @@ select.input { padding-right: 6px; }
       const noteVal = Object.prototype.hasOwnProperty.call(state.feedback.notes || {}, noteKey)
         ? state.feedback.notes[noteKey] : ((latest && latest.note) || '');
       const btns = FB_RESULTS.map(r => '<button class="pill fb-result' + (picked === r ? ' active' : '') + '" data-cid="' + c.id + '" data-result="' + esc(r) + '">' + esc(r) + '</button>').join('');
+      const dispDate = c.card_date_display || c.delivered_on || c.card_date || c.sent_on || '';
       return '<tr data-fbrow="' + c.id + '">' +
-        '<td><strong>' + esc(c.company || ('#' + c.id)) + '</strong><div class="muted">#' + c.id + ' · ' + esc(c.location || '') + '</div></td>' +
+        '<td><button type="button" class="fb-open" data-cid="' + c.id + '">' + esc(c.company || c.cand_name || ('#' + c.id)) + '</button>' +
+          '<div class="muted">#' + c.id + ' · ' + esc(c.location || '') + ' · 出卡 ' + esc(dispDate || '—') + '</div></td>' +
         '<td>' + esc(c.tree_node_id || '—') + '</td>' +
-        '<td>' + esc(c.sent_on || '—') + '<div class="muted">' + esc(c.recipient_email || c.verified_email || '') + '</div></td>' +
+        '<td>' + esc(c.sent_on || '—') + '<div class="muted">' + esc(c.recipient_email || c.verified_email || '') + '</div>' +
+          '<button type="button" class="btn ghost sm fb-open" data-cid="' + c.id + '">邮件 / 背调</button></td>' +
         '<td style="max-width:220px">' + esc(c.subject || '—') + '<div class="muted">' + esc(c.card_date || '') + ' · ' + esc(c.hook_type || '—') + '</div></td>' +
         '<td><div class="fb-actions">' + btns + '</div></td>' +
         '<td><input class="input fb-note" data-cid="' + c.id + '" placeholder="备注（可选）" value="' + esc(noteVal) + '"></td>' +
@@ -3407,6 +3514,241 @@ select.input { padding-right: 6px; }
       toast('反馈已保存：' + result);
       await loadFeedbackTab();
     } catch (e) { showErrorModal('保存反馈失败', e); }
+  }
+
+  // ───────────────── 客户邮件对话 / 背调 / 回复（M5） ─────────────────
+  const FB_RESEARCH_LABELS = [
+    ['f_what', '做什么 / 公司画像', true], ['f_hook', '切入钩子', true], ['f_pain', '痛点', true],
+    ['f_caution', '注意事项 / 红线', true], ['f_supplier', '现有供应商', false],
+    ['f_contact', '联系人 / 决策人', false], ['f_contact_title', '联系人职位', false],
+    ['f_timing', '采购窗口', false], ['note', '采集 / 业务备注', true],
+    ['company_size', '公司规模', false], ['employees_count', '员工数', false], ['founded_year', '成立年份', false],
+    ['industry_tags', '行业标签', false], ['parent_co', '母公司', false], ['parent_evidence', '归属证据', false],
+    ['verified_email', '验证邮箱', false], ['emails', '候选邮箱', false],
+    ['verify_status', '验活状态', false], ['verify_note', '验活备注', false], ['verified_on', '验活日期', false],
+    ['ownership_checked_on', '归属核查', false], ['hunter_name', 'Hunter 联系人', false],
+    ['hunter_position', 'Hunter 职位', false], ['hunter_email', 'Hunter 邮箱', false],
+    ['hunter_email2', '备用邮箱', false], ['inferred_dm', '推断决策人', false],
+    ['email_context', '邮箱语境', false], ['delivered_on', '出卡日期', false],
+    ['sent_on', '发信日期', false], ['tree_node_id', '获客节点', false], ['bucket', '桶', false],
+    ['source', '来源', false], ['score', '评分', false]
+  ];
+
+  function fbSafeLink(v) {
+    const s = String(v || '').trim();
+    return /^https?:\/\//i.test(s) ? s : '';
+  }
+
+  function fbCloseChat() {
+    const dr = $('#fb-chat-drawer');
+    if (dr) { dr.classList.remove('open'); dr.setAttribute('aria-hidden', 'true'); }
+    const bd = $('#fb-chat-backdrop');
+    if (bd) bd.classList.add('hidden');
+    state.feedback.chatSeq++;
+    state.feedback.openId = null;
+    state.feedback.chat = null;
+  }
+
+  function fbNewToken() {
+    try {
+      if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+    } catch (e) { /* ignore */ }
+    return 'fb-' + Date.now() + '-' + Math.random().toString(16).slice(2);
+  }
+
+  async function fbOpenChat(cid) {
+    const id = String(cid);
+    state.feedback.openId = id;
+    state.feedback.chat = null;
+    state.feedback.chatTab = 'emails';
+    state.feedback.expanded = {};
+    state.feedback.sendToken = fbNewToken();
+    const seq = ++state.feedback.chatSeq;
+    const drawer = $('#fb-chat-drawer');
+    if (drawer) { drawer.classList.add('open'); drawer.setAttribute('aria-hidden', 'false'); }
+    $('#fb-chat-backdrop').classList.remove('hidden');
+    $('#fb-chat-title').textContent = '加载中…';
+    $('#fb-chat-sub').textContent = '#' + id;
+    $('#fb-chat-body').innerHTML = '<div class="fb-chat-empty">正在加载邮件往来、来信原文与背调信息…</div>';
+    $('#fb-mail-to').innerHTML = '';
+    $('#fb-mail-subject').value = '';
+    $('#fb-mail-body').value = '';
+    $('#fb-mail-from').textContent = '—';
+    try {
+      const data = await api('/api/feedback/customers/' + encodeURIComponent(id) + '/conversation');
+      if (seq !== state.feedback.chatSeq || state.feedback.openId !== id) return;
+      state.feedback.chat = data;
+      fbRenderChatHeader();
+      fbRenderChat();
+      fbFillComposer(data);
+      const cb = $('#fb-chat-body'); if (cb) cb.scrollTop = cb.scrollHeight;
+    } catch (e) {
+      if (seq !== state.feedback.chatSeq) return;
+      $('#fb-chat-title').textContent = '客户邮件对话';
+      $('#fb-chat-body').innerHTML = '<div class="fb-chat-empty">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  function fbRenderChatHeader() {
+    const data = state.feedback.chat || {};
+    const c = data.candidate || {};
+    $('#fb-chat-title').textContent = c.company || c.name || ('客户 #' + (c.id || ''));
+    $('#fb-chat-sub').textContent = '#' + (c.id || '') + ' · ' + (c.tree_node_id || '未分节点') +
+      ' · 出卡 ' + (c.delivered_on || '—') + ' · 已发信 ' + (c.sent_on || '—') +
+      ' · ' + (c.verified_email || c.emails || '');
+  }
+
+  function fbFillComposer(data) {
+    const sel = $('#fb-mail-to');
+    if (!sel) return;
+    const known = (data && data.known_emails) || [];
+    const def = (data && data.defaults) || {};
+    const listKnown = known.slice();
+    if (def.recipient && !listKnown.some(x => x.toLowerCase() === String(def.recipient).toLowerCase())) listKnown.unshift(def.recipient);
+    sel.innerHTML = listKnown.map(e => '<option value="' + esc(e) + '">' + esc(e) + '</option>').join('');
+    if (def.recipient) sel.value = def.recipient;
+    else if (listKnown.length) sel.value = listKnown[0];
+    $('#fb-mail-subject').value = def.subject || '';
+    $('#fb-mail-body').value = '';
+    $('#fb-mail-from').textContent = ((data && data.mailbox) || {}).from_email || '—';
+  }
+
+  function fbRenderChat() {
+    const data = state.feedback.chat;
+    const body = $('#fb-chat-body');
+    if (!data || !body) return;
+    const foot = $('#fb-chat-foot');
+    if (foot) foot.classList.toggle('hidden', state.feedback.chatTab === 'research');
+    const c = data.candidate || {};
+    const r = data.research || {};
+    const emails = data.emails || [];
+    const web = fbSafeLink(c.website || r.website);
+    const headBits = [];
+    headBits.push('邮箱：' + esc(c.verified_email || r.verified_email || '—'));
+    headBits.push('节点：' + esc(c.tree_node_id || '—'));
+    headBits.push('状态：' + esc(c.status || '—') + ' · 验活：' + esc(c.verify_status || '—'));
+    if (web) headBits.push('<a href="' + esc(web) + '" target="_blank" rel="noopener noreferrer">' + esc(web) + '</a>');
+    const tabs = '<div class="seg" id="fb-chat-tabs">' +
+      '<button type="button" class="seg-btn' + (state.feedback.chatTab === 'emails' ? ' active' : '') + '" data-fbtab="emails">邮件往来（' + emails.length + '）</button>' +
+      '<button type="button" class="seg-btn' + (state.feedback.chatTab === 'research' ? ' active' : '') + '" data-fbtab="research">背调信息</button></div>';
+    const warnHtml = (data.warnings && data.warnings.length)
+      ? '<div class="muted" style="margin-bottom:8px">提示：' + esc(data.warnings.join('；')) + '</div>' : '';
+    let content = '';
+    if (state.feedback.chatTab === 'research') {
+      const items = [];
+      FB_RESEARCH_LABELS.forEach(([k, label, full]) => {
+        let v = r[k];
+        if (v == null || v === '') v = '—';
+        items.push('<div class="fb-research-item' + (full ? ' fb-research-full' : '') + '"><div class="k">' + esc(label) + '</div><div class="v">' + esc(v) + '</div></div>');
+      });
+      const lead = r.lead;
+      let leadHtml = '';
+      if (lead && typeof lead === 'object') {
+        const leadFields = [['background', '公司背景'], ['pain_evidence', '痛点证据'], ['existing_supplier', '现有供应商'],
+          ['hook', '切入点'], ['cautions', '注意事项'], ['contact_name', '联系人'], ['contact_title', '职位'],
+          ['contact_email', '邮箱'], ['timing', '采购时机'], ['notes', '备注'], ['completeness', '完整度']];
+        const rowsL = leadFields.filter(([k]) => lead[k] != null && lead[k] !== '').map(([k, lab]) =>
+          '<div class="fb-research-item"><div class="k">' + esc(lab) + '</div><div class="v">' + esc(lead[k]) + '</div></div>').join('');
+        if (rowsL) leadHtml = '<details open style="margin-bottom:10px"><summary style="cursor:pointer;font-weight:600;margin-bottom:6px">Leads 线索库背调</summary><div class="fb-research-grid">' + rowsL + '</div></details>';
+      }
+      const fbs = data.feedback || [];
+      const fbHtml = fbs.length ? fbs.map(f => '<div class="fb-research-item"><div class="k">' + esc(f.logged_at || '') + ' · ' + esc(f.result || '') + '</div><div class="v">' + esc(f.note || '') + '</div></div>').join('')
+        : '<div class="muted">暂无销售反馈记录</div>';
+      content = '<div class="fb-research-grid">' + items.join('') + '</div>' +
+        '<div style="margin-top:12px">' + leadHtml + '<div class="fb-research-item fb-research-full"><div class="k">销售反馈历史</div><div class="v">' + fbHtml + '</div></div></div>';
+    } else {
+      if (!emails.length) content = '<div class="fb-chat-empty">暂无邮件往来记录</div>';
+      else content = emails.map(m => {
+        const out = m.direction === 'out';
+        const meta = m.meta || {};
+        const badges = [];
+        if (!out) {
+          if (meta.intent_zh) badges.push('<span class="badge ' + (meta.intent_label === 'meeting' ? 'hot' : (meta.intent_label === 'risk_unsub' || meta.intent_label === 'risk_alert' ? 'risk' : 'info')) + '">' + esc(meta.intent_zh) + '</span>');
+          if (meta.action_zh) badges.push('<span class="badge ' + (meta.action_required === 'urgent' ? 'hot' : (meta.action_required === 'normal' ? 'warn' : 'muted')) + '">' + esc(meta.action_zh) + '</span>');
+          if (meta.ticket_id) badges.push('<span class="badge info">工单 #' + esc(meta.ticket_id) + '</span>');
+        }
+        const bodyText = String(m.body || '');
+        const expanded = !!state.feedback.expanded[m.id] || bodyText.length <= 1200;
+        const badgeHtml = badges.length ? '<div style="margin:3px 0">' + badges.join(' ') + '</div>' : '';
+        const summaryHtml = (!out && meta.ai_summary) ? '<div class="reply-ai-summary">AI 摘要：' + esc(meta.ai_summary) + '</div>' : '';
+        const revisit = (!out && meta.revisit_after) ? '<div class="muted">建议回访：' + esc(meta.revisit_after) + '</div>' : '';
+        return '<div class="fb-chat-msg ' + (out ? 'out' : 'in') + '">' +
+          '<div class="fb-chat-msg-head"><span>' + esc(m.kind || '') + ' · ' + (out ? '我方发出' : '客户来信') + '</span><span>' + esc(m.at || '') + '</span></div>' +
+          '<div class="muted">' + (out ? 'To: ' : 'From: ') + esc(out ? (m.to || '') : (m.from || '')) + ' · ' + esc(m.status || '') + '</div>' +
+          '<div class="fb-chat-msg-subj">' + esc(m.subject || '(无主题)') + '</div>' + badgeHtml +
+          '<div class="fb-chat-msg-body' + (expanded ? '' : ' collapsed') + '">' + esc(bodyText) + '</div>' +
+          (bodyText.length > 1200 ? '<button type="button" class="btn ghost sm fb-chat-more" data-mid="' + esc(m.id) + '">' + (expanded ? '收起' : '展开全文') + '</button>' : '') +
+          summaryHtml + revisit + '</div>';
+      }).join('');
+    }
+    body.innerHTML = '<div class="fb-chat-head-meta">' + headBits.join('') + '</div>' + warnHtml + tabs +
+      '<div id="fb-chat-emails" class="' + (state.feedback.chatTab === 'emails' ? '' : 'hidden') + '">' + (state.feedback.chatTab === 'emails' ? content : '') + '</div>' +
+      '<div id="fb-chat-research" class="' + (state.feedback.chatTab === 'research' ? '' : 'hidden') + '">' + (state.feedback.chatTab === 'research' ? content : '') + '</div>';
+  }
+
+  async function fbGenAiReply() {
+    const cid = state.feedback.openId;
+    if (!cid) return;
+    const btn = $('#fb-ai-reply');
+    if (btn && btn.disabled) return;
+    const old = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'AI 生成中…（DeepSeek）'; }
+    try {
+      const res = await api('/api/feedback/customers/' + encodeURIComponent(cid) + '/ai-reply', { method: 'POST', body: {} });
+      if (String(state.feedback.openId) !== String(cid)) return;
+      if (res.subject) $('#fb-mail-subject').value = res.subject;
+      if (res.body) $('#fb-mail-body').value = res.body;
+      if (res.recipient) {
+        const sel = $('#fb-mail-to');
+        if (!Array.from(sel.options).some(o => o.value.toLowerCase() === String(res.recipient).toLowerCase())) {
+          const opt = document.createElement('option'); opt.value = res.recipient; opt.textContent = res.recipient; sel.insertBefore(opt, sel.firstChild);
+        }
+        sel.value = res.recipient;
+      }
+      toast('AI 回复已填入聊天框，可修改后点「发送邮件」');
+    } catch (e) { showErrorModal('AI 生成回复失败', e); }
+    finally { if (btn) { btn.disabled = false; btn.textContent = old; } }
+  }
+
+  async function fbSendMail() {
+    const cid = state.feedback.openId;
+    if (!cid) return;
+    const btn = $('#fb-mail-send');
+    if (btn && btn.disabled) return;
+    const to = ($('#fb-mail-to').value || '').trim();
+    const subject = ($('#fb-mail-subject').value || '').trim();
+    const body = ($('#fb-mail-body').value || '').trim();
+    if (!to) { toast('请选择收件人邮箱', 'warn'); return; }
+    if (!subject) { toast('请填写邮件主题', 'warn'); return; }
+    if (!body) { toast('请填写邮件正文', 'warn'); return; }
+    const ok = await confirmDialog({
+      title: '确认发送邮件？',
+      html: '收件人：<b>' + esc(to) + '</b><br>主题：<b>' + esc(subject) + '</b><br>正文：' + body.length + ' 字<br><span class="muted">将经企业邮箱 SMTP 真实发送并归档到「已发送」，发出后无法撤回。</span>',
+      confirmText: '确认发送', danger: true
+    });
+    if (!ok) return;
+    if (!state.feedback.sendToken) state.feedback.sendToken = fbNewToken();
+    const old = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '发送中…'; }
+    try {
+      const res = await api('/api/feedback/customers/' + encodeURIComponent(cid) + '/mail-reply', {
+        method: 'POST', body: { to: to, subject: subject, body: body, confirm: true, client_token: state.feedback.sendToken }
+      });
+      if (String(state.feedback.openId) !== String(cid)) return;
+      state.feedback.sendToken = fbNewToken();
+      const arch = res.archived_sent ? '已归档到已发送' : ('已发送（归档提示：' + (res.archive_error || '未知') + '）');
+      toast('邮件已发送给 ' + (res.to || to) + ' · ' + arch + (res.duplicate ? '（幂等返回）' : ''));
+      if (res.db_warning) toast(res.db_warning, 'warn');
+      try {
+        const data = await api('/api/feedback/customers/' + encodeURIComponent(cid) + '/conversation');
+        if (String(state.feedback.openId) === String(cid)) {
+          state.feedback.chat = data; fbRenderChatHeader(); fbRenderChat(); fbFillComposer(data);
+          const cb2 = $('#fb-chat-body'); if (cb2) cb2.scrollTop = cb2.scrollHeight;
+        }
+      } catch (e2) { /* 刷新失败不影响已发送 */ }
+      loadFeedbackTab(true, { skipReplies: true });
+    } catch (e) { showErrorModal('发送邮件失败', e); }
+    finally { if (btn) { btn.disabled = false; btn.textContent = old; } }
   }
 
   // ═════════════════════════ 影子实验室（v4.0-Shadow Phase 4） ═════════════════════════
@@ -4603,8 +4945,59 @@ select.input { padding-right: 6px; }
         return;
       }
       const sb = ev.target.closest('.fb-save');
-      if (sb) saveFeedback(sb.getAttribute('data-cid'));
+      if (sb) { saveFeedback(sb.getAttribute('data-cid')); return; }
+      const op = ev.target.closest('.fb-open');
+      if (op) { fbOpenChat(op.getAttribute('data-cid')); return; }
+      if (ev.target.closest('input,button,select,textarea,label,a')) return;
+      const tr = ev.target.closest('tr[data-fbrow]');
+      if (tr) fbOpenChat(tr.getAttribute('data-fbrow'));
     });
+    $('#fb-tbody').addEventListener('input', (ev) => {
+      const ni = ev.target.closest('.fb-note');
+      if (ni) state.feedback.notes[String(ni.getAttribute('data-cid'))] = ni.value;
+    });
+    const fbDateSel = $('#fb-date');
+    if (fbDateSel) fbDateSel.addEventListener('change', () => {
+      state.feedback.date = fbDateSel.value || '';
+      loadFeedbackTab(true, { skipReplies: true });
+    });
+    const fbQ = $('#fb-q');
+    if (fbQ) fbQ.addEventListener('input', () => {
+      state.feedback.q = (fbQ.value || '').trim();
+      if (state.feedback.searchTimer) clearTimeout(state.feedback.searchTimer);
+      state.feedback.searchTimer = setTimeout(() => { loadFeedbackTab(true, { skipReplies: true }); }, 280);
+    });
+    const fbReset = $('#fb-filter-reset');
+    if (fbReset) fbReset.addEventListener('click', () => {
+      state.feedback.date = ''; state.feedback.q = '';
+      if (fbDateSel) fbDateSel.value = '';
+      if (fbQ) fbQ.value = '';
+      loadFeedbackTab(true, { skipReplies: true });
+    });
+    const fbChatClose = $('#fb-chat-close');
+    if (fbChatClose) fbChatClose.addEventListener('click', fbCloseChat);
+    const fbChatBackdrop = $('#fb-chat-backdrop');
+    if (fbChatBackdrop) fbChatBackdrop.addEventListener('click', fbCloseChat);
+    const fbChatBody = $('#fb-chat-body');
+    if (fbChatBody) fbChatBody.addEventListener('click', (ev) => {
+      const tb = ev.target.closest('[data-fbtab]');
+      if (tb) {
+        state.feedback.chatTab = tb.getAttribute('data-fbtab') === 'research' ? 'research' : 'emails';
+        fbRenderChat();
+        return;
+      }
+      const mb = ev.target.closest('.fb-chat-more');
+      if (mb) {
+        const mid = mb.getAttribute('data-mid');
+        state.feedback.expanded[mid] = !state.feedback.expanded[mid];
+        fbRenderChat();
+        return;
+      }
+    });
+    const fbAiBtn = $('#fb-ai-reply');
+    if (fbAiBtn) fbAiBtn.addEventListener('click', fbGenAiReply);
+    const fbSendBtn = $('#fb-mail-send');
+    if (fbSendBtn) fbSendBtn.addEventListener('click', fbSendMail);
 
     // 待确认回信 / 退信 四组切换
     const replyGroups = $('#reply-groups');
@@ -4775,7 +5168,7 @@ select.input { padding-right: 6px; }
       if (wasNode) markShadowSelected(state.shadow.selectedNodeId);
     });
 
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeDrawer(); openSideDrawer(null); } });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeDrawer(); fbCloseChat(); openSideDrawer(null); } });
   }
 
   // ─────────── 启动 ───────────

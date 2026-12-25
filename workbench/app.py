@@ -45,13 +45,15 @@ import reply_sync_cron        # noqa: E402
 import touch2                 # noqa: E402
 from workbench import activity as wb_activity   # noqa: E402
 from workbench import mailbox                   # noqa: E402
+from workbench import customer_chat             # noqa: E402
 from workbench import shadow_cards            # noqa: E402
 from workbench import shadow_db                 # noqa: E402
 from workbench import shadow_trees              # noqa: E402
 from workbench import shadow_worker             # noqa: E402
 import intel_radar                              # noqa: E402
 from workbench.db import (                      # noqa: E402
-    backup_db, feedback_attribution, file_lock, get_conn, migrate_reply_sync, migrate_touch2,
+    backup_db, feedback_attribution, file_lock, get_conn, migrate_customer_chat,
+    migrate_reply_sync, migrate_touch2,
 )
 
 # 测试可 patch 的模块级路径
@@ -2558,11 +2560,18 @@ def _feedback_summary(con):
 
 
 @app.get("/api/feedback")
-def api_feedback_get():
+def api_feedback_get(date_filter: str = Query("", alias="date"), q: str = Query("")):
+    df = str(date_filter or "").strip()
+    if df and not re.match(r"^\d{4}-\d{2}-\d{2}$", df):
+        raise HTTPException(400, detail="date 必须是 YYYY-MM-DD")
+    query_str = str(q or "").strip()[:100]
     con = get_conn(DB)
     try:
         rows = con.execute("""
-            SELECT c.id, COALESCE(NULLIF(c.company,''), c.name, '') AS company, c.location,
+            SELECT c.id, COALESCE(NULLIF(c.company,''), c.name, '') AS company,
+                   COALESCE(c.name,'') AS cand_name, c.location,
+                   COALESCE(c.domain,'') AS domain, COALESCE(c.root_domain,'') AS root_domain,
+                   COALESCE(c.website,'') AS website,
                    c.tree_node_id, c.bucket, c.verified_email, c.sent_on, c.delivered_on, c.status,
                    d.id AS draft_id, d.recipient_email, d.subject, d.card_date, d.hook_type,
                    d.sku_price_tag, d.route_persona
@@ -2576,15 +2585,104 @@ def api_feedback_get():
         for r in con.execute("SELECT candidate_id, draft_id, result, note, logged_at FROM feedback "
                              "WHERE candidate_id IS NOT NULL ORDER BY id").fetchall():
             latest[r["candidate_id"]] = dict(r)
-        customers = []
+        customers_all = []
+        date_counts = {}
         for r in rows:
             item = dict(r)
             item["latest_feedback"] = latest.get(r["id"])
+            disp = str(item.get("delivered_on") or item.get("card_date") or item.get("sent_on") or "").strip()[:10]
+            item["card_date_display"] = disp
+            if disp:
+                date_counts[disp] = date_counts.get(disp, 0) + 1
+            customers_all.append(item)
+        dates = sorted(date_counts.keys(), reverse=True)
+        needle = query_str.lower()
+        search_fields = ("company", "cand_name", "recipient_email", "verified_email", "subject",
+                         "tree_node_id", "location", "hook_type", "domain", "root_domain", "website")
+        customers = []
+        for item in customers_all:
+            if df and item.get("card_date_display") != df:
+                continue
+            if needle and needle not in " ".join(str(item.get(k) or "") for k in search_fields).lower():
+                continue
             customers.append(item)
         summary = _feedback_summary(con)
     finally:
         con.close()
-    return {"customers": customers, "summary": summary}
+    return {"customers": customers, "summary": summary, "dates": dates, "date_counts": date_counts,
+            "total_all": len(customers_all), "total_filtered": len(customers),
+            "filter": {"date": df, "q": query_str}}
+
+
+def _ensure_customer_chat(con):
+    """幂等确保客户对话表存在（缺表先 backup before-customer-chat）。"""
+    return migrate_customer_chat(con, db_path=DB, backup_dir=BACKUP_DIR)
+
+
+def _chat_load_env():
+    """读取工作台 .env 的邮箱配置（只用于 IMAP 拉原文 / SMTP 发送，绝不返回给前端）。"""
+    try:
+        env = llm_client._read_dotenv(ENV_FILE)
+    except Exception:  # noqa: BLE001
+        return None
+    if not (str(env.get("MAIL_USER") or "").strip() and str(env.get("MAIL_PASS") or "").strip()):
+        return None
+    return env
+
+
+@app.get("/api/feedback/customers/{candidate_id}/conversation")
+def api_feedback_conversation(candidate_id: int):
+    con = get_conn(DB)
+    try:
+        env = _chat_load_env()
+        return customer_chat.load_conversation(
+            con, candidate_id, env=env,
+            mailbox_from=(env or {}).get("MAIL_USER") or "")
+    except customer_chat.ChatError as e:
+        raise HTTPException(e.status_code, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.post("/api/feedback/customers/{candidate_id}/ai-reply")
+def api_feedback_ai_reply(candidate_id: int, payload: dict = Body(default={})):
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    instruction = str(payload.get("instruction") or "")[:500]
+    con = get_conn(DB)
+    try:
+        env = _chat_load_env()
+        return customer_chat.generate_ai_reply(con, candidate_id, instruction=instruction, env=env)
+    except customer_chat.ChatError as e:
+        raise HTTPException(e.status_code, detail=str(e))
+    finally:
+        con.close()
+
+
+@app.post("/api/feedback/customers/{candidate_id}/mail-reply")
+def api_feedback_mail_reply(candidate_id: int, payload: dict = Body(...)):
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail="请求体必须是 JSON 对象")
+    con = get_conn(DB)
+    try:
+        env = _chat_load_env()
+        if not env:
+            raise HTTPException(400, detail="邮箱配置缺失（.env 需 MAIL_USER / MAIL_PASS / MAIL_IMAP_HOST 或 MAIL_SMTP_HOST）")
+        _ensure_customer_chat(con)
+        with file_lock(OUT_DIR / ".customer_chat_send.lock", timeout=5.0):
+            res = customer_chat.send_chat_email(
+                con, candidate_id, payload, env,
+                activity_path=ACTIVITY_FILE)
+        res["schedule_note"] = SCHEDULE_NOTE
+        return res
+    except TimeoutError:
+        raise HTTPException(409, detail="已有邮件发送操作在进行，请稍后重试")
+    except customer_chat.ChatError as e:
+        raise HTTPException(e.status_code, detail=str(e))
+    finally:
+        con.close()
 
 
 @app.post("/api/feedback")

@@ -105,6 +105,26 @@ def ensure_touch2_migration():
         con.close()
 
 
+def ensure_customer_chat_migration():
+    """客户对话表（customer_outbound_emails / reply_event_bodies）缺失时先 backup 再迁移。"""
+    try:
+        con = _ro_conn()
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    if {"customer_outbound_emails", "reply_event_bodies"} <= tables:
+        return None
+    from workbench.db import get_conn, migrate_customer_chat
+    con = get_conn(DB)
+    try:
+        return migrate_customer_chat(con, db_path=DB)
+    finally:
+        con.close()
+
+
 def ensure_living_water_migration():
     """活水 v3.3 阶段 3 缺表/缺列（含两张活水表自身列与 query_queue 3 列）时先 backup 再迁移（已就位返回 None）。"""
     from workbench.db import (LIVING_WATER_BATCH_COLUMNS, LIVING_WATER_EVENT_COLUMNS,
@@ -174,6 +194,10 @@ def startup_health():
         lines.append("✅ reply_sync 表就位（reply_events / imap_cursors）")
     else:
         lines.append("⚠️ reply_sync 表缺失（启动时会先 backup 再迁移）")
+    if {"customer_outbound_emails", "reply_event_bodies"} <= tables:
+        lines.append("✅ 客户对话表就位（customer_outbound_emails / reply_event_bodies）")
+    else:
+        lines.append("⚠️ 客户对话表缺失（启动时会先 backup 再迁移）")
     try:
         from workbench.db import FOLLOWUP_COLUMNS as _FU_COLS
         _need_fu = {name for name, _ in _FU_COLS}
@@ -255,6 +279,9 @@ def main(argv=None):
         mig4 = ensure_living_water_migration()
         if mig4:
             print("  ✅ 活水已完成一次性迁移：%s" % {k: v for k, v in mig4.items() if k != "backup"})
+        mig5 = ensure_customer_chat_migration()
+        if mig5:
+            print("  ✅ 客户对话表已完成一次性迁移：%s" % {k: v for k, v in mig5.items() if k != "backup"})
     except Exception as e:  # noqa: BLE001
         print("  ❌ 数据库迁移失败：%s" % e)
         return 1
@@ -277,7 +304,7 @@ def main(argv=None):
         print("  ✅ 影子实时 Worker：已开启（串行消费 shadow_jobs；--no-shadow-worker 可关闭）")
     print("\n  访问地址：http://%s:%d/" % (HOST, a.port))
     print("  监听：%s:%d（不提供 0.0.0.0；无鉴权，仅本机可访问）" % (HOST, a.port))
-    print("  v1 只推草稿箱、不代发；写操作请避开 07:00 / 08:15 / 13:00 定时任务窗口")
+    print("  首封只推草稿箱不代发；销售反馈页客户对话回复需人工确认后发送；写操作请避开 07:00 / 08:15 / 13:00 定时任务窗口")
     print("=" * 60)
     import uvicorn
     from workbench.app import app
