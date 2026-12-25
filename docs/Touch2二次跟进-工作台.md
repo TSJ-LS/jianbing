@@ -100,7 +100,7 @@ Touch 2 子视图操作步骤：
 
 ## 8. 回归与验收
 
-- `python workbench/test_workbench.py` → **876 通过 / 0 失败**（2026-12-25：v3.4.1 + v4.0-Shadow P1/P2/P3/P4 + P4 审查修复 + 影子 UI 可视化/拖拽 + DeepSeek 搜索兜底/总控 UI/晚间审查修复 + 雷达 DeepSeek 兜底/Phase 4.2 Autopilot/质量门禁 + 代码审查 11 条 [M29] 8 条 + reply_sync v2 [M30] 23 条 + 销售反馈客户对话 [M5] 34 条（含 Touch 2 `customer_outbound:manual_reply` 锁）+ ai_draft 防呆 [M32] 6 条后；v3.2 阶段 2：tree-graph 三层 / 状态 / 漏斗 / 查询词 / 活水预留 / sandbox·pending_approval 注入、overview 5 计数、Touch 2 前端静态 DOM、qa 覆盖态 `persisted=false`、API 路由 31 条；审查修复 `[M9]` 18 条：首封无 Re: 不命中 followup、父子同 Message-ID 拒写、多 parent 按 `imap_pushed_on <= sent_day` 消歧、`bucket='hard_reject'` 仍被拦、小写新 SKU 拦且 `low-cost` 不误伤、`precheck_push` 拦 OOO 顺延与 30 天超窗、`ensure_touch2_migration` 缺列补修、前端 4 项静态）；`customer_outbound_emails` 现区分 `workbench_chat` / `imap_sent` 两种来源，`customer_outbound:manual_reply` 锁按候选任一人工回复记录命中。
+- `python workbench/test_workbench.py` → **894 通过 / 0 失败**（2026-12-25：v3.4.1 + v4.0-Shadow P1/P2/P3/P4 + P4 审查修复 + 影子 UI 可视化/拖拽 + DeepSeek 搜索兜底/总控 UI/晚间审查修复 + 雷达 DeepSeek 兜底/Phase 4.2 Autopilot/质量门禁 + 代码审查 11 条 [M29] 8 条 + reply_sync v2 [M30] 23 条 + 销售反馈客户对话 [M5] 34 条（含 Touch 2 `customer_outbound:manual_reply` 锁）+ ai_draft 防呆 [M32] 6 条后；v3.2 阶段 2：tree-graph 三层 / 状态 / 漏斗 / 查询词 / 活水预留 / sandbox·pending_approval 注入、overview 5 计数、Touch 2 前端静态 DOM、qa 覆盖态 `persisted=false`、API 路由 31 条；审查修复 `[M9]` 18 条：首封无 Re: 不命中 followup、父子同 Message-ID 拒写、多 parent 按 `imap_pushed_on <= sent_day` 消歧、`bucket='hard_reject'` 仍被拦、小写新 SKU 拦且 `low-cost` 不误伤、`precheck_push` 拦 OOO 顺延与 30 天超窗、`ensure_touch2_migration` 缺列补修、前端 4 项静态）；`customer_outbound_emails` 现区分 `workbench_chat` / `imap_sent` 两种来源，`customer_outbound:manual_reply` 锁按候选任一人工回复记录命中。
 - `node --check`（内联 JS）0 报错；`python tools/test_invariants.py` 当前 **420 ✅**（12-25 B 线 5359436 后）；`python tools/health_check.py` ✅
 - 8788 端到端冒烟（临时库快照 + 真实前后端）：5 页 console 0 报错；首封审稿列表 / 编辑区 / QA 灯零回归；Touch 2 冷却中 32 + 拦截 1 + 首封摘要；图谱 33 叶 + ptz 溯源抽屉（漏斗 / 11 条查询词 / 活水空态）；线索池 6 列 + 25 行详情；反馈 112 行 + 归因统计。
 
@@ -113,3 +113,4 @@ Touch 2 子视图操作步骤：
 - 首封 Sent 绝不误命中 followup：无回复前缀直接忽略，待写 mid == parent `sent_message_id` 拒写；`bucket='hard_reject'` 候选一律不进 Touch 2；推箱二次复查必须含 OOO 顺延与 30 天超窗。
 - v3.4.1：未忽略 `mailbox_moved` 永久锁（同 bounced），`auto_ack` 不锁；`mark_auto_ack` 不写 feedback。
 - 所有新增迁移先 `backup_db(...)`；测试只用临时库 + Mock IMAP / LLM。
+- 2026-12-25 补充（M37）：商机进展写入 `feedback` 时 `result/note` 均为空，不命中 `feedback` 硬锁（Touch 2 查询要求 `result` 或 `note` 非空）；仅有实际反馈/备注的 feedback 行才拦 Touch 2。

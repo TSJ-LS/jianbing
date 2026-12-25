@@ -349,7 +349,7 @@ MAIL_SMTP_FROM_NAME=Suzhi Ou
 
 实测（2026-12-25）：向 `suzhi@robotreal.cn` 本人发送自检邮件，SMTP 成功、INBOX 收到、`\Sent` 归档确认（测试邮件留在邮箱）。
 
-回归：`python workbench/test_workbench.py` 当前 **876 通过 / 0 失败**（含客户对话 `[M5]` 34 条：筛选/搜索、原文缓存、AI 注入与缺 Key、confirm/白名单/黑名单、完整 In-Reply-To/References、归档失败半成功与幂等、Touch 2 锁；以及 reply_sync v2.1 `[M33]` 19 条、企邮手动回复/历史回溯 `[M34]` 13 条、历史引用折叠/展示清洗 `[M35]` 6 条）。
+回归：`python workbench/test_workbench.py` 当前 **894 通过 / 0 失败**（含客户对话 `[M5]` 34 条：筛选/搜索、原文缓存、AI 注入与缺 Key、confirm/白名单/黑名单、完整 In-Reply-To/References、归档失败半成功与幂等、Touch 2 锁；以及 reply_sync v2.1 `[M33]` 19 条、企邮手动回复/历史回溯 `[M34]` 13 条、历史引用折叠/展示清洗 `[M35]` 6 条、代码审查 15 条修复 `[M36]` 9 条、商机 5 字段/回信公司级统计 `[M37]` 9 条）。
 
 ### 3.4 企邮外部手动回复同步与单客户历史回溯（M34 / M35）
 
