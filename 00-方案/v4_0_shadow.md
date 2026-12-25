@@ -34,7 +34,7 @@
   - `tools/enrich_candidates.py`、`classify.py`、`deep_probe.py`、`email_hunt.py`：统一新增 `--db` 支持，所有内部辅助连接接通传入库。
   - `tools/verify_api.py`：新增 `--db`、`--reserve-daily N`（底仓熔断）、`--daily-only`（与 `--allow-instant` 互斥）。
   - 同步更新 `README.md`、`docs/变更记录-2026-12-15.md`、`00-方案/14-日更管线.md`。
-- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化 723，Phase 4.1 后 743，雷达兜底后 748，Phase 4.2 Autopilot 后 767，12-25 代码审查修复后 775，reply_sync v2 后累计 798）**
+- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化 723，Phase 4.1 后 743，雷达兜底后 748，Phase 4.2 Autopilot 后 767，12-25 代码审查修复后 775，reply_sync v2 后 798，ai_draft 防呆后 833，销售反馈客户对话 + 审计收口后累计 838）**
   - `tools/living_water.py`：修复引号单边截断 Bug，改为成对包裹且内部平衡时才剥离外层引号。
   - `workbench/shadow_db.py`：实现 `init_shadow_db()` 幂等建表（7 张兼容基础表 + `tree_nodes` / `intel_signals` / `shadow_jobs` 3 张核心表），已初始化 `02-线索/shadow_leads.db`（同步 3 树干 + 33 叶子 = 36 个基线节点）；封装 `get_main_ro_conn()` 与 4 个只读汲取函数。
 
@@ -96,7 +96,7 @@
 
 **目标**：可视化双循环全貌，支持人工验收虚拟模拟卡并将优质线索单向反哺主库。
 
-**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5` + Phase 4.1 `4c902e8` + c82832f + 47bb84c + Phase 4.2 `596e8cc`；12-25 代码审查 `4224a73` + reply_sync v2 `f0decee`；workbench 798/0，invariants 420 ✅）**：
+**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5` + Phase 4.1 `4c902e8` + c82832f + 47bb84c + Phase 4.2 `596e8cc`；12-25 代码审查 `4224a73` + reply_sync v2 `f0decee` + ai_draft 防呆 `c99517f` + 销售反馈客户对话 `d27c6c2` + 审计收口 `66a76fc`；workbench 838/0，invariants 420 ✅）**：
 
 - **虚拟模拟卡池与人工晋升（新建 `workbench/shadow_cards.py` + `workbench/shadow_db.py` 补表）**：`shadow_promotions` 晋升追踪表（幂等）；`list_shadow_cards()` 纯只读（影子库 `fetched=1` + 非 rejected/parked_qdd + `f_what` 非空；`verified_only` / `promoted` / `tree_node_id` / `bucket` / `limit`；主库 `get_main_ro_conn()` 只读比对 candidates+leads 打 `already_in_main / promoted / main_candidate_id / promoted_at`；完整客户卡字段）；`promote_shadow_card_to_main()` 唯一受控回流（API 层 `confirm===true`、硬门禁：非拒绝/搁置、`root_domain` 非空、`f_what/f_hook/f_pain` 齐全、禁区地区、飞特欧洲存量经销商/敏感军用无人机红线且扫描全部内容字段并处理否定句；`file_lock + BEGIN IMMEDIATE` 二次查重主域 409；白名单固定 `source='shadow_promoted'` / `handle='shadow:'+root_domain` / `status='enriched'` / `delivered_on=sent_on=NULL`，note 带 `[shadow_promoted sid=... node=...]`；同步 `candidate_nodes`；主库提交成功后写 `shadow_promotions` + 独立 `_shadow_activity.jsonl`）。
 - **API（`workbench/app.py`）**：`GET /api/shadow/cards`、`POST /api/shadow/cards/{id}/promote`（400/404/409 透传）、`GET /api/shadow/activity`（最近 50 条，缺失返回 `[]`）；既有 `/api/shadow/*` 全保留。

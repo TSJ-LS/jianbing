@@ -349,6 +349,8 @@ MAIL_SMTP_FROM_NAME=Suzhi Ou
 
 实测（2026-12-25）：向 `suzhi@robotreal.cn` 本人发送自检邮件，SMTP 成功、INBOX 收到、`\Sent` 归档确认（测试邮件留在邮箱）。
 
+回归：`python workbench/test_workbench.py` 当前 **838 通过 / 0 失败**（含客户对话 `[M5]` 34 条：筛选/搜索、原文缓存、AI 注入与缺 Key、confirm/白名单/黑名单、完整 In-Reply-To/References、归档失败半成功与幂等、Touch 2 锁）。
+
 ### 3.4 冷开发 / Touch 2 / 影子轨为何仍禁用 SMTP
 
 冷开发信是批量外发，一旦没有核验/限频/停发开关，容易把行业判断错误、SKU 错误、称呼错误或不符合客户语气的信直接发给客户；Touch 2 与影子轨同属自动链路，继续坚持 IMAP 草稿箱 + 人工发送。后续若要放开批量自动发送，需要独立 SMTP 通道与人工审核开关、限频、失败停发、退信回流，当前不在本轮范围。

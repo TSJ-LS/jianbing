@@ -11,13 +11,13 @@
 - 唯一约束：`UNIQUE(parent_draft_id, touch_no)`
 - 状态流转：`draft` →（push）`pushed` →（sync_sent 回填）`sent`；或 `draft` →（skip）`skipped`
 
-## 2. 资格与 6 重免打扰硬锁（`tools/touch2.py`）
+## 2. 资格与 7 重免打扰硬锁（6 重基础锁 + 工作台人工回复锁，`tools/touch2.py`）
 
 **严格准入**：仅 `outreach_drafts` 中 `COALESCE(sent_message_id,'')<>''` 且 `COALESCE(sent_at,'')<>''` 的首封（排除早期无真实发信 ID 的批次）。
 
 **5 个工作日硬口径**：按 `outreach_drafts.sent_at` 转本地日期算到今天的工作日天数（周一至周五，`min_biz_days=5`，`max_cal_days=30` 超窗排除）；**不回落** `candidates.sent_on` 或 `card_date`。
 
-**6 重硬锁**（命中任一即进 `blocked_summary` 并返回 `blocked_reason`；v3.4.1 起 `reply_events` 硬锁含未忽略 `mailbox_moved`，`auto_ack` 不锁）：
+**6 重基础硬锁 + 第 7 锁**（命中任一即进 `blocked_summary` 并返回 `blocked_reason`；v3.4.1 起 `reply_events` 硬锁含未忽略 `mailbox_moved`，`auto_ack` 不锁；第 7 锁见下表后说明）：
 
 | # | 锁 | 判定 |
 |---|---|---|
@@ -52,7 +52,7 @@
 | POST | `/api/followups/generate` | body `{parent_draft_id, angle, instruction?}` → 生成 / 重写入库 draft，返回 `{id, qa_passed, qa_errors, attempts, ...}` |
 | PUT | `/api/followups/{id}` | `{subject, body}` 手工修改并重新更新 QA 状态（仅 `draft` 可改） |
 | POST | `/api/followups/{id}/qa` | 实时校验；可带未保存覆盖 `{subject, body}`（不写库，返回 `persisted=false`） |
-| POST | `/api/followups/{id}/push` | `precheck_push`（6 锁 + `ooo_gate` / `out_of_window` + 实时 QA）→ `backup_db("before-touch2-push")` → 同线程推 `\Drafts` → 按新 Message-ID 读回 → 删同收件人同 `Re:` 旧草稿（绝不删首封）→ 写审计；与 `_REPLY_SYNC_MUTEX` 互斥 |
+| POST | `/api/followups/{id}/push` | `precheck_push`（全部免打扰锁（7 锁）+ `ooo_gate` / `out_of_window` + 实时 QA）→ `backup_db("before-touch2-push")` → 同线程推 `\Drafts` → 按新 Message-ID 读回 → 删同收件人同 `Re:` 旧草稿（绝不删首封）→ 写审计；与 `_REPLY_SYNC_MUTEX` 互斥 |
 | POST | `/api/followups/{id}/skip` | `{reason?}` → `status='skipped'` + 写动态 |
 
 `workbench/activity.py` 新增 `followup` 分组：`followup_generated` / `followup_pushed` / `followup_skipped` 等；`_activity.jsonl` 不记正文。
