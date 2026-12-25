@@ -34,7 +34,7 @@
   - `tools/enrich_candidates.py`、`classify.py`、`deep_probe.py`、`email_hunt.py`：统一新增 `--db` 支持，所有内部辅助连接接通传入库。
   - `tools/verify_api.py`：新增 `--db`、`--reserve-daily N`（底仓熔断）、`--daily-only`（与 `--allow-instant` 互斥）。
   - 同步更新 `README.md`、`docs/变更记录-2026-12-15.md`、`00-方案/14-日更管线.md`。
-- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化 723，Phase 4.1 后 743，雷达兜底后 748，Phase 4.2 Autopilot 后 767，12-25 代码审查修复后 775，reply_sync v2 后 798，ai_draft 防呆后 833，销售反馈客户对话 + 审计收口后 838，reply_sync v2.1 + 企邮手动往来 + 历史引用折叠后累计 876，代码审查 15 条修复后 885，商机 5 字段 + 回信公司级统计后 894，工作台 UI v1.2 视觉重做后 919）**
+- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化 723，Phase 4.1 后 743，雷达兜底后 748，Phase 4.2 Autopilot 后 767，12-25 代码审查修复后 775，reply_sync v2 后 798，ai_draft 防呆后 833，销售反馈客户对话 + 审计收口后 838，reply_sync v2.1 + 企邮手动往来 + 历史引用折叠后累计 876，代码审查 15 条修复后 885，商机 5 字段 + 回信公司级统计后 894，工作台 UI v1.2 视觉重做后 919，V4.3 A 线第一波后 948）**
   - `tools/living_water.py`：修复引号单边截断 Bug，改为成对包裹且内部平衡时才剥离外层引号。
   - `workbench/shadow_db.py`：实现 `init_shadow_db()` 幂等建表（7 张兼容基础表 + `tree_nodes` / `intel_signals` / `shadow_jobs` 3 张核心表），已初始化 `02-线索/shadow_leads.db`（同步 3 树干 + 33 叶子 = 36 个基线节点）；封装 `get_main_ro_conn()` 与 4 个只读汲取函数。
 
@@ -96,7 +96,7 @@
 
 **目标**：可视化双循环全貌，支持人工验收虚拟模拟卡并将优质线索单向反哺主库。
 
-**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5` + Phase 4.1 `4c902e8` + c82832f + 47bb84c + Phase 4.2 `596e8cc`；12-25 代码审查 `4224a73` + reply_sync v2 `f0decee` + ai_draft 防呆 `c99517f` + 销售反馈客户对话 `d27c6c2` + 审计收口 `66a76fc` + reply_sync v2.1 `f38a7dc` + 企邮手动往来 `19c2761` + 历史引用折叠 `4febe34` + 代码审查修复 `d6cf250` + 商机 5 字段/公司级统计 `5b1643e` + B 线库存口径 `3908366` + B 线 V4.3 第一枪 `d8dd9a6` + H1 数据层 `bfc820b` + 工作台 UI v1.2 视觉重做（本轮提交）；workbench 919/0，invariants 463 ✅）**：
+**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5` + Phase 4.1 `4c902e8` + c82832f + 47bb84c + Phase 4.2 `596e8cc`；12-25 代码审查 `4224a73` + reply_sync v2 `f0decee` + ai_draft 防呆 `c99517f` + 销售反馈客户对话 `d27c6c2` + 审计收口 `66a76fc` + reply_sync v2.1 `f38a7dc` + 企邮手动往来 `19c2761` + 历史引用折叠 `4febe34` + 代码审查修复 `d6cf250` + 商机 5 字段/公司级统计 `5b1643e` + B 线库存口径 `3908366` + B 线 V4.3 第一枪 `d8dd9a6` + H1 数据层 `bfc820b` + 工作台 UI v1.2 视觉重做 `cf227d3` + A 线 V4.3 第一波 `3d161f9` + ANSI 清理 `24b13d0`；workbench 948/0，invariants 463 ✅）**：
 
 - **虚拟模拟卡池与人工晋升（新建 `workbench/shadow_cards.py` + `workbench/shadow_db.py` 补表）**：`shadow_promotions` 晋升追踪表（幂等）；`list_shadow_cards()` 纯只读（影子库 `fetched=1` + 非 rejected/parked_qdd + `f_what` 非空；`verified_only` / `promoted` / `tree_node_id` / `bucket` / `limit`；主库 `get_main_ro_conn()` 只读比对 candidates+leads 打 `already_in_main / promoted / main_candidate_id / promoted_at`；完整客户卡字段）；`promote_shadow_card_to_main()` 唯一受控回流（API 层 `confirm===true`、硬门禁：非拒绝/搁置、`root_domain` 非空、`f_what/f_hook/f_pain` 齐全、禁区地区、飞特欧洲存量经销商/敏感军用无人机红线且扫描全部内容字段并处理否定句；`file_lock + BEGIN IMMEDIATE` 二次查重主域 409；白名单固定 `source='shadow_promoted'` / `handle='shadow:'+root_domain` / `status='enriched'` / `delivered_on=sent_on=NULL`，note 带 `[shadow_promoted sid=... node=...]`；同步 `candidate_nodes`；主库提交成功后写 `shadow_promotions` + 独立 `_shadow_activity.jsonl`）。
 - **API（`workbench/app.py`）**：`GET /api/shadow/cards`、`POST /api/shadow/cards/{id}/promote`（400/404/409 透传）、`GET /api/shadow/activity`（最近 50 条，缺失返回 `[]`）；既有 `/api/shadow/*` 全保留。
@@ -126,6 +126,16 @@
 - **质量门禁**：影子只读过滤同行原厂/门户/空壳（被拦不计 live_terminal、不进默认模拟卡池、禁晋升）；evaluate_batch 绿灯收紧 `live_terminal>=2 + with_email>=1 + verified_ok>=1`，未验活 `ready_state=awaiting_verify`。
 - **UI**：顶部 Autopilot 开关 + 今日配额进度（已跑 X/2 批·Y/8 词）+「立即巡检并自动种树」（一次性 1 批/4 词，不改长期开关）；批次卡 `ready_state` 徽章。
 - **验收**：`[M28]` 14 条 → workbench **767 通过 / 0 失败**（M27 748 → M28 767）；py_compile/node --check/diff --check 0；实测第一轮 1 批小预算（21:20–22:14）radar job #11 新增 16 信号 → 自动批准 LW-20261224-04（4 词）→ job #12 enrich 1800s 超时 failed → 放宽 3600s → job #13 重试 evaluate live=0 → 自动 stop+pruned_query 写 4 条避坑词；该批未触发 verify（0 存活，verify 链由 M28 覆盖）；22:36 开关启用后自动 LW-20261224-05（policy_expo/eu-robotics-adoption）job #14 running（22:41 快照用量 2/2 批 8/8 词）；8787 PID 18892；提交 `596e8cc`；未 push。**遗留优化项（下一轮）**：Worker 启动清理 `shadow_jobs.status='running'` 僵尸任务（job #9）并回退批次状态释放沙盒槽位。
+
+
+### Phase 4.3 / V4.3 A 线 v1.1 第一波：需求优先选样 + 影子去 Reoon + 探索判定 v2（2026-12-25 · commits `3d161f9` + `24b13d0`）
+
+- **S0 清理**：生产 shadow DB 备份 `02-线索/backups/shadow-leads-20261225-232956-before-s0-cleanup.db`（`integrity_check=ok`，18 jobs）；僵尸 `shadow_jobs #9`（batch 3 已 stopped）核实无在途 worker/无锁后置 `failed`（`stale_orphaned_running`），批次 #3 原样保留未重跑，写 `job_reconciled` 审计。
+- **P1/C01**：`api_overview` 同快照传 `inventory_pools` + `simulate_delivery_days`，返回 `inventory`/`delivery_simulation`，保留旧 `pools` 字段；生产数值与 `plan.py` 一致（非特效 2 / 特效 33 / 渠道 68 / 通配 45，满额 2 天 / 缺 3 家）。
+- **S1-A**：`read_winner_candidates` M37 需求优先（terminal/channel_parked 保真分桶，两类各保 1 席，画像补位，降级/异常告警）；生产 3/3 真实需求稳定进影子 Top6 + 雷达 Top5；`shadow_trees` / `intel_radar` 投影 `sample_kind/bucket/opp_stage/≤120 字脱敏 need_summary`（雷达 ≤12 键，无邮箱/控制字符/ANSI 泄漏）。
+- **S1-B**：影子定时只留雷达、autopilot 去掉抽验、旧 queued 抽验 `skipped(policy_disabled)`、verify-surplus 409 `SHADOW_VERIFY_DISABLED`、status `reoon=null/main_only`；`exploration_v2` 五档判定（E01–E16 16/16，绿灯 R≥2+E≥1 不依赖 `verified_ok`；未完成/渠道不误剪）；`_health_score` 去掉 Reoon/草稿/回复奖惩；A09 主库/跨批历史重复域去重明细；晋升清空正式验活标识、仅表单 `form_only` 待办；前端动态 `contact_kind` 筛选并移除手动抽验/Reoon 余量。
+- **验收**：workbench **948 通过 / 0 失败**（A01–A14/C01 29 条）；`核对基线.py` PASS；`py_compile` / `node --check` / `test_invariants` 463 / `test_task_center` 6/6 全过；8787 重启 PID 51128；M36/M37 生产回归通过。
+- **边界**：仅 S1；S2/S3/S4/H1 接线未在本波范围；`tools/plan.py` CLI 的估算尾部与缺口建议未并入 overview。
 
 ---
 
