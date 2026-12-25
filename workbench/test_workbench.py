@@ -2680,7 +2680,7 @@ def test_reply_sync_v2_intent_ticket_unsub():
                       str({k: old_item.get(k) for k in ("intent_label", "action_required", "is_ticket_followup")}))
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
     check("M30 前端：四组标签/全部历史/意图动作徽章/退订并拉黑/工单后续/回访日期齐全",
-          all(x in html for x in ("今日必回", "养鱼与清洗", "风险拦截", "系统噪声（工单/OOO/退信）",
+          all(x in html for x in ("今日必回", "稍后跟进", "风险拦截", "系统通知（工单/OOO/退信）",
                                   "reply-unsub", "退订并拉黑", "block_domain", "工单后续真人回复",
                                   "AI 摘要：", "建议回访：", "url.replace('status=pending', 'status=all')")))
 
@@ -4634,9 +4634,10 @@ def test_v32_frontend_static():
           'data-afilter="followup"' in html and "二次跟进" in html
           and "followup_generated: 'Touch 2 生成'" in html and "followup_pushed: 'Touch 2 推草稿箱'" in html
           and "followup: 'warn'" in html)
-    check("线索池: 精简 6 列（优先级/公司与国家/邮箱与状态/树节点/阶段/详情）+ 背调抽屉来源血缘（真实 query_id + 活水批次）",
-          all(x in html for x in ("<th>优先级</th><th>公司与国家</th><th>邮箱与状态</th><th>树节点</th><th>阶段</th><th>详情</th>",
-                                  'class="btn sm lead-detail"', "来源血缘", "来源词 query_id", "活水批次 <b>")))
+    check("线索池: 列表卡片（公司/国家+应用领域+客户类型/阶段+邮箱/优先级+箭头）+ 背调抽屉来源血缘（真实 query_id + 活水批次）",
+          all(x in html for x in ('id="lead-rows"', 'class="panel work leads"', 'class="item rowhead"',
+                                  'data-cid="', 'leadTypeLabel', 'LEAD_STATUS_LABEL',
+                                  "来源血缘", "来源词 query_id", "活水批次 <b>")))
     check("反馈页: 二级子标签（客户反馈回填默认 | 归因统计），待确认回信卡片与 :35 自动同步状态保留",
           all(x in html for x in ('id="fb-subtabs"', 'data-fsub="fill"', 'data-fsub="summary"',
                                   'id="fb-sub-fill"', 'id="fb-sub-summary"', 'id="reply-sched"',
@@ -4650,6 +4651,121 @@ def test_v32_frontend_static():
             pr = subprocess.run([node_bin, "--check", str(jsp)], capture_output=True, text=True,
                                 encoding="utf-8", errors="replace")
         check("index.html: v3.2 内联 JS 语法通过 node --check", pr.returncode == 0, (pr.stderr or "")[:200])
+
+
+def test_v12_phase2_frontend_static():
+    print("\n[M-v1.2-phase2] 四视图真实重构：概览/线索/审稿/回信新结构落盘 + 旧控件零丢失")
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("概览: 顶部标题区/刷新 + 库存构成卡（pools 快照）真实数据渲染",
+          all(x in html for x in ('id="btn-overview-refresh"', 'id="ov-server-time"',
+                                  'id="pool-composition"', 'function renderPoolComposition')))
+    check("线索: 搜索常驻 + 筛选按需折叠 + 抽屉分组（dsec）",
+          all(x in html for x in ('id="lead-filter-summary"', 'class="lead-filters-fold"',
+                                  'id="lead-filters"', 'class="dsec"', 'class="dsec-title"')))
+    check("审稿: 右侧分区 CustomerContext/ResearchFacts/ProductMatch/DraftEditor/ReviewChecks/ReviewActions",
+          all(x in html for x in ('客户上下文', '背调事实（ResearchFacts）', '产品匹配（ProductMatch）',
+                                  'DraftEditor · ', 'ReviewChecks · ', 'ReviewActions · ')))
+    check("回信: 商机口径与回信公司级分开 + 商机阶段分布带",
+          all(x in html for x in ('id="fb-opp-stats"', '已记录商机', '当前需求阶段', 'fb-stage-chips')))
+    check("回信: body_main 展示 / body_quoted 折叠 + 四组队列文案（稍后跟进/系统通知）",
+          all(x in html for x in ('m.body_main', 'm.body_quoted', '稍后跟进', '系统通知（工单/OOO/退信）')))
+
+
+def test_v12_phase3_frontend_static():
+    print("\n[M-v1.2-phase3] 树/影子/报告/设置收口：主库两层 + 影子 parent_id 递归三/四层 + 模拟卡与全部旧能力")
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    # 获客树（主库两层业务节点，虚拟汇总列不计层级）
+    check("获客树: 工具栏新增缩放/还原/节点索引（等价可访问入口，不新增 input/select/textarea）",
+          all(x in html for x in ('id="btn-graph-zoom-in"', 'id="btn-graph-zoom-out"', 'id="btn-tree-index"',
+                                  'id="tree-index-panel"', 'function renderTreeIndex', 'function toggleTreeIndex',
+                                  'function treeZoomBy')))
+    check("获客树: 主库保持两层（trunks[].leaves + data-trunk-id），查询词仅作明细不计业务层级",
+          all(x in html for x in ('tr.leaves', 'data-trunk-id', 'data-node-id', 'id="graph-status-filter"',
+                                  'data-gstatus="core"', 'data-gstatus="pending_approval"')))
+    check("获客树: 节点详情抽屉新增 客户样本/节点配置 分组 + 直属/含子树分开",
+          all(x in html for x in ('data-ntab="samples"', 'data-ntab="config"', 'id="node-samples"', 'id="node-config"',
+                                  'function renderNodeSamples', 'function renderNodeConfig',
+                                  '直属 direct', '含子树 subtree', 'id="btn-node-goleads"', 'id="node-living"',
+                                  'data-ntab="funnel"', 'data-ntab="queries"')))
+    # 影子实验室（真实 parent_id 递归三/四层 + 四项额度 + 活水来源 + 四入口 + 模拟卡）
+    check("影子: 顶部四项额度（今日批次/查询额度/活跃沙盒/验证日额）真实接口渲染",
+          all(x in html for x in ('id="shadow-quota-grid"', 'id="shadow-quota-batches"', 'id="shadow-quota-queries"',
+                                  'id="shadow-quota-sandbox"', 'id="shadow-quota-verify"', 'function renderShadowQuota')))
+    check("影子: 外侧活水来源 + 三层/四层切换 + 节点索引 + 真实 parent_id 递归保留",
+          all(x in html for x in ('id="shadow-flow-sources"', 'function renderShadowFlowSources',
+                                  'id="shadow-btn-layer-toggle"', 'function toggleShadowLayer', 'maxDepth',
+                                  'id="shadow-btn-node-index"', 'id="shadow-node-index"', 'function renderShadowNodeIndex',
+                                  'shadowLayoutForest', 'children || n.sub_branches', 'parent_id')))
+    check("影子: 下方四入口（试验批次/模拟卡/情报雷达/任务日志）与全部旧能力保留",
+          all(x in html for x in ('id="shadow-entry-tabs"', 'data-sentry="batches"', 'data-sentry="cards"',
+                                  'data-sentry="radar"', 'data-sentry="jobs"', 'id="shadow-propose-box"',
+                                  'id="shadow-batches"', 'id="shadow-signals"', 'id="shadow-jobs"', 'id="shadow-activity"')))
+    check("影子: 模拟卡与单家晋升确认/防重保留（/api/shadow/cards + promote-card + 唯一写主库确认）",
+          all(x in html for x in ('id="shadow-cards-card"', '/api/shadow/cards', 'data-shadow-action="promote-card"',
+                                  'shadowHandleConfirm', '唯一写入主库 leads.db 的人工动作', 'confirm: true')))
+    # 报告 / 设置
+    check("报告: 库存与余额原始口径（pools 快照 + balance.days，缺序列不画曲线）",
+          all(x in html for x in ('id="reports-pools"', 'id="reports-balance"', 'function renderReportsPools',
+                                  'function renderReportsBalance', '缺失序列不画曲线')))
+    check("设置: 四组齐全 + 策略只读摘要 + 影子运行只读口径 + 旧版回退入口",
+          all(x in html for x in ('id="settings-mode-summary"', 'id="settings-shadow-summary"', '启用模式',
+                                  '自动运行已开启', '?ui=legacy', 'id="btn-settings-mode"', 'id="btn-settings-shadow"')))
+    # 旧控件零丢失（抽查关键动态控件仍存在，55 静态 + t2-skip-reason 由核对基线脚本单独校验）
+    check("旧控件抽查: 影子提案/筛选与主轨补词控件 ID 原样保留",
+          all(x in html for x in ('id="shadow-propose-mode"', 'id="shadow-template"', 'id="shadow-propose-count"',
+                                  'id="shadow-hypothesis"', 'id="shadow-filter-verified"', 'id="shadow-filter-promoted"',
+                                  'id="shadow-filter-tree"', 'id="shadow-filter-bucket"', 'id="lw-mode"',
+                                  'id="node-q-bucket"', 'id="node-q-text"', 'id="q-node-filter"')))
+    js = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    node_bin = shutil.which("node")
+    if node_bin:
+        with tempfile.TemporaryDirectory(prefix="wb_js_p3_") as jtmp:
+            jsp = Path(jtmp) / "index_check_p3.js"
+            jsp.write_text(js, encoding="utf-8")
+            pr = subprocess.run([node_bin, "--check", str(jsp)], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+        check("index.html: v1.2-phase3 内联 JS 语法通过 node --check", pr.returncode == 0, (pr.stderr or "")[:200])
+
+
+def test_v12_redoB_frontend_static():
+    print("\n[M-v1.2-redoB] 视觉重做 B：客户线索列表卡 + 邮件审稿 revshell + 近期报告 Markdown 清洗")
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    first_chunk = html[html.index('id="dsub-first"'):html.index('id="dsub-t2"')]
+    check("线索: 顶部 tools 工具条（阶段 seg + 常驻搜索 + 按需筛选）+ 列表卡 rowhead（保留 4 个筛选控件 ID）",
+          all(x in html for x in ('class="tools"', 'id="lead-stages"', 'id="lead-q"',
+                                  'id="lead-node"', 'id="lead-country"', 'id="lead-verify"',
+                                  'id="lead-rows"', 'class="item rowhead"', 'class="panel work leads"')))
+    check("线索: 保留原抽屉业务动作（14 字段 PATCH · 判死/转储备确认 · 来源血缘/来源词/活水批次 · 历史草稿）",
+          all(x in html for x in ('data-cfield=', 'function patchCandidate', 'function saveDrawer',
+                                  'drawer-reject', 'drawer-park', '历史草稿', '来源血缘')))
+    check("审稿: dsub-first 重排为 reviewbar + revshell + revlist + revcards + revfoot（保留全部旧 ID）",
+          all(x in first_chunk for x in ('class="reviewbar', 'class="revshell"', 'class="panel revlist"',
+                                         'class="revcards"', 'class="revfoot"',
+                                         'id="draft-list"', 'id="draft-context"', 'id="draft-editor-card"',
+                                         'id="draft-date"', 'id="btn-sync-sent"', 'id="btn-batch-info"',
+                                         'id="ed-subject"', 'id="ed-body"', 'id="ed-hook"', 'id="ed-sku"',
+                                         'id="ed-gate"', 'id="rewrite-instruction"', 'id="btn-ai"',
+                                         'id="qa-lights"', 'id="btn-save-draft"', 'id="btn-repush"')))
+    check("审稿: 编辑器卡 5 项检查 + 三列（开场/型号报价/行业门槛）+ 词数 + 查看检查详情 + AI 重写对比入口",
+          all(x in first_chunk for x in ('id="qa-status"', 'id="qa-errors"', 'id="qa-warnings"',
+                                         'id="btn-see-checks"', 'id="btn-rewrite-entry"',
+                                         'id="ed-words"', 'id="ed-word-limit"', 'class="reviewfield"')))
+    check("审稿: 上下文卡客户档案入口 + allowed_skus 胶囊 + 业务节点/客户业务/痛点/切入点/时机/注意事项/供应商/邮箱验证/目标邮箱",
+          all(x in html for x in ('data-open-candidate=', '客户档案 ›', 'class="sku"',
+                                  '业务节点', '客户业务', '痛点机会', '切入点', '联系时机', '注意事项',
+                                  '供应商', '邮箱验证', '目标邮箱')))
+    check("近期报告: Markdown 原样 >/** 已改为轻量清洗（plainMd 去掉引用/粗体/表格，仍走 esc 不造假）",
+          'function plainMd' in html and "replace(/^\\s*>\\s?/, '')" in html
+          and 'renderReportPreview' in html and "rep.name" in html)
+    js = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    node_bin = shutil.which("node")
+    if node_bin:
+        with tempfile.TemporaryDirectory(prefix="wb_js_redoB_") as jtmp:
+            jsp = Path(jtmp) / "index_check_redoB.js"
+            jsp.write_text(js, encoding="utf-8")
+            pr = subprocess.run([node_bin, "--check", str(jsp)], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+        check("index.html: v1.2-redoB 内联 JS 语法通过 node --check", pr.returncode == 0, (pr.stderr or "")[:200])
 
 
 def test_review_fixes_v32_round3():
@@ -5432,7 +5548,7 @@ def test_living_water_frontend_static():
           'data-afilter="living_water"' in html and "living_water_proposed: '活水提议'" in html
           and "living_water: 'warn'" in html)
     check("活水控制台抽屉纳入 openSideDrawer 互斥列表 & 清单",
-          "['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer']" in html)
+          "['strategy-drawer', 'library-drawer', 'node-drawer', 'living-water-drawer', 'shadow-run-drawer']" in html)
     check("P1-4 前端：节点活水 Tab 不再因 summary 无批次早退，始终请求 /api/living-water/batches",
           "if (!lw.batches || !lw.batches.length)" not in html
           and "api('/api/living-water/batches?tree_node_id=' + encodeURIComponent(n.id))" in html)
@@ -8567,14 +8683,23 @@ def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
     check("index.html: 存在且非空壳", len(html) > 20000, "len=%d" % len(html))
-    check("index.html: 5 个 Tab 齐全", all(x in html for x in (
-        "总控驾驶舱", "线索与背调池", "开发信审稿台", "获客树、渠道方法与策略配置", "销售反馈回填")))
-    check("index.html: 5 个 tab 容器 + 导航",
+    check("index.html: 8 个页面齐全", all(x in html for x in (
+        "今日概览", "客户线索", "邮件审稿", "客户回信", "获客树", "影子实验室（Shadow）", "数据报告", "工作台设置")))
+    check("index.html: 8 个 tab 容器 + 导航",
           all(('data-tab="%s"' % t) in html and ('id="view-%s"' % t) in html
-              for t in ("overview", "leads", "drafts", "tree", "feedback")))
-    check("index.html: Slate & Cobalt 设计 token + 品牌内联 SVG",
-          "--bg-sidebar: #0F172A" in html and "--accent: #2563EB" in html
+              for t in ("overview", "leads", "drafts", "tree", "feedback", "shadow", "reports", "settings")))
+    check("index.html: Apple 浅色设计 token + 旧版回退 token + 品牌内联 SVG",
+          "--bg-sidebar: #EDF1F7" in html and "--accent: #0667DC" in html
+          and "--bg-sidebar: #0F172A" in html and "--accent: #2563EB" in html
           and 'fill="#1E293B"' in html and "--font-mono" in html)
+    check("index.html: v1.2 侧栏分组 / 旧版回退入口 / 新页面容器与装载函数",
+          all(x in html for x in ("工作空间", "分析与探索", "nav-group-bottom",
+                                  'id="view-reports"', 'id="view-settings"',
+                                  'id="reports-content"', 'id="reports-sum-tree"', 'id="reports-sum-hook"',
+                                  'id="settings-api-keys"', 'id="btn-menu"',
+                                  "ui=legacy", "body.classList.add('legacy')", "parseHash", "loadReportsTab", "loadSettingsTab")))
+    check("index.html: 旧版回退副本存在且可恢复",
+          (ROOT / "workbench" / "static" / "index.v1.html").is_file())
     check("index.html: 无外部 CDN/外链资源",
           not re.search(r'(?:src|href)\s*=\s*["\']https?://', html) and "cdn." not in html.lower()
           and "@import" not in html)
@@ -9120,6 +9245,9 @@ def main():
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,
                test_touch2_qa, test_touch2_generate_push_api, test_touch2_sync_links,
                test_v32_tree_graph_and_overview, test_v32_frontend_static,
+               test_v12_phase2_frontend_static,
+               test_v12_phase3_frontend_static,
+               test_v12_redoB_frontend_static,
                test_review_fixes_v32_round3, test_touch2_generic_prefixes_sync,
                test_living_water_migration, test_living_water_propose_guards,
                test_living_water_approval_edit_stop_promote, test_living_water_evaluate,
