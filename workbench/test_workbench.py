@@ -3189,6 +3189,118 @@ def test_manual_sent_sync_and_history():
           "企邮手动回复" in (ROOT / "workbench" / "customer_chat.py").read_text(encoding="utf-8"))
 
 
+def test_chat_quote_fold_and_clean():
+    print("\n[M35] 客户对话：正文/历史引用拆分 + 展示清洗 + 气泡折叠字段")
+
+    # 1) 阿里企邮 ---------- + 发件人头块切分；顶部分隔线无正文时不切空
+    aliyun = (
+        "Hi Shannan,\nHope you're having a great Christmas Eve!\n"
+        "Here is the direct payment link again: "
+        "https://robotreal.cn/checkout/pay/BJ-20261223-WY2XFA?t=abc "
+        "<https://robotreal.cn/checkout/pay/BJ-20261223-WY2XFA?t=abc >\n"
+        "Best, Suzhi Ou | robotreal.cn <https://robotreal.cn/ >\n"
+        "------------------------------------------------------------------\n"
+        "发件人：Shannan McPeak <shannan@tronbots.co.nz>\n"
+        "发送时间：2026年12月23日(周三) 02:56\n"
+        "收件人：\"区素芝\"<suzhi@robotreal.cn>\n"
+        "主　题：Re: HV servos for Tronbots combat kits\n"
+        "Hi yes\nOn Tue, 22 Dec 2026 at 3:51 PM, 区素芝 <suzhi@robotreal.cn> wrote:\n"
+        "Hi Tronbots team, old cold email body.")
+    main, quoted = wbchat._split_body_and_quote(aliyun)
+    top_only = ("------------------------------------------------------------------\n"
+                "发件人：X <x@y.com>\n发送时间：2026年12月23日\n本封正文不能切空")
+    top_main, top_quoted = wbchat._split_body_and_quote(top_only)
+    check("M35 阿里企邮 ---------- + 发件人头块：本封正文与历史引用正确切分；顶部分隔线不切空",
+          main.startswith("Hi Shannan,") and "payment link" in main
+          and "发件人：" not in main and "On Tue, 22 Dec" not in main
+          and quoted.startswith("------------------------------------------------------------------")
+          and "发件人：Shannan McPeak" in quoted and "On Tue, 22 Dec 2026" in quoted
+          and top_main.strip() != "" and "本封正文不能切空" in top_main,
+          "main=%r quoted=%r" % (main[:60], quoted[:50]))
+
+    # 2) On...wrote / 中文 写道 / 尾部 > 引用块切分
+    m1, q1 = wbchat._split_body_and_quote(
+        "Thanks, samples received.\nOn Tue, 22 Dec 2026 at 10:00 AM Ann <a@b.com> wrote:\n> old line")
+    m2, q2 = wbchat._split_body_and_quote(
+        "好的，谢谢。\n在 2026年12月23日 09:30，Suzhi 写道：\n旧邮件内容")
+    m3, q3 = wbchat._split_body_and_quote(
+        "谢谢你的回复\n2026年12月23日 10:00 写道：\n更早邮件")
+    m4, q4 = wbchat._split_body_and_quote("New reply body\n\n> quoted line 1\n> quoted line 2")
+    check("M35 On...wrote / 在…写道 / 2026年…写道 / 尾部 > 引用块均切分",
+          m1 == "Thanks, samples received." and q1.startswith("On Tue, 22 Dec")
+          and "old line" in q1
+          and m2 == "好的，谢谢。" and q2.startswith("在 2026年12月23日")
+          and m3 == "谢谢你的回复" and q3.startswith("2026年12月23日")
+          and m4 == "New reply body" and q4.startswith("> quoted line 1"),
+          "%r | %r | %r | %r" % (m1[:30], m2[:30], m3[:30], m4[:30]))
+
+    # 3) 重复尖括号 URL / @url 包装 / mailto 清理
+    messy = ("pay https://robotreal.cn/checkout/pay/BJ-1?t=abc "
+             "<https://robotreal.cn/checkout/pay/BJ-1?t=abc > "
+             "site robotreal.cn <https://robotreal.cn/ > "
+             "mail sales@robotreal.cn <mailto:sales@robotreal.cn> "
+             "@url:`https://url` <@url:`https://url` >")
+    clean = wbchat._clean_display_text(messy)
+    check("M35 重复尖括号 URL 去重（保留单个 URL/域名）+ <mailto:> 清理 + @url 包装展开",
+          clean.count("https://robotreal.cn/checkout/pay/BJ-1?t=abc") == 1
+          and "site robotreal.cn" in clean and "robotreal.cn <https://robotreal.cn" not in clean
+          and "sales@robotreal.cn" in clean and "mailto:" not in clean
+          and clean.count("https://url") == 1,
+          clean)
+
+    # 4) 对话返回附加 body_main/body_quoted，数据库原文不动
+    with tempfile.TemporaryDirectory(prefix="wb_qsplit_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            wbchat.ensure_outbound_source_schema(con, backup_dir=Path(tmp) / "b")
+            a = _row1(con, "SELECT * FROM outreach_drafts WHERE candidate_id=840 ORDER BY id LIMIT 1")
+            cur = con.execute(
+                "INSERT INTO customer_outbound_emails (candidate_id, draft_id, recipient_email, subject, body, "
+                "message_id, in_reply_to, sent_at, archived_sent, archive_ok, archive_error, client_token, "
+                "created_at, source) VALUES (840,?,?,?,?,?,?,?,1,1,'',?,?,'workbench_chat')",
+                (a["id"], a["recipient_email"], "Re: quote split", aliyun,
+                 "<quote-split-test@robotreal.cn>", "", "2026-12-24 09:36:52",
+                 "quote_split_token", "2026-12-24 09:36:52"))
+            oid = cur.lastrowid
+            con.commit()
+            conv = wbchat.load_conversation(con, 840, env=None, fetch_bodies=lambda ev: ({}, []))
+            msg = next((m for m in conv.get("emails", []) if m.get("id") == "outbound:%s" % oid), None)
+            db_body = con.execute("SELECT body FROM customer_outbound_emails WHERE id=?", (oid,)).fetchone()[0]
+            check("M35 对话消息附带 body_main/body_quoted，原始 body 与库内正文保持不变",
+                  bool(msg) and msg.get("body") == aliyun and msg.get("body_main", "").startswith("Hi Shannan,")
+                  and msg.get("body_quoted", "").startswith("------------------------------------------------------------------")
+                  and db_body == aliyun,
+                  "main=%r quoted=%r" % ((msg or {}).get("body_main", "")[:40], (msg or {}).get("body_quoted", "")[:30]))
+        finally:
+            con.close()
+
+    # 5) DeepSeek 上下文优先 body_main，缺失回退 body
+    prompt = wbchat._prompt_payload({"emails": [{
+        "direction": "out", "at": "2026-12-24 09:36:52", "kind": "企邮手动回复",
+        "subject": "Re: test", "body": "RAW_FULL_QUOTED", "body_main": "MAIN_ONLY_TEXT",
+        "body_quoted": "QUOTED_ONLY_TEXT",
+    }]})
+    prompt_fb = wbchat._prompt_payload({"emails": [{
+        "direction": "out", "at": "2026-12-24 09:36:52", "kind": "企邮手动回复",
+        "subject": "Re: test", "body": "RAW_FALLBACK_TEXT", "body_main": "", "body_quoted": "",
+    }]})
+    check("M35 AI 上下文优先 body_main，body_main 为空时回退原始 body",
+          "MAIN_ONLY_TEXT" in prompt and "QUOTED_ONLY_TEXT" not in prompt
+          and "RAW_FULL_QUOTED" not in prompt
+          and "RAW_FALLBACK_TEXT" in prompt_fb)
+
+    # 6) 前端气泡：默认 body_main + 折叠历史引用按钮/样式
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("M35 前端：气泡默认 body_main，历史引用折叠按钮「⋯ 展开历史引用 / 收起历史引用」+ 缩进浅灰左边框样式",
+          'id="fb-quote-toggle"' not in html  # 按钮为类选择器动态渲染
+          and "fb-quote-toggle" in html and "⋯ 展开历史引用" in html and "收起历史引用" in html
+          and "m.body_main" in html and "m.body_quoted" in html and "esc(quotedText)" in html
+          and ".fb-quote-body {" in html and "border-left: 2px solid" in html
+          and "background: var(--bg-subtle" in html and "data-qmid" in html)
+
+
 def test_reply_api_and_confirm():
     print("\n[M6] /api/replies 列表 / sync / confirm（feedback 入账 / 退信显式 mark_invalid / ignore）")
     with tempfile.TemporaryDirectory(prefix="wb_rapi_", ignore_cleanup_errors=True) as tmp:
@@ -8611,6 +8723,7 @@ def main():
                test_reply_sync_v2_intent_ticket_unsub,
                test_reply_v21_intent_precision,
                test_manual_sent_sync_and_history,
+               test_chat_quote_fold_and_clean,
                test_reply_api_and_confirm, test_reply_frontend_guards,
                test_reply_auto_scheduler, test_review_fixes_round2,
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,

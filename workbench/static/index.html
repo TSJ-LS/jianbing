@@ -293,6 +293,8 @@ select.input { padding-right: 6px; }
 .fb-chat-msg-body { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; line-height: 1.65; color: var(--text-primary); }
 .fb-chat-msg-body.collapsed { max-height: 260px; overflow: hidden; }
 .fb-chat-more { margin-top: 5px; }
+.fb-quote-wrap { margin-top: 5px; }
+.fb-quote-body { margin: 6px 0 0 12px; padding: 8px 10px; border-left: 2px solid var(--border, #CBD5E1); background: var(--bg-subtle, #F1F5F9); color: var(--text-secondary, #475569); font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; border-radius: 4px; max-height: 360px; overflow: auto; }
 .fb-chat-msg .reply-ai-summary { margin-top: 4px; }
 .fb-research-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; font-size: 12.5px; }
 .fb-research-item { border-bottom: 1px dashed var(--border-default); padding: 5px 0; }
@@ -1204,7 +1206,7 @@ select.input { padding-right: 6px; }
     t2: { filter: 'eligible', eligible: null, followups: null, selected: null, parent: null, followup: null, angle: '', qaSeq: 0, genSeq: 0, qaTimer: null },
     queue: { tree_node_id: '', status: '' },
     feedback: { data: null, picks: {}, notes: {}, date: '', q: '', loadSeq: 0, searchTimer: null,
-                openId: null, chat: null, chatSeq: 0, chatTab: 'emails', expanded: {}, sendToken: '' },
+                openId: null, chat: null, chatSeq: 0, chatTab: 'emails', expanded: {}, quotes: {}, sendToken: '' },
     replies: { items: [], counts: {} },
     replyGroup: 'urgent',
     drawer: { candidateId: null, data: null, seq: 0 },
@@ -3615,6 +3617,7 @@ select.input { padding-right: 6px; }
     state.feedback.chat = null;
     state.feedback.chatTab = 'emails';
     state.feedback.expanded = {};
+    state.feedback.quotes = {};
     state.feedback.sendToken = fbNewToken();
     const seq = ++state.feedback.chatSeq;
     const drawer = $('#fb-chat-drawer');
@@ -3747,8 +3750,14 @@ select.input { padding-right: 6px; }
         } else if (meta.archive_ok === false) {
           badges.push('<span class="badge warn">已发送但归档失败' + (meta.archive_error ? '：' + esc(meta.archive_error) : '') + '</span>');
         }
-        const bodyText = String(m.body || '');
+        const rawBody = String(m.body || '');
+        const bodyText = String(m.body_main || rawBody);
+        const quotedText = String(m.body_quoted || '');
         const expanded = !!state.feedback.expanded[m.id] || bodyText.length <= 1200;
+        const quoteOpen = !!(state.feedback.quotes || {})[m.id];
+        const quoteHtml = quotedText ? ('<div class="fb-quote-wrap">' +
+          '<button type="button" class="btn ghost sm fb-quote-toggle" data-qmid="' + esc(m.id) + '">' + (quoteOpen ? '收起历史引用' : '⋯ 展开历史引用') + '</button>' +
+          (quoteOpen ? '<div class="fb-quote-body">' + esc(quotedText) + '</div>' : '') + '</div>') : '';
         const badgeHtml = badges.length ? '<div style="margin:3px 0">' + badges.join(' ') + '</div>' : '';
         const summaryHtml = (!out && meta.ai_summary) ? '<div class="reply-ai-summary">AI 摘要：' + esc(meta.ai_summary) + '</div>' : '';
         const revisit = (!out && meta.revisit_after) ? '<div class="muted">建议回访：' + esc(meta.revisit_after) + '</div>' : '';
@@ -3758,7 +3767,7 @@ select.input { padding-right: 6px; }
           '<div class="fb-chat-msg-subj">' + esc(m.subject || '(无主题)') + '</div>' + badgeHtml +
           '<div class="fb-chat-msg-body' + (expanded ? '' : ' collapsed') + '">' + esc(bodyText) + '</div>' +
           (bodyText.length > 1200 ? '<button type="button" class="btn ghost sm fb-chat-more" data-mid="' + esc(m.id) + '">' + (expanded ? '收起' : '展开全文') + '</button>' : '') +
-          summaryHtml + revisit + '</div>';
+          quoteHtml + summaryHtml + revisit + '</div>';
       }).join('');
     }
     body.innerHTML = '<div class="fb-chat-head-meta">' + headBits.join('') + '</div>' + warnHtml + tabs +
@@ -5074,6 +5083,16 @@ select.input { padding-right: 6px; }
       if (tb) {
         state.feedback.chatTab = tb.getAttribute('data-fbtab') === 'research' ? 'research' : 'emails';
         fbRenderChat();
+        return;
+      }
+      const qt = ev.target.closest('.fb-quote-toggle');
+      if (qt) {
+        const qmid = qt.getAttribute('data-qmid');
+        state.feedback.quotes = state.feedback.quotes || {};
+        state.feedback.quotes[qmid] = !state.feedback.quotes[qmid];
+        const qScroll = $('#fb-chat-body') ? $('#fb-chat-body').scrollTop : 0;
+        fbRenderChat();
+        const qBody = $('#fb-chat-body'); if (qBody) qBody.scrollTop = qScroll;
         return;
       }
       const mb = ev.target.closest('.fb-chat-more');

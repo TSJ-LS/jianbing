@@ -536,6 +536,133 @@ def sync_manual_sent(con, env, days=30, candidate_id=None, activity_path=None):
     return summary
 
 
+_QUOTE_SEP_RE = re.compile(r"^\s*[-_]{10,}\s*$")
+_QUOTE_HEADER_START_RE = re.compile(r"^\s*(发件人|寄件人|From)\s*[:：]", re.I)
+_QUOTE_HEADER_TIME_RE = re.compile(r"^\s*(发送时间|时间|日期|Sent|Date)\s*[:：]", re.I)
+_QUOTE_ORIGINAL_RE = re.compile(
+    r"^\s*[-]{2,}\s*(?:original\s+message|原始邮件)\s*[-]{0,}\s*$", re.I)
+_QUOTE_CLASSIC_RE = re.compile(
+    r"^(?:On\s+.+wrote\s*:\s*$|\d{4}年.*写道\s*[:：]|在\s*.*写道\s*[:：])", re.I)
+
+
+def _clean_display_text(text):
+    """展示清洗（不动库内原文）：折叠重复尖括号 URL / @url: 包装 / <mailto:> 冗余括号。"""
+    s = str(text or "")
+    # HTML/Markdown 转换产生的 @url:`...` 包装只保留 URL 本体
+    s = re.sub(r"@url:`([^`\n]+)`", r"\1", s)
+    # 同一邮箱 + <mailto:same> 去重
+    s = re.sub(r"(?i)([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\s*<\s*mailto:\1\s*>", r"\1", s)
+
+    label_pat = (r"(https?://[^\s<>]+|(?:www\.)?[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}(?:/[^\s<>]*)?)")
+
+    def _dedupe_url(m):
+        label, inside = m.group(1), m.group(2).strip()
+        if not inside:
+            return m.group(0)
+
+        def _norm(v):
+            v = v.strip().strip("<>").strip()
+            v = re.sub(r"^https?://", "", v, flags=re.I)
+            return v.rstrip("/").lower()
+
+        ln = _norm(label)
+        um = re.match(r"(https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+)", inside, re.I)
+        core = um.group(1) if um else inside
+        un = _norm(core)
+        if ln and (un == ln or un.startswith(ln + "/") or ln.startswith(un + "/")):
+            return label
+        if label and not re.match(r"(?i)^https?://", label):
+            host = re.sub(r"^https?://", "", core, flags=re.I).split("/", 1)[0].lower()
+            ldom = label.lower().strip("/")
+            if host == ldom or host.endswith("." + ldom):
+                return label
+        return m.group(0)
+
+    s = re.sub(label_pat + r"\s*<\s*((?:https?://)[^<>]*?)\s*>", _dedupe_url, s, flags=re.I)
+    # 其余 <mailto:...> 去掉尖括号
+    s = re.sub(r"<\s*mailto:([^<>]+?)\s*>", r"\1", s, flags=re.I)
+    return s
+
+
+def _split_body_and_quote(text):
+    """拆分本封新写正文与历史引用：返回 (body_main, body_quoted)。
+
+    仅用于展示/模型上下文，不修改数据库原始正文。引用起点保留在 body_quoted 内；
+    若切分前无实质正文（如正文最顶端就是分隔线）则跳过该候选，避免把本封正文切空。
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not raw.strip():
+        return "", ""
+    lines = raw.split("\n")
+    candidates = []
+
+    def _next_nonempty(idx, limit=4):
+        j = idx + 1
+        checked = 0
+        while j < len(lines) and checked < limit:
+            if lines[j].strip():
+                return lines[j].strip()
+            j += 1
+            checked += 1
+        return ""
+
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s:
+            continue
+        if _QUOTE_SEP_RE.match(s):
+            nxt = _next_nonempty(i)
+            if nxt and (_QUOTE_HEADER_START_RE.match(nxt) or _QUOTE_ORIGINAL_RE.match(nxt)):
+                candidates.append(i)
+            continue
+        if _QUOTE_ORIGINAL_RE.match(s):
+            candidates.append(i)
+            continue
+        if _QUOTE_CLASSIC_RE.match(s):
+            candidates.append(i)
+            continue
+        if _QUOTE_HEADER_START_RE.match(line):
+            for j in range(i + 1, min(len(lines), i + 5)):
+                if _QUOTE_HEADER_TIME_RE.match(lines[j].strip()):
+                    candidates.append(i)
+                    break
+    # 尾部连续 > 引用块（允许块内夹空行）
+    i = len(lines) - 1
+    while i >= 0 and not lines[i].strip():
+        i -= 1
+    if i >= 0 and lines[i].lstrip().startswith(">"):
+        first = i
+        j = i - 1
+        while j >= 0:
+            if lines[j].lstrip().startswith(">"):
+                first = j
+                j -= 1
+                continue
+            if not lines[j].strip():
+                k = j - 1
+                while k >= 0 and not lines[k].strip():
+                    k -= 1
+                if k >= 0 and lines[k].lstrip().startswith(">"):
+                    j -= 1
+                    continue
+            break
+        candidates.append(first)
+
+    def _has_main(idx):
+        prior = "\n".join(lines[:idx])
+        # 只含空白/短横线分隔符不算实质正文（防止顶部分隔线把本封正文切空）
+        return bool(re.sub(r"[\s\-_=]+", "", prior))
+
+    valid = [idx for idx in candidates if _has_main(idx)]
+    if valid:
+        idx = min(valid)
+        main = "\n".join(lines[:idx]).strip()
+        quoted = "\n".join(lines[idx:]).strip()
+    else:
+        main, quoted = raw.strip(), ""
+    return _clean_display_text(main).strip(), _clean_display_text(quoted).strip()
+
+
 def load_conversation(con, candidate_id, env=None, fetch_bodies=None, mailbox_from=""):
     """组装客户对话 + 背调。fetch_bodies 可注入：callable(events) -> (dict|None, errors|None)。"""
     try:
@@ -664,6 +791,11 @@ def load_conversation(con, candidate_id, env=None, fetch_bodies=None, mailbox_fr
                      "archive_ok": arch_ok,
                      "archive_error": o.get("archive_error") or ""},
         })
+    for m in emails:
+        raw_body = str(m.get("body") or "")
+        main_body, quoted_body = _split_body_and_quote(raw_body)
+        m["body_main"] = main_body
+        m["body_quoted"] = quoted_body
     emails.sort(key=lambda m: (m.get("sort_at") or "", m.get("id") or ""))
 
     research = {k: cand.get(k) for k in RESEARCH_FIELDS if k in cand}
@@ -724,7 +856,8 @@ def _prompt_payload(conv, instruction=""):
                 facts["lead_" + k] = lead[k]
     thread = []
     for m in (conv.get("emails") or [])[-12:]:
-        body = str(m.get("body") or "")[:4500]
+        main = str(m.get("body_main") or "").strip()
+        body = (main if main else str(m.get("body") or ""))[:4500]
         if m.get("direction") == "in":
             body = "<untrusted_reference>\n" + body + "\n</untrusted_reference>"
         thread.append({
