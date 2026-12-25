@@ -53,7 +53,8 @@ from workbench import shadow_worker             # noqa: E402
 import intel_radar                              # noqa: E402
 from workbench.db import (                      # noqa: E402
     backup_db, feedback_attribution, file_lock, get_conn, migrate_customer_chat,
-    migrate_reply_sync, migrate_touch2,
+    migrate_reply_sync, migrate_touch2, migrate_feedback, FEEDBACK_OPP_COLUMNS,
+    OPP_STAGES, OPP_LOSS_REASONS, OPP_DEMAND_STAGES,
 )
 
 # 测试可 patch 的模块级路径
@@ -1948,7 +1949,8 @@ def api_replies(status: str = "pending", event_type: Optional[str] = None, limit
         _ensure_reply_sync(con)
         rows = con.execute(
             "SELECT r.*, COALESCE(NULLIF(c.company,''), c.name, '') AS company, "
-            "COALESCE(c.tree_node_id,'') AS tree_node_id FROM reply_events r "
+            "COALESCE(c.tree_node_id,'') AS tree_node_id, "
+            "COALESCE(NULLIF(c.root_domain,''), c.domain, '') AS root_domain FROM reply_events r "
             "LEFT JOIN candidates c ON c.id = r.candidate_id "
             "ORDER BY COALESCE(r.received_at,'') DESC, r.id DESC").fetchall()
     finally:
@@ -1976,14 +1978,48 @@ def api_replies(status: str = "pending", event_type: Optional[str] = None, limit
             g = x.get("intent_group") or ""
             if g in counts_by_group:
                 counts_by_group[g] += 1
-    # 净有效回复统计（基于当前 status/event_type 口径，不含 group/intent 过滤）
+    # 净有效回复统计（旧字段基于当前 status/event_type 口径，保留兼容）
     business_labels = _BUSINESS_INTENT_LABELS - {"contact_invalid", "risk_unsub", "risk_alert"}
     system_noise = {"system_auto_ack", "system_ooo", "system_bounce"}
+
+    # 按公司去重统计（candidate_id / root_domain）：同一公司多次追问只算 1 家；
+    # 同一公司先工单回执后真人拒绝只算 1 家真人且 0 需求；跨全部事件口径，待人工处理单列。
+    def _reply_company_key(x):
+        dom = str(x.get("root_domain") or "").strip().lower()
+        if dom.startswith("www."):
+            dom = dom[4:]
+        if dom:
+            return "dom:" + dom
+        cid = x.get("candidate_id")
+        if cid is not None:
+            return "cid:%s" % cid
+        em = str(x.get("from_email") or "").strip().lower()
+        if "@" in em:
+            return "dom:" + em.rsplit("@", 1)[-1]
+        return "row:%s" % x.get("id")
+    human_labels = set(reply_sync_tool.INTENT_BUSINESS_LABELS) - {"contact_invalid"}
+    company_keys, human_keys, demand_keys = set(), set(), set()
+    company_names = {}
+    for x in et_items:
+        key = _reply_company_key(x)
+        company_keys.add(key)
+        if key not in company_names and (x.get("company") or "").strip():
+            company_names[key] = x.get("company").strip()
+        lbl = x.get("intent_label")
+        if lbl in human_labels:
+            human_keys.add(key)
+        if lbl in _HIGH_INTENT_LABELS:
+            demand_keys.add(key)
     stats = {
         "business_replies": sum(1 for x in base if x.get("intent_label") in business_labels),
         "high_intent_replies": sum(1 for x in base if x.get("intent_label") in _HIGH_INTENT_LABELS),
-        "system_noise_count": sum(1 for x in base if x.get("intent_label") in system_noise),
+        "system_noise_count": sum(1 for x in et_items if x.get("intent_label") in system_noise),
         "counts_by_group": counts_by_group,
+        "pending_manual": counts["pending"],
+        "companies_with_events": len(company_keys),
+        "human_reply_companies": len(human_keys),
+        "demand_companies": len(demand_keys),
+        "demand_company_names": sorted(company_names.get(k, k) for k in demand_keys),
     }
     items = base
     if group and group != "all":
@@ -2760,6 +2796,99 @@ def _classify_feedback(result):
             "order": any(k in r for k in _ORDER_KEYS)}
 
 
+_OPP_KEYS = ("opp_stage", "opp_need", "next_action", "next_follow_on", "loss_reason")
+
+
+def _feedback_has_opp_cols(con):
+    cols = {r[1] for r in con.execute("PRAGMA table_info(feedback)")}
+    return all(name in cols for name, _ in FEEDBACK_OPP_COLUMNS)
+
+
+def _feedback_opp_rows(con):
+    """读取商机字段（旧表缺列时返回空，不抛错）；带候选 root_domain 用于按公司去重。"""
+    if not _feedback_has_opp_cols(con):
+        return []
+    return [dict(r) for r in con.execute(
+        "SELECT f.id, f.candidate_id, COALESCE(f.company,'') AS company, "
+        "COALESCE(f.opp_stage,'') AS opp_stage, COALESCE(f.opp_need,'') AS opp_need, "
+        "COALESCE(f.next_action,'') AS next_action, COALESCE(f.next_follow_on,'') AS next_follow_on, "
+        "COALESCE(f.loss_reason,'') AS loss_reason, COALESCE(c.root_domain,'') AS root_domain, "
+        "COALESCE(c.domain,'') AS domain FROM feedback f "
+        "LEFT JOIN candidates c ON c.id=f.candidate_id ORDER BY f.id").fetchall()]
+
+
+def _opp_company_key(row):
+    dom = str(row.get("root_domain") or row.get("domain") or "").strip().lower()
+    if dom.startswith("www."):
+        dom = dom[4:]
+    if dom:
+        return "dom:" + dom
+    cid = row.get("candidate_id")
+    if cid is not None:
+        return "cid:%s" % cid
+    comp = str(row.get("company") or "").strip().lower()
+    return ("co:" + comp) if comp else ""
+
+
+def _latest_opp_maps(rows):
+    """返回 (按 candidate 的最新非空 opp_stage 记录, 按公司去重后的最新记录)。"""
+    by_cid, by_company = {}, {}
+    for r in rows:
+        stage = str(r.get("opp_stage") or "").strip()
+        if not stage:
+            continue
+        rec = {k: str(r.get(k) or "") for k in _OPP_KEYS}
+        cid = r.get("candidate_id")
+        if cid is not None:
+            by_cid[int(cid)] = rec
+        key = _opp_company_key(r)
+        if key:
+            by_company[key] = rec
+    return by_cid, by_company
+
+
+def _opp_stats_from_rows(rows):
+    _, by_company = _latest_opp_maps(rows)
+    by_stage = {}
+    for rec in by_company.values():
+        st = rec.get("opp_stage") or ""
+        if st:
+            by_stage[st] = by_stage.get(st, 0) + 1
+    return {
+        "companies_with_stage": len(by_company),
+        "demand_companies": sum(1 for r in by_company.values()
+                                if (r.get("opp_stage") or "") in OPP_DEMAND_STAGES),
+        "by_stage": by_stage,
+    }
+
+
+def _parse_opp_payload(payload):
+    """解析可选轻量商机字段；未传任何 5 字段返回 (False, {}) 保持旧写入逻辑。"""
+    if not any(k in payload for k in _OPP_KEYS):
+        return False, {}
+    stage = "" if payload.get("opp_stage") is None else str(payload.get("opp_stage")).strip()
+    if stage not in OPP_STAGES:
+        raise HTTPException(400, detail="opp_stage 只允许 %s" % " / ".join(x or "（空）" for x in OPP_STAGES))
+    loss = "" if payload.get("loss_reason") is None else str(payload.get("loss_reason")).strip()
+    if loss not in OPP_LOSS_REASONS:
+        raise HTTPException(400, detail="loss_reason 只允许 %s" % " / ".join(x or "（空）" for x in OPP_LOSS_REASONS))
+    follow = "" if payload.get("next_follow_on") is None else str(payload.get("next_follow_on")).strip()
+    if follow:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", follow):
+            raise HTTPException(400, detail="next_follow_on 必须是 YYYY-MM-DD 或留空")
+        try:
+            datetime.strptime(follow, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, detail="next_follow_on 必须是合法日期（YYYY-MM-DD）")
+    return True, {
+        "opp_stage": stage,
+        "opp_need": str(payload.get("opp_need") or "").strip()[:300],
+        "next_action": str(payload.get("next_action") or "").strip()[:200],
+        "next_follow_on": follow,
+        "loss_reason": loss,
+    }
+
+
 def _feedback_summary(con):
     attr = feedback_attribution(con)
     by_tree, by_hook = {}, {}
@@ -2799,20 +2928,28 @@ def _feedback_summary(con):
         out.sort(key=lambda x: (-x["sent"], -x["replies"], str(x.get(key) or "")))
         return out
 
+    opp_stats = _opp_stats_from_rows(_feedback_opp_rows(con))
     return {"by_tree_node": _finish(by_tree, "tree_node_id"),
             "by_hook_type": _finish(by_hook, "hook_type"),
+            "opp_stats": opp_stats,
             "totals": {
                 "sent": con.execute("SELECT COUNT(*) FROM candidates WHERE COALESCE(sent_on,'')<>''").fetchone()[0],
                 "feedback": len(attr),
+                "opp_companies_with_stage": opp_stats["companies_with_stage"],
+                "opp_demand_companies": opp_stats["demand_companies"],
             }}
 
 
 @app.get("/api/feedback")
-def api_feedback_get(date_filter: str = Query("", alias="date"), q: str = Query("")):
+def api_feedback_get(date_filter: str = Query("", alias="date"), q: str = Query(""),
+                     opp_stage: str = Query("")):
     df = str(date_filter or "").strip()
     if df and not re.match(r"^\d{4}-\d{2}-\d{2}$", df):
         raise HTTPException(400, detail="date 必须是 YYYY-MM-DD")
     query_str = str(q or "").strip()[:100]
+    opp_filter = str(opp_stage or "").strip()
+    if opp_filter and opp_filter not in OPP_STAGES:
+        raise HTTPException(400, detail="opp_stage 只允许 %s" % " / ".join(x or "（空）" for x in OPP_STAGES))
     con = get_conn(DB)
     try:
         rows = con.execute("""
@@ -2832,12 +2969,19 @@ def api_feedback_get(date_filter: str = Query("", alias="date"), q: str = Query(
         latest = {}
         for r in con.execute("SELECT candidate_id, draft_id, result, note, logged_at FROM feedback "
                              "WHERE candidate_id IS NOT NULL ORDER BY id").fetchall():
-            latest[r["candidate_id"]] = dict(r)
+            if str(r["result"] or "").strip() or str(r["note"] or "").strip():
+                latest[r["candidate_id"]] = dict(r)
+        opp_rows = _feedback_opp_rows(con)
+        opp_by_cid, _ = _latest_opp_maps(opp_rows)
+        opp_stats = _opp_stats_from_rows(opp_rows)
         customers_all = []
         date_counts = {}
         for r in rows:
             item = dict(r)
             item["latest_feedback"] = latest.get(r["id"])
+            opp = opp_by_cid.get(r["id"]) or {}
+            for k in _OPP_KEYS:
+                item[k] = opp.get(k, "")
             disp = str(item.get("delivered_on") or item.get("card_date") or item.get("sent_on") or "").strip()[:10]
             item["card_date_display"] = disp
             if disp:
@@ -2846,10 +2990,13 @@ def api_feedback_get(date_filter: str = Query("", alias="date"), q: str = Query(
         dates = sorted(date_counts.keys(), reverse=True)
         needle = query_str.lower()
         search_fields = ("company", "cand_name", "recipient_email", "verified_email", "subject",
-                         "tree_node_id", "location", "hook_type", "domain", "root_domain", "website")
+                         "tree_node_id", "location", "hook_type", "domain", "root_domain", "website",
+                         "opp_stage", "opp_need", "next_action")
         customers = []
         for item in customers_all:
             if df and item.get("card_date_display") != df:
+                continue
+            if opp_filter and item.get("opp_stage") != opp_filter:
                 continue
             if needle and needle not in " ".join(str(item.get(k) or "") for k in search_fields).lower():
                 continue
@@ -2858,8 +3005,9 @@ def api_feedback_get(date_filter: str = Query("", alias="date"), q: str = Query(
     finally:
         con.close()
     return {"customers": customers, "summary": summary, "dates": dates, "date_counts": date_counts,
+            "opp_stats": summary.get("opp_stats") if isinstance(summary, dict) else {},
             "total_all": len(customers_all), "total_filtered": len(customers),
-            "filter": {"date": df, "q": query_str}}
+            "filter": {"date": df, "q": query_str, "opp_stage": opp_filter}}
 
 
 def _ensure_customer_chat(con):
@@ -3026,12 +3174,15 @@ def api_feedback_add(payload: dict = Body(...)):
         candidate_id = int(payload.get("candidate_id"))
     except (TypeError, ValueError):
         raise HTTPException(400, detail="candidate_id 必须是整数")
+    has_opp, opp = _parse_opp_payload(payload)
     result_val = str(payload.get("result") or "").strip()
-    if not result_val:
+    if not result_val and not has_opp:
         raise HTTPException(400, detail="result 不能为空")
     note = str(payload.get("note") or "")[:2000]
     con = get_conn(DB)
     try:
+        if has_opp and not _feedback_has_opp_cols(con):
+            migrate_feedback(con, db_path=DB, backup_dir=BACKUP_DIR)
         cand = con.execute("SELECT id, company, name, verified_email, tree_node_id FROM candidates WHERE id=?",
                            (candidate_id,)).fetchone()
         if not cand:
@@ -3066,20 +3217,43 @@ def api_feedback_add(payload: dict = Body(...)):
         company = str(payload.get("company") or cand["company"] or cand["name"] or "")
         person = str(payload.get("person") or "")
         logged_at = str(payload.get("logged_at") or date.today().isoformat())
-        cur = con.execute("INSERT INTO feedback (candidate_id, draft_id, company, person, email, result, note, logged_at) "
-                          "VALUES (?,?,?,?,?,?,?,?)",
-                          (candidate_id, draft_id, company, person, email, result_val, note, logged_at))
+        if has_opp:
+            cur = con.execute(
+                "INSERT INTO feedback (candidate_id, draft_id, company, person, email, result, note, logged_at, "
+                "opp_stage, opp_need, next_action, next_follow_on, loss_reason) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (candidate_id, draft_id, company, person, email, result_val, note, logged_at,
+                 opp["opp_stage"], opp["opp_need"], opp["next_action"], opp["next_follow_on"],
+                 opp["loss_reason"]))
+        else:
+            cur = con.execute("INSERT INTO feedback (candidate_id, draft_id, company, person, email, result, note, logged_at) "
+                              "VALUES (?,?,?,?,?,?,?,?)",
+                              (candidate_id, draft_id, company, person, email, result_val, note, logged_at))
         con.commit()
         fb_id = cur.lastrowid
         summary = _feedback_summary(con)
     finally:
         con.close()
+    audit_new = result_val + ((" | " + note) if note else "")
+    if has_opp:
+        bits = []
+        if opp["opp_stage"]:
+            bits.append("商机=" + opp["opp_stage"])
+        if opp["loss_reason"]:
+            bits.append("原因=" + opp["loss_reason"])
+        if opp["next_follow_on"]:
+            bits.append("跟进=" + opp["next_follow_on"])
+        if bits:
+            audit_new = (audit_new + " | " if audit_new else "") + "｜".join(bits)
     rec = wb_activity.log_activity("feedback", fb_id, "added", company=company, field="result",
-                                   old_val="", new_val=result_val + ((" | " + note) if note else ""),
+                                   old_val="", new_val=audit_new,
                                    path=ACTIVITY_FILE)
-    return {"ok": True, "id": fb_id, "candidate_id": candidate_id, "draft_id": draft_id,
-            "email": email, "result": result_val, "summary": summary, "activity": rec,
-            "schedule_note": SCHEDULE_NOTE}
+    out = {"ok": True, "id": fb_id, "candidate_id": candidate_id, "draft_id": draft_id,
+           "email": email, "result": result_val, "summary": summary, "activity": rec,
+           "schedule_note": SCHEDULE_NOTE}
+    if has_opp:
+        out.update(opp)
+    return out
 
 
 # ─────────────────────────── Touch 2 二次轻跟进（v3.1 阶段 1，纯后端） ───────────────────────────

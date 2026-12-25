@@ -696,8 +696,13 @@ def load_conversation(con, candidate_id, env=None, fetch_bodies=None, mailbox_fr
         outbound = _dict_rows(con.execute(
             "SELECT * FROM customer_outbound_emails WHERE candidate_id=? ORDER BY id", (cid,)))
     feedback = _dict_rows(con.execute(
-        "SELECT id, candidate_id, draft_id, company, person, email, result, note, logged_at "
-        "FROM feedback WHERE candidate_id=? ORDER BY id DESC", (cid,)))
+        "SELECT * FROM feedback WHERE candidate_id=? ORDER BY id DESC", (cid,)))
+    opp = {k: "" for k in ("opp_stage", "opp_need", "next_action", "next_follow_on", "loss_reason")}
+    for f in feedback:  # feedback 已按 id DESC（最新在前），取最近一条非空 opp_stage
+        if str(f.get("opp_stage") or "").strip():
+            for k in ("opp_stage", "opp_need", "next_action", "next_follow_on", "loss_reason"):
+                opp[k] = str(f.get(k) or "")
+            break
 
     cached = {}
     if _table_exists(con, "reply_event_bodies"):
@@ -818,6 +823,7 @@ def load_conversation(con, candidate_id, env=None, fetch_bodies=None, mailbox_fr
         "emails": emails,
         "known_emails": known,
         "feedback": feedback,
+        "opp": opp,
         "defaults": {"recipient": default_to, "subject": _reply_subject(src_subject)},
         "latest_reply_event_id": int(latest_reply["id"]) if latest_reply else None,
         "mailbox": {"from_email": mailbox_from},

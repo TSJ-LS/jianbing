@@ -20,6 +20,19 @@ DB = ROOT / "02-线索" / "leads.db"
 BACKUP_DIR = ROOT / "02-线索" / "backups"
 BACKUP_KEEP = 20
 FEEDBACK_EXTRA_COLUMNS = (("candidate_id", "INTEGER"), ("draft_id", "INTEGER"))
+# 轻量商机 5 字段（feedback 表幂等补列；旧行默认空串，不改历史语义）
+FEEDBACK_OPP_COLUMNS = (
+    ("opp_stage", "TEXT DEFAULT ''"),
+    ("opp_need", "TEXT DEFAULT ''"),
+    ("next_action", "TEXT DEFAULT ''"),
+    ("next_follow_on", "TEXT DEFAULT ''"),
+    ("loss_reason", "TEXT DEFAULT ''"),
+)
+OPP_STAGES = ("", "询价", "技术验证", "要求试样", "已寄样", "测试中", "首单", "复购", "暂缓", "关闭")
+OPP_LOSS_REASONS = ("", "价格过高", "尺寸不匹配", "寿命不达标", "协议不兼容", "MOQ不匹配",
+                    "已有稳定供应商", "采购周期未到", "项目取消", "原因未知")
+OPP_DEMAND_STAGES = ("询价", "技术验证", "要求试样", "已寄样", "测试中", "首单", "复购")
+OPP_LOSS_STAGES = ("暂缓", "关闭")
 
 
 def get_conn(db_path=DB):
@@ -299,17 +312,28 @@ def migrate_feedback(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
             company TEXT, person TEXT, email TEXT,
             result TEXT, note TEXT,
             refer_name TEXT, refer_email TEXT,
-            logged_at TEXT)""")
+            logged_at TEXT,
+            opp_stage TEXT DEFAULT '', opp_need TEXT DEFAULT '',
+            next_action TEXT DEFAULT '', next_follow_on TEXT DEFAULT '',
+            loss_reason TEXT DEFAULT '')""")
         created = True
     cols = {r[1] for r in con.execute("PRAGMA table_info(feedback)")}
     missing = [name for name, _ in FEEDBACK_EXTRA_COLUMNS if name not in cols]
-    if missing:
-        if not created and Path(db_path).exists() and str(db_path) != ":memory:":
+    missing_opp = [name for name, _ in FEEDBACK_OPP_COLUMNS if name not in cols]
+    if not created and Path(db_path).exists() and str(db_path) != ":memory:":
+        if missing:
             backup_db("before-feedback-migration", db_path=db_path, backup_dir=backup_dir, keep=keep)
-        for name in missing:
-            con.execute("ALTER TABLE feedback ADD COLUMN %s INTEGER" % name)
+        if missing_opp:
+            backup_db("before-feedback-opp", db_path=db_path, backup_dir=backup_dir, keep=keep)
+    for name in missing:
+        con.execute("ALTER TABLE feedback ADD COLUMN %s INTEGER" % name)
+    for name, ddl in FEEDBACK_OPP_COLUMNS:
+        if name in missing_opp:
+            con.execute("ALTER TABLE feedback ADD COLUMN %s %s" % (name, ddl))
+    if missing or missing_opp:
         con.commit()
     added = list(missing)
+    added_opp = list(missing_opp)
 
     lookup = _build_lookup(con)
     rows = _rows_as_dicts(con.execute(
@@ -329,8 +353,9 @@ def migrate_feedback(con, db_path=DB, backup_dir=None, keep=BACKUP_KEEP):
                 filled_d += 1
     con.commit()
     unresolved = con.execute("SELECT COUNT(*) FROM feedback WHERE candidate_id IS NULL").fetchone()[0]
-    return {"created": created, "added_columns": added, "backfilled_candidate": filled_c,
-            "backfilled_draft": filled_d, "unresolved": unresolved, "total": len(rows)}
+    return {"created": created, "added_columns": added, "added_opp_columns": added_opp,
+            "backfilled_candidate": filled_c, "backfilled_draft": filled_d,
+            "unresolved": unresolved, "total": len(rows)}
 
 
 def feedback_attribution(con):
@@ -351,6 +376,10 @@ def feedback_attribution(con):
             "company": row.get("company") or "", "email": row.get("email") or "",
             "result": row.get("result") or "", "note": row.get("note") or "",
             "logged_at": row.get("logged_at") or "",
+            "opp_stage": row.get("opp_stage") or "", "opp_need": row.get("opp_need") or "",
+            "next_action": row.get("next_action") or "",
+            "next_follow_on": row.get("next_follow_on") or "",
+            "loss_reason": row.get("loss_reason") or "",
             "hook_type": draft["hook_type"] if draft else "",
             "sku_price_tag": draft["sku_price_tag"] if draft else "",
             "card_date": draft["card_date"] if draft else "",

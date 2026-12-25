@@ -8901,6 +8901,199 @@ def test_review_fixes_m36():
 
 
 
+def test_feedback_opp_and_reply_company_stats_m37():
+    print("\n[M37] 反馈商机 5 字段 + 条件流失原因 + 回信/需求公司级统计去重")
+
+    # 1) feedback 旧表幂等补 5 列 + before-feedback-opp 备份 + 历史行默认空串
+    with tempfile.TemporaryDirectory(prefix="wb_opp_mig_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            con.execute("DROP TABLE feedback")
+            con.execute("""CREATE TABLE feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id INTEGER, contact_id INTEGER,
+                company TEXT, person TEXT, email TEXT, result TEXT, note TEXT,
+                refer_name TEXT, refer_email TEXT, logged_at TEXT,
+                candidate_id INTEGER, draft_id INTEGER)""")
+            con.execute("INSERT INTO feedback (company, result, logged_at, candidate_id) "
+                        "VALUES ('LegacyOpp','有回复','2026-12-01',10)")
+            con.commit()
+            bdir = Path(tmp) / "backups"
+            res = wdb.migrate_feedback(con, db_path=dst, backup_dir=bdir)
+            cols = {r[1] for r in con.execute("PRAGMA table_info(feedback)")}
+            row = dict(con.execute("SELECT * FROM feedback WHERE company='LegacyOpp'").fetchone())
+            need_opp = ["opp_stage", "opp_need", "next_action", "next_follow_on", "loss_reason"]
+            b1 = list(bdir.glob("leads-*-before-feedback-opp.db"))
+            res2 = wdb.migrate_feedback(con, db_path=dst, backup_dir=bdir)
+            b2 = list(bdir.glob("leads-*-before-feedback-opp.db"))
+            check("M37 migrate_feedback 旧表幂等补 5 商机列（before-feedback-opp，历史行空串，二次无新增）",
+                  res.get("added_columns") == [] and sorted(res.get("added_opp_columns") or []) == sorted(need_opp)
+                  and all(c in cols for c in need_opp)
+                  and row.get("opp_stage") == "" and row.get("opp_need") == ""
+                  and row.get("next_action") == "" and row.get("next_follow_on") == ""
+                  and row.get("loss_reason") == ""
+                  and len(b1) == 1 and res2.get("added_opp_columns") == [] and len(b2) == 1,
+                  str((res, [p.name for p in b1], res2))[:240])
+        finally:
+            con.close()
+
+    # 2) 商机 API：非法枚举/日期 400；多阶段只取最新；筛选；公司级明确需求去重；抽屉时间线完整
+    with tempfile.TemporaryDirectory(prefix="wb_opp_api_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            wdb.migrate_feedback(con, db_path=dst, backup_dir=Path(tmp) / "backups")
+            con.execute("DELETE FROM feedback")
+            crow = con.execute("SELECT id FROM candidates WHERE id=863").fetchone()
+            cid = int(crow["id"]) if crow else int(con.execute("SELECT id FROM candidates ORDER BY id LIMIT 1").fetchone()[0])
+            con.execute("UPDATE candidates SET company='OppFixture', name='OppFixture', "
+                        "delivered_on='2026-12-25', sent_on='2026-12-25', status='delivered' WHERE id=?", (cid,))
+            con.commit()
+            con.close()
+            with TestClient(wbapp.app) as client:
+                bad = [client.post("/api/feedback", json=b).status_code for b in (
+                    {"candidate_id": cid, "result": "有回复", "opp_stage": "瞎写"},
+                    {"candidate_id": cid, "result": "有回复", "opp_stage": "暂缓", "loss_reason": "瞎写原因"},
+                    {"candidate_id": cid, "result": "有回复", "opp_stage": "暂缓", "next_follow_on": "2026-13-99"},
+                    {"candidate_id": cid, "note": "旧逻辑 result 仍必填"},
+                )]
+                r1 = client.post("/api/feedback", json={
+                    "candidate_id": cid, "opp_stage": "要求试样", "opp_need": "17-3 size 50 pcs",
+                    "next_action": "安排寄样", "next_follow_on": "2026-12-30"})
+                r2 = client.post("/api/feedback", json={
+                    "candidate_id": cid, "opp_stage": "已寄样", "opp_need": "已寄 2 件样品",
+                    "next_action": "等测试反馈", "next_follow_on": "2027-01-05"})
+                check("M37 POST /api/feedback：非法枚举/日期/旧空 result → 400；不传 result 的商机进展可保存",
+                      bad == [400, 400, 400, 400] and r1.status_code == 200 and r2.status_code == 200,
+                      "%s / %s / %s" % (bad, r1.status_code, r2.status_code))
+                g1 = client.get("/api/feedback", params={"q": "OppFixture"}).json()
+                item = next((x for x in (g1.get("customers") or []) if x.get("id") == cid), None)
+                opps1 = g1.get("opp_stats") or {}
+                check("M37 GET /api/feedback：取最近非空 opp_stage 记录（要求试样→已寄样 只算 1 家明确需求）",
+                      bool(item) and item.get("opp_stage") == "已寄样"
+                      and item.get("opp_need") == "已寄 2 件样品"
+                      and item.get("next_action") == "等测试反馈"
+                      and item.get("next_follow_on") == "2027-01-05"
+                      and opps1.get("companies_with_stage") == 1
+                      and opps1.get("demand_companies") == 1
+                      and (opps1.get("by_stage") or {}).get("已寄样") == 1,
+                      str((item or {}).get("opp_stage"),) + " " + str(opps1))
+                f_hit = client.get("/api/feedback", params={"q": "OppFixture", "opp_stage": "已寄样"}).json()
+                f_miss = client.get("/api/feedback", params={"q": "OppFixture", "opp_stage": "要求试样"}).json()
+                f_bad = client.get("/api/feedback", params={"opp_stage": "非法阶段"})
+                check("M37 GET /api/feedback 按 opp_stage 筛选（命中最新阶段 / 非法 400）",
+                      any(x.get("id") == cid for x in (f_hit.get("customers") or []))
+                      and not any(x.get("id") == cid for x in (f_miss.get("customers") or []))
+                      and f_bad.status_code == 400,
+                      "%s / %s / %s" % (len(f_hit.get("customers") or []), len(f_miss.get("customers") or []), f_bad.status_code))
+                with patch.object(wbchat, "_fetch_imap_bodies", lambda *a, **k: ({}, [])):
+                    c1 = client.get("/api/feedback/customers/%d/conversation" % cid).json()
+                fbs1 = [f for f in (c1.get("feedback") or []) if f.get("opp_stage")]
+                check("M37 抽屉会话：opp 最新值 + 反馈历史时间线两条进展完整可见",
+                      (c1.get("opp") or {}).get("opp_stage") == "已寄样"
+                      and {f.get("opp_stage") for f in fbs1} == {"要求试样", "已寄样"},
+                      str((c1.get("opp"), [(f.get("opp_stage"), f.get("opp_need")) for f in fbs1]))[:220])
+                r3 = client.post("/api/feedback", json={
+                    "candidate_id": cid, "opp_stage": "暂缓", "loss_reason": "价格过高",
+                    "opp_need": "客户暂缓 17-3 样品", "next_action": "年后回访", "next_follow_on": "2027-02-01"})
+                g2 = client.get("/api/feedback", params={"q": "OppFixture"}).json()
+                item2 = next((x for x in (g2.get("customers") or []) if x.get("id") == cid), None)
+                opps2 = g2.get("opp_stats") or {}
+                with patch.object(wbchat, "_fetch_imap_bodies", lambda *a, **k: ({}, [])):
+                    c2 = client.get("/api/feedback/customers/%d/conversation" % cid).json()
+                fbs2 = [f for f in (c2.get("feedback") or []) if f.get("opp_stage")]
+                check("M37 暂缓 + 流失原因：最新阶段/原因落库，需求公司数回落 0，时间线三条完整",
+                      r3.status_code == 200 and bool(item2) and item2.get("opp_stage") == "暂缓"
+                      and item2.get("loss_reason") == "价格过高"
+                      and opps2.get("demand_companies") == 0
+                      and (opps2.get("by_stage") or {}).get("暂缓") == 1
+                      and {f.get("opp_stage") for f in fbs2} == {"要求试样", "已寄样", "暂缓"},
+                      str((item2 or {}).get("opp_stage"),) + " " + str(opps2))
+
+    # 3) 脱敏 9 条历史回信样例回放：8 家有事件 / 4 家真人回复 / 3 家明确需求；LLM 异常不虚增需求
+    with tempfile.TemporaryDirectory(prefix="wb_opp_reply_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "backups")
+            con.execute("DELETE FROM reply_events")
+            fixtures = [
+                (99501, "Hdairstudio", "hdairstudio-fx.test", "auto_ack", "system_auto_ack", "none", 1, 0),
+                (99502, "Tronbots", "tronbots-fx.test", "replied", "positive", "urgent", 1, 0),
+                (99503, "Animalmakers", "animalmakers-fx.test", "replied", "question", "urgent", 1, 0),
+                (99504, "Ottodiy", "ottodiy-fx.test", "mailbox_moved", "contact_invalid", "normal", 0, 1),
+                (99505, "Wheelspinmodels", "wheelspinmodels-fx.test", "auto_ack", "system_auto_ack", "none", 0, 1),
+                (99506, "Align-trex", "align-trex-fx.test", "auto_ack", "system_auto_ack", "none", 0, 1),
+                (99507, "Sculptdecor", "sculptdecor-fx.test", "replied", "positive", "urgent", 1, 0),
+                (99508, "Animate Factory", "animatefactory-fx.test", "auto_ack", "system_auto_ack", "none", 0, 1),
+            ]
+            for cid_i, comp, dom, *_ in fixtures:
+                con.execute("INSERT INTO candidates (id, source, handle, company, name, root_domain, domain) "
+                            "VALUES (?,?,?,?,?,?,?)", (cid_i, "fixture", "fx%d" % cid_i, comp, comp, dom, dom))
+            ev_rows = [
+                (99501, "replied", "system_auto_ack", "none", 1, 0),   # 旧 event_type=referral 但已重判自动回执
+                (99502, "replied", "positive", "urgent", 1, 0),
+                (99503, "replied", "question", "urgent", 1, 0),
+                (99504, "mailbox_moved", "contact_invalid", "normal", 0, 1),
+                (99505, "auto_ack", "system_auto_ack", "none", 0, 1),
+                (99506, "auto_ack", "system_auto_ack", "none", 0, 1),
+                (99505, "replied", "hard_decline", "none", 1, 0),     # 同公司先回执后明确拒绝
+                (99507, "replied", "positive", "urgent", 1, 0),
+                (99508, "auto_ack", "system_auto_ack", "none", 0, 1),
+            ]
+            for idx, (cid_i, et, intent, action, confirmed, ignored) in enumerate(ev_rows, start=1):
+                con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, from_email, "
+                    "subject, snippet, received_at, candidate_id, match_method, confirmed, ignored, "
+                    "intent_label, action_required, created_at) "
+                    "VALUES ('INBOX','1',?,?,?,?,?,?,?,?,'in_reply_to',?,?,?,?,?)",
+                    (str(idx), et, "<m37-reply-%d@x>" % idx, "from%d@x.test" % idx,
+                     "subj %d" % idx, "snippet", "2026-12-2%d 10:00:00" % (idx % 7 + 1),
+                     cid_i, confirmed, ignored, intent, action, "2026-12-25 10:00:00"))
+            con.commit()
+            con.close()
+            with TestClient(wbapp.app) as client:
+                d = client.get("/api/replies", params={"status": "all", "limit": 200}).json()
+                st = d.get("stats") or {}
+                names = st.get("demand_company_names") or []
+                check("M37 回放 9 条样例：8 家有事件 / 4 家真人回复 / 3 家明确需求（不含 HD/Otto/Wheelspin）",
+                      st.get("companies_with_events") == 8
+                      and st.get("human_reply_companies") == 4
+                      and st.get("demand_companies") == 3
+                      and st.get("high_intent_replies") == 3
+                      and st.get("pending_manual") == 0
+                      and set(names) == {"Tronbots", "Animalmakers", "Sculptdecor"},
+                      str(st))
+                con = sqlite3.connect(str(dst))
+                con.row_factory = sqlite3.Row
+                con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, from_email, "
+                    "subject, snippet, received_at, candidate_id, match_method, confirmed, ignored, "
+                    "intent_label, action_required, created_at) "
+                    "VALUES ('INBOX','1','99','replied','<m37-llm-fail@x>','from99@x.test','subj','snip',"
+                    "'2026-12-25 11:00:00',99502,'in_reply_to',0,0,'unclassified','normal','2026-12-25 11:00:00')")
+                con.commit()
+                con.close()
+                d2 = client.get("/api/replies", params={"status": "all", "limit": 200}).json()
+                st2 = d2.get("stats") or {}
+                check("M37 LLM 异常 unclassified：待人工处理 +1，但明确需求仍 3 家不虚增",
+                      st2.get("pending_manual") == 1 and st2.get("demand_companies") == 3
+                      and st2.get("human_reply_companies") == 4
+                      and st2.get("high_intent_replies") == 3,
+                      str(st2))
+
+    # 4) 前端静态：反馈页与抽屉商机编辑条、条件流失原因、阶段筛选、统计口径文案
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("M37 前端：反馈页/抽屉商机编辑条 + 暂缓/关闭才显示流失原因 + 阶段筛选 + 公司级统计",
+          'id="fb-opp-filter"' in html and 'id="fb-opp-drawer"' in html
+          and "fbOppEditHtml" in html and "fbSaveOpp" in html
+          and "FB_OPP_STAGES" in html and "FB_OPP_LOSS" in html
+          and "st.value === '暂缓' || st.value === '关闭'" in html
+          and "保存进展" in html and "明确需求" in html and "待人工处理" in html
+          and "/api/feedback/customers/" in html and "opp_stage" in html)
+
+
+
 def main():
     print("=== 工作台 M0 + M1 回归测试（临时库） ===")
     for fn in (test_file_lock, test_wal_concurrency, test_backup_db, test_feedback_migration,
@@ -8921,6 +9114,7 @@ def main():
                test_manual_sent_sync_and_history,
                test_chat_quote_fold_and_clean,
                test_review_fixes_m36,
+               test_feedback_opp_and_reply_company_stats_m37,
                test_reply_api_and_confirm, test_reply_frontend_guards,
                test_reply_auto_scheduler, test_review_fixes_round2,
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,

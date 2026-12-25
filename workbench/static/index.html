@@ -308,6 +308,16 @@ select.input { padding-right: 6px; }
 .fb-chat-empty { padding: 18px; text-align: center; color: var(--text-muted); font-size: 12.5px; }
 @media (max-width: 900px) { .fb-research-grid { grid-template-columns: 1fr; } }
 .fb-note { min-width: 150px; }
+.fb-opp-edit { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 340px; max-width: 520px; }
+.fb-opp-edit .input { padding: 3px 5px; font-size: 11.5px; height: 26px; min-width: 0; }
+.fb-opp-edit .fb-opp-stage { width: 94px; }
+.fb-opp-edit .fb-opp-need { width: 150px; }
+.fb-opp-edit .fb-opp-next { width: 130px; }
+.fb-opp-edit .fb-opp-date { width: 122px; }
+.fb-opp-edit .fb-opp-loss { width: 118px; }
+.fb-opp-loss-wrap { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; }
+.fb-opp-drawer { padding: 10px 20px 0; }
+.fb-opp-drawer .fb-opp-edit { max-width: none; }
 
 
 /* ── v3.2：二级子标签 / 行动卡 / Touch 2 / 图谱 / 侧边抽屉 ── */
@@ -829,13 +839,21 @@ select.input { padding-right: 6px; }
       <div class="fb-filters">
         <label class="muted" for="fb-date">出卡日期</label>
         <select class="input" id="fb-date"><option value="">全部日期</option></select>
+        <label class="muted" for="fb-opp-filter">商机阶段</label>
+        <select class="input" id="fb-opp-filter">
+          <option value="">全部阶段</option>
+          <option value="询价">询价</option><option value="技术验证">技术验证</option>
+          <option value="要求试样">要求试样</option><option value="已寄样">已寄样</option>
+          <option value="测试中">测试中</option><option value="首单">首单</option>
+          <option value="复购">复购</option><option value="暂缓">暂缓</option><option value="关闭">关闭</option>
+        </select>
         <input class="input wide" id="fb-q" type="search" placeholder="搜索客户 / 邮箱 / 域名 / 主题 / 节点..." aria-label="搜索客户">
         <button class="btn sm" id="fb-filter-reset" type="button">重置</button>
         <span class="muted" id="fb-filter-hint"></span>
       </div>
       <div class="table-wrap table-scroll">
         <table class="table fb-table" id="fb-table">
-          <thead><tr><th>客户</th><th>tree_node_id</th><th>发信 / 邮箱</th><th>最近草稿</th><th>结果标签</th><th>备注</th><th></th></tr></thead>
+          <thead><tr><th>客户</th><th>tree_node_id</th><th>发信 / 邮箱</th><th>最近草稿</th><th>结果标签</th><th>备注</th><th>商机进展</th><th></th></tr></thead>
           <tbody id="fb-tbody"></tbody>
         </table>
       </div>
@@ -958,6 +976,32 @@ select.input { padding-right: 6px; }
       <div class="muted" id="fb-chat-sub"></div>
     </div>
     <button class="btn ghost sm" id="fb-chat-close" type="button">关闭</button>
+  </div>
+  <div class="fb-opp-drawer hidden" id="fb-opp-drawer">
+    <div class="fb-opp-edit" data-opp-scope="drawer">
+      <span class="muted">商机进展</span>
+      <select class="input fb-opp-stage" id="fb-d-opp-stage">
+        <option value="">未设置</option>
+        <option value="询价">询价</option><option value="技术验证">技术验证</option>
+        <option value="要求试样">要求试样</option><option value="已寄样">已寄样</option>
+        <option value="测试中">测试中</option><option value="首单">首单</option>
+        <option value="复购">复购</option><option value="暂缓">暂缓</option><option value="关闭">关闭</option>
+      </select>
+      <input class="input fb-opp-need" id="fb-d-opp-need" maxlength="300" placeholder="具体需求（≤300字）">
+      <input class="input fb-opp-next" id="fb-d-opp-next" maxlength="200" placeholder="下一步动作（≤200字）">
+      <input class="input fb-opp-date" id="fb-d-opp-date" type="date" title="下次跟进日（YYYY-MM-DD）">
+      <label class="muted fb-opp-loss-wrap hidden" id="fb-d-opp-loss-wrap">未推进/流失原因
+        <select class="input fb-opp-loss" id="fb-d-opp-loss">
+          <option value="">未选择</option>
+          <option value="价格过高">价格过高</option><option value="尺寸不匹配">尺寸不匹配</option>
+          <option value="寿命不达标">寿命不达标</option><option value="协议不兼容">协议不兼容</option>
+          <option value="MOQ不匹配">MOQ不匹配</option><option value="已有稳定供应商">已有稳定供应商</option>
+          <option value="采购周期未到">采购周期未到</option><option value="项目取消">项目取消</option>
+          <option value="原因未知">原因未知</option>
+        </select>
+      </label>
+      <button class="btn primary sm fb-opp-save" id="fb-opp-save" type="button">保存进展</button>
+    </div>
   </div>
   <div class="drawer-body" id="fb-chat-body">
     <div class="fb-chat-empty">点击客户查看邮件往来与背调信息</div>
@@ -1205,7 +1249,7 @@ select.input { padding-right: 6px; }
     drafts: { dates: [], card_date: '', list: [], currentId: null, qa: null, rewrite: null, qaSeq: 0, rewriteSeq: 0, listSeq: 0, subtab: 'first' },
     t2: { filter: 'eligible', eligible: null, followups: null, selected: null, parent: null, followup: null, angle: '', qaSeq: 0, genSeq: 0, qaTimer: null },
     queue: { tree_node_id: '', status: '' },
-    feedback: { data: null, picks: {}, notes: {}, date: '', q: '', loadSeq: 0, searchTimer: null,
+    feedback: { data: null, picks: {}, notes: {}, date: '', q: '', oppStage: '', loadSeq: 0, searchTimer: null,
                 openId: null, chat: null, chatSeq: 0, chatTab: 'emails', expanded: {}, quotes: {}, sendToken: '' },
     replies: { items: [], counts: {} },
     replyGroup: 'urgent',
@@ -3213,6 +3257,41 @@ select.input { padding-right: 6px; }
 
   // ═════════════════════════ 5. 销售反馈 ═════════════════════════
   const FB_RESULTS = ['已发', '退信', 'OOO休假', '有回复', '索要样品', '成单', '无需求', '旧箱迁移'];
+  const FB_OPP_STAGES = ['', '询价', '技术验证', '要求试样', '已寄样', '测试中', '首单', '复购', '暂缓', '关闭'];
+  const FB_OPP_LOSS = ['', '价格过高', '尺寸不匹配', '寿命不达标', '协议不兼容', 'MOQ不匹配',
+    '已有稳定供应商', '采购周期未到', '项目取消', '原因未知'];
+
+  function fbOppOptions(list, cur, emptyLabel) {
+    const opts = list.slice();
+    const v = cur == null ? '' : String(cur);
+    if (v && !opts.includes(v)) opts.push(v);
+    return opts.map(x => '<option value="' + esc(x) + '"' + (x === v ? ' selected' : '') + '>' +
+      esc(x || emptyLabel) + '</option>').join('');
+  }
+
+  function fbSyncOppLoss(root) {
+    if (!root) return;
+    const st = root.querySelector('.fb-opp-stage');
+    const wrap = root.querySelector('.fb-opp-loss-wrap');
+    if (!st || !wrap) return;
+    wrap.classList.toggle('hidden', !(st.value === '暂缓' || st.value === '关闭'));
+  }
+
+  function fbOppEditHtml(c) {
+    const stage = c.opp_stage || '';
+    const show = stage === '暂缓' || stage === '关闭';
+    return '<div class="fb-opp-edit" data-opp-cid="' + c.id + '">' +
+      '<select class="input fb-opp-stage" data-cid="' + c.id + '" title="商机阶段">' +
+        fbOppOptions(FB_OPP_STAGES, stage, '未设置') + '</select>' +
+      '<input class="input fb-opp-need" data-cid="' + c.id + '" maxlength="300" placeholder="具体需求（≤300字）" value="' + esc(c.opp_need || '') + '">' +
+      '<input class="input fb-opp-next" data-cid="' + c.id + '" maxlength="200" placeholder="下一步动作（≤200字）" value="' + esc(c.next_action || '') + '">' +
+      '<input class="input fb-opp-date" data-cid="' + c.id + '" type="date" title="下次跟进日" value="' + esc(c.next_follow_on || '') + '">' +
+      '<label class="muted fb-opp-loss-wrap' + (show ? '' : ' hidden') + '">原因 ' +
+        '<select class="input fb-opp-loss" data-cid="' + c.id + '">' +
+        fbOppOptions(FB_OPP_LOSS, c.loss_reason || '', '未选择') + '</select></label>' +
+      '<button class="btn primary sm fb-opp-save" data-cid="' + c.id + '" type="button">保存进展</button>' +
+      '</div>';
+  }
 
   function showFeedbackSub(sub) {
     const s = sub === 'summary' ? 'summary' : 'fill';
@@ -3234,6 +3313,7 @@ select.input { padding-right: 6px; }
       const params = new URLSearchParams();
       if (state.feedback.date) params.set('date', state.feedback.date);
       if (state.feedback.q) params.set('q', state.feedback.q);
+      if (state.feedback.oppStage) params.set('opp_stage', state.feedback.oppStage);
       const qs = params.toString();
       const data = await api('/api/feedback' + (qs ? '?' + qs : ''));
       if (seq !== state.feedback.loadSeq) return;
@@ -3306,8 +3386,11 @@ select.input { padding-right: 6px; }
     });
     const statsEl = $('#reply-stats');
     if (statsEl) {
-      statsEl.textContent = '净有效回复 ' + num(stats.business_replies) + ' · 高意向 ' +
-        num(stats.high_intent_replies) + ' · 系统噪声 ' + num(stats.system_noise_count);
+      statsEl.textContent = '待人工处理 ' + num(stats.pending_manual != null ? stats.pending_manual : pendingTotal) + ' 条' +
+        ' · 明确需求 ' + num(stats.demand_companies) + ' 家' +
+        ' · 真人回复 ' + num(stats.human_reply_companies) + ' 家' +
+        ' · 有事件 ' + num(stats.companies_with_events) + ' 家' +
+        ' · 系统噪声 ' + num(stats.system_noise_count) + ' 条';
     }
     const sc = data.scheduler || {};
     const sched = $('#reply-sched');
@@ -3503,6 +3586,12 @@ select.input { padding-right: 6px; }
     }
     const qEl = $('#fb-q');
     if (qEl && qEl.value !== (state.feedback.q || '')) qEl.value = state.feedback.q || '';
+    const oppSel = $('#fb-opp-filter');
+    if (oppSel) {
+      const curOpp = state.feedback.oppStage || '';
+      if (curOpp && !FB_OPP_STAGES.includes(curOpp)) state.feedback.oppStage = '';
+      oppSel.value = state.feedback.oppStage || '';
+    }
   }
 
   function renderFeedback() {
@@ -3516,19 +3605,22 @@ select.input { padding-right: 6px; }
     const list = data.customers || [];
     const totalAll = data.total_all == null ? list.length : data.total_all;
     const flt = data.filter || {};
-    const isFiltered = !!(flt.date || flt.q);
+    const isFiltered = !!(flt.date || flt.q || flt.opp_stage);
+    const oppSt = data.opp_stats || {};
     $('#fb-count').textContent = (isFiltered ? ('筛选 ' + list.length + ' / 共 ' + totalAll + ' 家') : ('共 ' + list.length + ' 家')) +
-      ' · 已发 ' + ((sum.totals || {}).sent || 0) + ' · 反馈 ' + ((sum.totals || {}).feedback || 0) + ' 条';
+      ' · 已发 ' + ((sum.totals || {}).sent || 0) + ' · 反馈 ' + ((sum.totals || {}).feedback || 0) + ' 条' +
+      ' · 明确需求 ' + num(oppSt.demand_companies || 0) + ' 家';
     const hint = $('#fb-filter-hint');
     if (hint) {
       const bits = [];
       if (flt.date) bits.push('出卡 ' + flt.date);
+      if (flt.opp_stage) bits.push('商机 ' + flt.opp_stage);
       if (flt.q) bits.push('搜索「' + flt.q + '」');
       hint.textContent = bits.join(' · ');
     }
     const tbody = $('#fb-tbody');
     if (!list.length) {
-      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">' + (isFiltered ? '当前筛选条件下暂无客户' : '暂无已出卡 / 已发信客户') + '</div></td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8"><div class="empty">' + (isFiltered ? '当前筛选条件下暂无客户' : '暂无已出卡 / 已发信客户') + '</div></td></tr>';
       return;
     }
     tbody.innerHTML = list.map(c => {
@@ -3548,6 +3640,7 @@ select.input { padding-right: 6px; }
         '<td style="max-width:220px">' + esc(c.subject || '—') + '<div class="muted">' + esc(c.card_date || '') + ' · ' + esc(c.hook_type || '—') + '</div></td>' +
         '<td><div class="fb-actions">' + btns + '</div></td>' +
         '<td><input class="input fb-note" data-cid="' + c.id + '" placeholder="备注（可选）" value="' + esc(noteVal) + '"></td>' +
+        '<td>' + fbOppEditHtml(c) + '</td>' +
         '<td><button class="btn primary sm fb-save" data-cid="' + c.id + '">保存反馈</button></td></tr>';
     }).join('');
   }
@@ -3568,6 +3661,61 @@ select.input { padding-right: 6px; }
       toast('反馈已保存：' + result);
       await loadFeedbackTab();
     } catch (e) { showErrorModal('保存反馈失败', e); }
+  }
+
+  async function fbSaveOpp(rawCid, scope) {
+    const cid = String(rawCid);
+    const root = scope === 'drawer' ? $('#fb-opp-drawer')
+      : $('#fb-tbody .fb-opp-edit[data-opp-cid="' + cid + '"]');
+    if (!root) return;
+    const val = (sel) => { const el = root.querySelector(sel); return el ? String(el.value || '').trim() : ''; };
+    const stage = val('.fb-opp-stage');
+    const need = val('.fb-opp-need');
+    const next = val('.fb-opp-next');
+    const date = val('.fb-opp-date');
+    const loss = val('.fb-opp-loss');
+    if (!stage && !need && !next && !date) {
+      toast('请至少选择商机阶段或填写一项进展', 'warn');
+      return;
+    }
+    const body = { candidate_id: Number(cid), opp_stage: stage, opp_need: need,
+      next_action: next, next_follow_on: date,
+      loss_reason: (stage === '暂缓' || stage === '关闭') ? loss : '' };
+    const c = (state.feedback.data && state.feedback.data.customers || []).find(x => String(x.id) === cid);
+    if (c) {
+      if (c.draft_id != null) body.draft_id = c.draft_id;
+      if (c.recipient_email || c.verified_email) body.email = c.recipient_email || c.verified_email;
+    }
+    const btn = root.querySelector('.fb-opp-save');
+    if (btn) btn.disabled = true;
+    try {
+      await api('/api/feedback', { method: 'POST', body: body });
+      toast('商机进展已保存' + (stage ? '：' + stage : ''));
+      await loadFeedbackTab(true, { skipReplies: true });
+      if (scope === 'drawer' && String(state.feedback.openId) === cid) await fbOpenChat(cid);
+    } catch (e) {
+      showErrorModal('保存商机进展失败', e);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function fbFillOppDrawer(data) {
+    const wrap = $('#fb-opp-drawer');
+    if (!wrap) return;
+    const opp = (data && data.opp) || {};
+    const st = wrap.querySelector('.fb-opp-stage');
+    const need = wrap.querySelector('.fb-opp-need');
+    const next = wrap.querySelector('.fb-opp-next');
+    const dt = wrap.querySelector('.fb-opp-date');
+    const loss = wrap.querySelector('.fb-opp-loss');
+    if (st) st.value = opp.opp_stage || '';
+    if (need) need.value = opp.opp_need || '';
+    if (next) next.value = opp.next_action || '';
+    if (dt) dt.value = opp.next_follow_on || '';
+    if (loss) loss.value = opp.loss_reason || '';
+    wrap.classList.remove('hidden');
+    fbSyncOppLoss(wrap);
   }
 
   // ───────────────── 客户邮件对话 / 背调 / 回复（M5） ─────────────────
@@ -3601,6 +3749,8 @@ select.input { padding-right: 6px; }
     state.feedback.chatSeq++;
     state.feedback.openId = null;
     state.feedback.chat = null;
+    const oppBar = $('#fb-opp-drawer');
+    if (oppBar) oppBar.classList.add('hidden');
   }
 
   function fbNewToken() {
@@ -3619,6 +3769,8 @@ select.input { padding-right: 6px; }
     state.feedback.quotes = {};
     state.feedback.sendToken = fbNewToken();
     const seq = ++state.feedback.chatSeq;
+    const oppBar0 = $('#fb-opp-drawer');
+    if (oppBar0) oppBar0.classList.add('hidden');
     const drawer = $('#fb-chat-drawer');
     if (drawer) { drawer.classList.add('open'); drawer.setAttribute('aria-hidden', 'false'); }
     $('#fb-chat-backdrop').classList.remove('hidden');
@@ -3636,6 +3788,7 @@ select.input { padding-right: 6px; }
       fbRenderChatHeader();
       fbRenderChat();
       fbFillComposer(data);
+      fbFillOppDrawer(data);
       const cb = $('#fb-chat-body'); if (cb) cb.scrollTop = cb.scrollHeight;
     } catch (e) {
       if (seq !== state.feedback.chatSeq) return;
@@ -3737,8 +3890,18 @@ select.input { padding-right: 6px; }
         if (rowsL) leadHtml = '<details open style="margin-bottom:10px"><summary style="cursor:pointer;font-weight:600;margin-bottom:6px">Leads 线索库背调</summary><div class="fb-research-grid">' + rowsL + '</div></details>';
       }
       const fbs = data.feedback || [];
-      const fbHtml = fbs.length ? fbs.map(f => '<div class="fb-research-item"><div class="k">' + esc(f.logged_at || '') + ' · ' + esc(f.result || '') + '</div><div class="v">' + esc(f.note || '') + '</div></div>').join('')
-        : '<div class="muted">暂无销售反馈记录</div>';
+      const fbHtml = fbs.length ? fbs.map(f => {
+        const head = [f.logged_at || '', f.result || (f.opp_stage ? '商机进展' : ''),
+          f.opp_stage ? ('商机 ' + f.opp_stage) : '', f.loss_reason ? ('原因 ' + f.loss_reason) : '']
+          .filter(Boolean).map(esc).join(' · ');
+        const lines = [];
+        if (f.opp_need) lines.push('需求：' + f.opp_need);
+        if (f.next_action) lines.push('下一步：' + f.next_action);
+        if (f.next_follow_on) lines.push('下次跟进：' + f.next_follow_on);
+        if (f.note) lines.push(f.note);
+        return '<div class="fb-research-item"><div class="k">' + head + '</div><div class="v">' +
+          esc(lines.join(' ｜ ') || '—') + '</div></div>';
+      }).join('') : '<div class="muted">暂无销售反馈记录</div>';
       content = '<div class="fb-research-grid">' + items.join('') + '</div>' +
         '<div style="margin-top:12px">' + leadHtml + '<div class="fb-research-item fb-research-full"><div class="k">销售反馈历史</div><div class="v">' + fbHtml + '</div></div></div>';
     } else {
@@ -5044,6 +5207,8 @@ select.input { padding-right: 6px; }
       }
       const sb = ev.target.closest('.fb-save');
       if (sb) { saveFeedback(sb.getAttribute('data-cid')); return; }
+      const osb = ev.target.closest('.fb-opp-save');
+      if (osb) { fbSaveOpp(osb.getAttribute('data-cid'), 'list'); return; }
       const op = ev.target.closest('.fb-open');
       if (op) { fbOpenChat(op.getAttribute('data-cid')); return; }
       if (ev.target.closest('input,button,select,textarea,label,a')) return;
@@ -5053,6 +5218,10 @@ select.input { padding-right: 6px; }
     $('#fb-tbody').addEventListener('input', (ev) => {
       const ni = ev.target.closest('.fb-note');
       if (ni) state.feedback.notes[String(ni.getAttribute('data-cid'))] = ni.value;
+    });
+    $('#fb-tbody').addEventListener('change', (ev) => {
+      const st = ev.target.closest('.fb-opp-stage');
+      if (st) fbSyncOppLoss(st.closest('.fb-opp-edit'));
     });
     const fbDateSel = $('#fb-date');
     if (fbDateSel) fbDateSel.addEventListener('change', () => {
@@ -5065,17 +5234,34 @@ select.input { padding-right: 6px; }
       if (state.feedback.searchTimer) clearTimeout(state.feedback.searchTimer);
       state.feedback.searchTimer = setTimeout(() => { loadFeedbackTab(true, { skipReplies: true }); }, 280);
     });
+    const fbOppFilter = $('#fb-opp-filter');
+    if (fbOppFilter) fbOppFilter.addEventListener('change', () => {
+      state.feedback.oppStage = fbOppFilter.value || '';
+      loadFeedbackTab(true, { skipReplies: true });
+    });
     const fbReset = $('#fb-filter-reset');
     if (fbReset) fbReset.addEventListener('click', () => {
-      state.feedback.date = ''; state.feedback.q = '';
+      state.feedback.date = ''; state.feedback.q = ''; state.feedback.oppStage = '';
       if (fbDateSel) fbDateSel.value = '';
       if (fbQ) fbQ.value = '';
+      if (fbOppFilter) fbOppFilter.value = '';
       loadFeedbackTab(true, { skipReplies: true });
     });
     const fbChatClose = $('#fb-chat-close');
     if (fbChatClose) fbChatClose.addEventListener('click', fbCloseChat);
     const fbChatBackdrop = $('#fb-chat-backdrop');
     if (fbChatBackdrop) fbChatBackdrop.addEventListener('click', fbCloseChat);
+    const fbOppDrawer = $('#fb-opp-drawer');
+    if (fbOppDrawer) {
+      fbOppDrawer.addEventListener('change', (ev) => {
+        const st = ev.target.closest('.fb-opp-stage');
+        if (st) fbSyncOppLoss(st.closest('.fb-opp-edit'));
+      });
+      fbOppDrawer.addEventListener('click', (ev) => {
+        const sb = ev.target.closest('.fb-opp-save');
+        if (sb && state.feedback.openId) fbSaveOpp(state.feedback.openId, 'drawer');
+      });
+    }
     const fbChatBody = $('#fb-chat-body');
     if (fbChatBody) fbChatBody.addEventListener('click', (ev) => {
       const sb = ev.target.closest('#fb-sync-history');
