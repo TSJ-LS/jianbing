@@ -2450,6 +2450,117 @@ def main():
     check("12-25: email_hunt.hunt 过滤占位假名/脏 TLD",
           _found36 == ["contact@petoi.com", "real@petoi.com"], str(_found36))
 
+    # ── [37] 2026-12-25 库存口径统一 / 可交付天数预警 / 废词清理 / 历史产出拆分 ──
+    print("[37] 12-25 库存口径统一：eligible_inventory / simulate_delivery_days / report_3d 拆分")
+    import sqlite3 as _sq37, tempfile, io, contextlib
+    import daily_card as _dc37, plan as _pl37, report_3d as _r337
+    _db37 = _td33 / "inventory37.db"
+    _src37 = _sq37.connect(str(_dc37.DB))
+    _dst37 = _sq37.connect(str(_db37))
+    _src37.backup(_dst37); _src37.close()
+    _dst37.execute("DELETE FROM candidates")
+    try:
+        _dst37.execute("DELETE FROM candidate_nodes")
+    except Exception:
+        pass
+    _dst37.commit(); _dst37.close()
+    con37 = _sq37.connect(str(_db37)); con37.row_factory = _sq37.Row
+    _cols37 = ("id,name,domain,handle,website,status,bucket,verify_status,verified_email,emails,"
+               "f_what,f_hook,f_pain,f_caution,note,location,score,fetched,delivered_on,"
+               "sent_on,tree_node_id,servo_hits,stars,source,company,title,summary,bio,verified_on")
+    def _ins37(cid, name, domain, bucket, vs, email, loc, tree, delivered="", sent=""):
+        con37.execute(
+            "INSERT INTO candidates (%s) VALUES (%s)" % (_cols37, ",".join("?" * len(_cols37.split(",")))),
+            (cid, name, domain, "h%d" % cid, "https://" + domain, "enriched", bucket, vs, email, email,
+             "robot arm actuator builder", "servo joints", "backlash and noise", "", "",
+             loc, 5, 1, delivered, sent, tree, 5, 10, "websearch", name, "t", "s", "", ""))
+    for i, cid in enumerate((101, 102)):
+        _ins37(cid, "Acme Robotics %d" % i, "acmerobotics%d.com" % i, "terminal",
+               "role_account", "info@acmerobotics%d.com" % i, "德国", "ecosystem/kit-shop")
+    for i in range(33):
+        cid = 200 + i
+        _ins37(cid, "Animatronic Studio %d" % i, "anim%d.com" % i, "terminal",
+               "role_account", "info@anim%d.com" % i, "美国", "industry/animatronics")
+    for i, cid in enumerate((300, 301)):
+        _ins37(cid, "PTZ Camera Co %d" % i, "ptz%d.com" % i, "terminal",
+               "catch_all", "info@ptz%d.com" % i, "法国", "industry/ptz")
+    for i, cid in enumerate((400, 401, 402)):
+        _ins37(cid, "Model Shop %d" % i, "modelshop%d.com" % i, "channel_parked",
+               "role_account", "sales@modelshop%d.com" % i, "法国", "industry/ptz")
+    _ins37(450, "EU Hobby Shop", "euhobby.com", "channel_parked",
+           "catch_all", "info@euhobby.com", "意大利", "industry/ptz")
+    con37.commit()
+
+    _inv37 = _dc37.eligible_inventory(con37, min_score=0, card_date="2026-12-25")
+    check("12-25: eligible_inventory 拆分常规非特效/特效/渠道/通配候补",
+          _inv37["terminal_regular_total"] == 35
+          and _inv37["terminal_non_anim"] == 2 and _inv37["terminal_anim"] == 33
+          and _inv37["channel_regular"] == 3 and _inv37["channel_catch_all"] == 1
+          and _inv37["terminal_catch_all"] == 2,
+          str(_inv37))
+    _p37_old = _pl37.pool_counts(con37)
+    _p37_inv = _pl37.inventory_pools(con37)
+    _r337.DB = _db37
+    _r37_inv = _r337.current_inventory(con37)
+    check("12-25: plan/report 与 eligible_inventory 实际库存 100% 一致",
+          _p37_inv == _inv37 and _r37_inv == _inv37
+          and _p37_old[2] == 35 and _p37_old[3] == 3 and _p37_old[4] == 2,
+          "%s | %s | %s" % (_p37_old, _p37_inv, _r37_inv))
+    _orig_db37, _orig_argv37 = _dc37.DB, sys.argv
+    try:
+        _dc37.DB = _db37
+        sys.argv = ["daily_card.py", "--dry", "--date", "2026-12-25", "--min-score", "0"]
+        _buf37 = io.StringIO()
+        with contextlib.redirect_stdout(_buf37):
+            _dc37.main()
+        _out37 = _buf37.getvalue()
+    finally:
+        _dc37.DB, sys.argv = _orig_db37, _orig_argv37
+    _line37 = next((x for x in _out37.splitlines() if x.startswith("实际可出卡常规池：")), "")
+    check("12-25: daily_card 预览库存与 eligible_inventory 100% 一致",
+          ("非特效终端 2 / 特效终端 33 / 渠道 3｜通配候补 3") in _line37, _line37)
+
+    _cfg37 = _pl37.load_mode(active="fill")[1]
+    _plan37 = _pl37.build_plan("fill", _cfg37, 100, 0, 35, 3, 2, 40, 100, True, 3, pools=_inv37)
+    check("12-25: plan.py 第③行含新口径与满额天数缺口",
+          "实际可出卡常规池：非特效终端 2 / 特效终端 33 / 渠道 3｜通配候补 3" in _plan37[3]
+          and "按当前配额满额可出" in _plan37[3] and "连出 5 批缺非特效终端" in _plan37[3],
+          _plan37[3])
+
+    _rep37 = _r337.build(3)
+    _hist37_0 = next((x for x in _rep37.splitlines() if "历史累计产出" in x), "")
+    _cur37_0 = next((x for x in _rep37.splitlines() if "当前实际可出卡存量" in x), "")
+    check("12-25: report_3d 历史累计产出 0 且当前存量拆出非特效/特效/渠道/通配",
+          "**0**" in _hist37_0 and "非特效终端 **2**" in _cur37_0
+          and "特效终端 **33**" in _cur37_0 and "渠道 **3**" in _cur37_0
+          and "通配候补 **3**" in _cur37_0,
+          _hist37_0 + " || " + _cur37_0)
+
+    con37.execute("UPDATE candidates SET delivered_on='2026-12-25' WHERE id=101")
+    con37.commit()
+    _inv37b = _dc37.eligible_inventory(con37, min_score=0, card_date="2026-12-25")
+    check("12-25: 标记 delivered_on 后仅当前存量减少（非特效 2→1）",
+          _inv37b["terminal_non_anim"] == 1 and _inv37b["terminal_anim"] == 33,
+          str(_inv37b))
+    _rep37b = _r337.build(3)
+    _hist37_1 = next((x for x in _rep37b.splitlines() if "历史累计产出" in x), "")
+    check("12-25: 出卡标记 delivered_on 后历史累计产出不下降（0→1）",
+          "**1**" in _hist37_1, _hist37_1)
+
+    _sim37 = _dc37.simulate_delivery_days(
+        {"terminal_non_anim": 2, "terminal_anim": 33, "terminal_catch_all": 2,
+         "channel_regular": 52, "channel_catch_all": 0},
+        {"terminal": 6, "channel_cap": 4, "animatronics_cap": 3,
+         "catch_all_cap": 2, "cap": 10}, max_batches=5)
+    check("12-25: simulate_delivery_days 第 1 批满额、第 2 批起终端缺口",
+          _sim37["full_days"] == 1
+          and _sim37["batch_totals"][:2] == [10, 8]
+          and all(x["shortfall"] > 0 for x in _sim37["batches"][1:]),
+          str(_sim37))
+    check("12-25: simulate_delivery_days 5 批非特效缺口 = 11",
+          _sim37["non_anim_gap_5d"] == 11, str(_sim37))
+    con37.close()
+
     _sh33.rmtree(_td33, ignore_errors=True)
     return 1 if FAILED else 0
 

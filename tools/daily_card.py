@@ -637,6 +637,113 @@ def select_catch_all_terminal(con, min_score, card_date=None):
     return rows
 
 
+def eligible_inventory(con, min_score=3, card_date=None):
+    """只读库存口径（2026-12-25 统一）：daily_card 选卡同一套过滤 + 排序。
+
+    返回常规（非 catch_all）终端拆非特效/特效、常规渠道、以及 catch_all 候补：
+      terminal_regular_total = terminal_non_anim + terminal_anim
+      terminal_catch_all / channel_catch_all 为通配候补（未并入常规）
+    """
+    if con.row_factory is None:
+        con.row_factory = sqlite3.Row
+    # 当前可出卡存量：已标 delivered_on（已出卡）的均剔除，避免同日重跑口径把历史产出混回存量
+    term_pool = [r for r in select(con, min_score, card_date)
+                 if usable(r) and not (r["delivered_on"] or "").strip()]
+    ca_term = [r for r in select_catch_all_terminal(con, min_score, card_date)
+               if usable(r) and not (r["delivered_on"] or "").strip()]
+    chan_pool = [r for r in select_channel_main(con, card_date)
+                 if not (r["delivered_on"] or "").strip()]
+    term_anim = sum(1 for r in term_pool if is_animatronics(r))
+    term_non_anim = len(term_pool) - term_anim
+    chan_ca = sum(1 for r in chan_pool if (r["verify_status"] or "") == "catch_all")
+    return {
+        "terminal_regular_total": len(term_pool),
+        "terminal_non_anim": term_non_anim,
+        "terminal_anim": term_anim,
+        "terminal_catch_all": len(ca_term),
+        "channel_regular": len(chan_pool) - chan_ca,
+        "channel_catch_all": chan_ca,
+    }
+
+
+def simulate_delivery_days(pools, card_cfg, max_batches=5):
+    """按 mode.json card 配额做只读推演（不新增线索、不写库）。
+
+    - full_days：从第 1 批起连续达到 cap 的批次数
+    - non_anim_gap_5d：连续 max_batches 批满额还缺的常规非特效终端家数
+    """
+    pools = pools or {}
+    card_cfg = card_cfg or {}
+    nn = max(0, int(pools.get("terminal_non_anim", 0) or 0))
+    na = max(0, int(pools.get("terminal_anim", 0) or 0))
+    tca = max(0, int(pools.get("terminal_catch_all", 0) or 0))
+    cr = max(0, int(pools.get("channel_regular", 0) or 0))
+    cca = max(0, int(pools.get("channel_catch_all", 0) or 0))
+    cap = max(0, int(card_cfg.get("cap", 10) or 0))
+    chan_cap = max(0, int(card_cfg.get("channel_cap", 4) or 0))
+    anim_cap = max(0, int(card_cfg.get("animatronics_cap", card_cfg.get("terminal", 6)) or 0))
+    ca_cap = max(0, int(card_cfg.get("catch_all_cap", 1) or 0))
+    n_batches = max(0, int(max_batches or 0))
+
+    r_nn, r_na, r_tca, r_cr, r_cca = nn, na, tca, cr, cca
+    batches = []
+    full_days = 0
+    still_full = True
+    for b in range(1, n_batches + 1):
+        # catch_all 席位：终端优先，剩余才给渠道（与 daily_card 主流程一致）
+        ca_t = min(ca_cap, r_tca)
+        ca_c = min(max(0, ca_cap - ca_t), r_cca)
+        # 渠道：通配席位先占，再补常规渠道；硬上限 channel_cap
+        ch_take = min(chan_cap, ca_c + r_cr)
+        use_ca_c = min(ca_c, ch_take)
+        use_cr = ch_take - use_ca_c
+        # 终端：先吞 catch_all 席位，再吃特效（受 animatronics_cap）、最后常规非特效
+        term_need = max(0, cap - ch_take)
+        t_ca = min(ca_t, term_need)
+        t_anim = min(r_na, anim_cap, term_need - t_ca)
+        t_nn = min(r_nn, term_need - t_ca - t_anim)
+        term_take = t_ca + t_anim + t_nn
+        r_tca -= t_ca
+        r_na -= t_anim
+        r_nn -= t_nn
+        r_cca -= use_ca_c
+        r_cr -= use_cr
+        total = term_take + ch_take
+        shortfall = max(0, cap - total)
+        batches.append({
+            "batch": b, "terminal": term_take, "terminal_anim": t_anim,
+            "terminal_non_anim": t_nn, "terminal_catch_all": t_ca,
+            "channel": ch_take, "channel_catch_all": use_ca_c,
+            "total": total, "shortfall": shortfall,
+        })
+        if total >= cap and still_full:
+            full_days += 1
+        else:
+            still_full = False
+
+    # 连续 max_batches 批满额所需的常规非特效终端缺口（容量口径，不模拟顺序浪费）
+    b5 = n_batches
+    ch_reg_use = min(cr, b5 * chan_cap)
+    ch_need = max(0, b5 * chan_cap - ch_reg_use)
+    ch_ca_use = min(cca, b5 * ca_cap, ch_need)
+    ch_total = ch_reg_use + ch_ca_use
+    term_need_total = max(0, b5 * cap - ch_total)
+    ca_left = max(0, b5 * ca_cap - ch_ca_use)
+    tca_use = min(tca, ca_left)
+    anim_use = min(na, b5 * anim_cap)
+    non_anim_gap_5d = max(0, term_need_total - anim_use - nn - tca_use)
+
+    return {
+        "full_days": full_days,
+        "max_batches": n_batches,
+        "non_anim_gap_5d": non_anim_gap_5d,
+        "batches": batches,
+        "batch_totals": [x["total"] for x in batches],
+        "total_5d": sum(x["total"] for x in batches),
+        "cap": cap,
+    }
+
+
 def apply_ratio(term, chan, term_quota=6, chan_quota=4, cap=10):
     """终端为主、渠道硬封顶 chan_quota（默认 4），总数硬封顶 cap。
 
@@ -866,7 +973,11 @@ def main():
         term_pool, chan_pool, cfg_term, cfg_chan, cap)
 
     if a.dry:
+        _inv = eligible_inventory(con, a.min_score, card_date)
+        _inv_ca = _inv["terminal_catch_all"] + _inv["channel_catch_all"]
         print(f"=== 模拟提货（mode={mode_name}｜终端 {cfg_term} : 渠道 ≤{cfg_chan}，封顶 {cap}）===")
+        print(f"实际可出卡常规池：非特效终端 {_inv['terminal_non_anim']} / 特效终端 {_inv['terminal_anim']} "
+              f"/ 渠道 {_inv['channel_regular']}｜通配候补 {_inv_ca}")
         print(f"池子：终端 {len(term_pool)} 可用 / 真渠道 {len(chan_pool)} 可用")
         print(f"鬼屋/特效上限：{anim_cap} 席（实际入选 {sum(1 for r in main_rows if is_animatronics(r))} 家）")
         if ca_seats:

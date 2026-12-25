@@ -44,7 +44,11 @@ def get_quota():
 
 
 def pool_counts(con):
-    """和 verify_api.funnel_board 同口径的 5 个读数：(raw, verify_n, inv_t, inv_c, ca_term)。"""
+    """和 verify_api.funnel_board 同口径的 5 个读数：(raw, verify_n, inv_t, inv_c, ca_term)。
+
+    2026-12-25：inv_t / inv_c / ca_term 改由 daily_card.eligible_inventory 统一口径给出（只读）。
+    """
+    import daily_card as _dc
     raw = con.execute("""SELECT COUNT(*) FROM candidates
         WHERE COALESCE(f_what,'')='' AND status NOT IN ('rejected','parked_qdd')""").fetchone()[0]
     rows3 = con.execute("""SELECT bucket, location FROM candidates
@@ -61,27 +65,19 @@ def pool_counts(con):
         rows3 = [r for r in rows3 if not is_banned_location(r[1])]
     t3 = sum(1 for r in rows3 if r[0] == "terminal")
     h3 = sum(1 for r in rows3 if r[0] == "channel_parked")
-    inv = {r[0]: r[1] for r in con.execute("""SELECT bucket, COUNT(*) FROM candidates
-        WHERE status NOT IN ('rejected','parked_qdd')
-          AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>''
-          AND COALESCE(verified_email,'')<>''
-          AND verify_status IN ('valid','safe','role_account')
-          AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
-          AND COALESCE(bucket,'') IN ('terminal','channel_parked')
-        GROUP BY 1""")}
-    ca_term = con.execute("""SELECT COUNT(*) FROM candidates
-        WHERE status NOT IN ('rejected','parked_qdd')
-          AND COALESCE(f_what,'')<>'' AND COALESCE(f_hook,'')<>'' AND COALESCE(f_pain,'')<>''
-          AND COALESCE(verified_email,'')<>'' AND verify_status='catch_all'
-          AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
-          AND COALESCE(bucket,'')='terminal'
-          AND TRIM(COALESCE(location,''))<>''""").fetchone()[0]
-    return raw, t3 + h3, inv.get("terminal", 0), inv.get("channel_parked", 0), ca_term
+    inv = _dc.eligible_inventory(con, min_score=0)
+    return raw, t3 + h3, inv["terminal_regular_total"], inv["channel_regular"], inv["terminal_catch_all"]
+
+
+def inventory_pools(con):
+    """公开给 main / 回归测试：当前实际可出卡库存（与 daily_card --dry 同口径）。"""
+    import daily_card as _dc
+    return _dc.eligible_inventory(con, min_score=0)
 
 
 def build_plan(mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
-               daily, instant, ok, key_count):
-    """返回 6 行计划文本；纯函数，方便回归测试。"""
+               daily, instant, ok, key_count, pools=None, sim=None, inventory=None):
+    """返回 6 行计划文本；纯函数，方便回归测试。pools 可由 daily_card.eligible_inventory 传入。"""
     card = mode_cfg.get("card", {})
     harvest = mode_cfg.get("harvest", {})
     wm = mode_cfg.get("watermarks", {})
@@ -109,11 +105,29 @@ def build_plan(mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
     else:
         verify_act = f"daily_left={daily} < {min_loop} → 不追验（目标剩余 ≤{target_rem}）"
 
+    if pools is None:
+        pools = inventory or {
+            "terminal_non_anim": max(0, int(inv_t)),
+            "terminal_anim": 0,
+            "terminal_catch_all": max(0, int(ca_term)),
+            "channel_regular": max(0, int(inv_c)),
+            "channel_catch_all": 0,
+        }
+    if sim is None:
+        import daily_card as _dc
+        sim = _dc.simulate_delivery_days(pools, card, 5)
+    _nn = int(pools.get("terminal_non_anim", 0) or 0)
+    _na = int(pools.get("terminal_anim", 0) or 0)
+    _cr = int(pools.get("channel_regular", 0) or 0)
+    _ca = int(pools.get("terminal_catch_all", 0) or 0) + int(pools.get("channel_catch_all", 0) or 0)
+
     return [
         f"模式={mode_name}｜理论日容={key_count}×{DAILY_PER_KEY}={theoretical}",
         f"① 毛坯池 {raw} 家（目标 {raw_low}–{raw_high}）→ {harvest_act}",
         f"② 待验池 {verify_n} 家（目标 {low}–{high}，按理论日容×系数）→ {pool_act}",
-        f"③ 成品现货 {inv_t} 终端 / {inv_c} 渠道｜catch_all 终端候补 {ca_term}",
+        f"③ 实际可出卡常规池：非特效终端 {_nn} / 特效终端 {_na} / 渠道 {_cr}｜通配候补 {_ca}"
+        f"｜按当前配额满额可出 {int(sim.get('full_days', 0))} 天"
+        f"（连出 5 批缺非特效终端 {int(sim.get('non_anim_gap_5d', 0))} 家）",
         f"④ Reoon 实时：daily={daily} instant={instant} ok={ok}｜{verify_act}",
         f"⑤ 出卡：终端 {int(card.get('terminal', 6))} / 渠道≤{int(card.get('channel_cap', 4))} "
         f"/ 封顶 {int(card.get('cap', 10))} / catch_all≤{int(card.get('catch_all_cap', 1))}",
@@ -128,11 +142,12 @@ def main():
     con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     try:
         raw, verify_n, inv_t, inv_c, ca_term = pool_counts(con)
+        inv = inventory_pools(con)
     finally:
         con.close()
     daily, instant, ok, key_count = get_quota()
     for line in build_plan(name, cfg, raw, verify_n, inv_t, inv_c, ca_term,
-                           daily, instant, ok, key_count):
+                           daily, instant, ok, key_count, pools=inv):
         print(line)
 
 

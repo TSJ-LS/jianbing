@@ -39,6 +39,12 @@ def pct(a, b):
     return f"{a}/{b} = {a / b * 100:.0f}%" if b else f"{a}/0 = —"
 
 
+def current_inventory(con, min_score=0):
+    """当前实际可出卡存量（统一走 daily_card.eligible_inventory，只读）。"""
+    import daily_card as _dc
+    return _dc.eligible_inventory(con, min_score=min_score)
+
+
 def build(days=3):
     since = (date.today() - timedelta(days=days - 1)).isoformat()
     con = sqlite3.connect(DB, timeout=30)
@@ -231,12 +237,15 @@ def build(days=3):
     A("")
     terminal_new = q1(con, "SELECT COUNT(*) FROM candidates WHERE found_on>=? AND bucket='terminal'", (since,))
     hard_new = q1(con, "SELECT COUNT(*) FROM candidates WHERE found_on>=? AND bucket='hard_reject'", (since,))
-    ready = q1(con, """SELECT COUNT(*) FROM candidates
-        WHERE verify_status IN ('safe','valid','role_account')
-          AND COALESCE(f_what,'')<>'' AND COALESCE(sent_on,'')=''
-          AND status NOT IN ('rejected','parked_qdd')""")
+    history_carded = q1(con, "SELECT COUNT(*) FROM candidates WHERE COALESCE(delivered_on,'')<>''")
+    history_sent = q1(con, "SELECT COUNT(*) FROM candidates WHERE COALESCE(sent_on,'')<>''")
     queue_open = q1(con, """SELECT COUNT(*) FROM form_queue
         WHERE status IN ('pending','we_email','verify')""")
+    _inv = None
+    try:
+        _inv = current_inventory(con)
+    except Exception as e:
+        A("_当前库存口径生成失败（%s）：%s_" % (type(e).__name__, str(e)[:80]))
 
     if new:
         A(f"- 终端占比 {terminal_new/new*100:.0f}%，硬剔占比 {hard_new/new*100:.0f}%")
@@ -244,7 +253,12 @@ def build(days=3):
             A(f"- 抓邮箱成功率 {has_mail/new*100:.0f}%，验活转化 {verified/has_mail*100:.0f}%")
         if verified:
             A(f"- 验活后能出卡 {carded/verified*100:.0f}%（缺口多在背调与发送两头）")
-    A("- 可直发存量（未发送）：" + str(ready))
+    A(f"- 历史累计产出（delivered_on 非空）：**{history_carded}**｜历史累计已发送：**{history_sent}**")
+    if _inv is not None:
+        _ca = _inv["terminal_catch_all"] + _inv["channel_catch_all"]
+        A(f"- 当前实际可出卡存量：非特效终端 **{_inv['terminal_non_anim']}** / 特效终端 **{_inv['terminal_anim']}**"
+          f" / 渠道 **{_inv['channel_regular']}**｜通配候补 **{_ca}**"
+          f"（终端 {_inv['terminal_catch_all']} / 渠道 {_inv['channel_catch_all']}）")
     A("- 内部队列待处理：" + str(queue_open))
     A("")
     A("### 优化建议（自动生成，需人工判断）")
