@@ -187,12 +187,11 @@ def _extract_fresh_body(text):
         if s.startswith(">"):
             break
         if re.search(r"please\s+(?:type\s+your\s+)?reply\s+above\s+this\s+line", low):
-            # 工单系统常把 reply-above 分隔线放在正文最前：此前无实质正文时只丢弃该行、继续保留后文；
-            # 只有分隔线之前已有实质正文（去掉空白 >=15 字）才视为历史引用边界并截断。
-            prior = re.sub(r"\s+", "", "\n".join(out))
-            if len(prior) < 15:
-                continue
-            break
+            # 工单系统常把 reply-above 分隔线放在正文最前：此前没有任何非空正文时只丢弃该行、继续保留后文；
+            # 只要分隔线之前已有非空正文（哪怕 "Yes"/"OK" 这类短回复），就视为历史引用边界并截断。
+            if any(line.strip() for line in out):
+                break
+            continue
         if (re.match(r"^-{2,}\s*original\s+message\s*-{2,}$", low)
                 or re.match(r"^on\s+.+\bwrote\s*:\s*$", low)
                 or re.match(r"^(?:powered\s+by|sent\s+with|delivered\s+by)\s+"
@@ -684,14 +683,12 @@ def _classify_intent(event_type, subject, fresh_body, from_email, llm_fn=None,
     if et == "bounced":
         return {"intent_label": "system_bounce", "action_required": "none",
                 "ai_summary": "", "revisit_after": ""}
-    # 规则层前置：主题+最新正文已明确是邮箱迁移/停用通知，先于 OOO/auto_ack/replied 判 contact_invalid
+    # 规则层前置：主题+最新正文已明确是邮箱迁移/停用通知，或 event_type 已是 mailbox_moved，
+    # 先于 OOO/auto_ack/replied 判 contact_invalid（合并分支避免 mailbox_moved 子分支不可达）。
     topic_text = (subject or "") + "\n" + str(fresh_body or "")
-    if _MOVED_RE.search(topic_text):
+    if et == "mailbox_moved" or _MOVED_RE.search(topic_text):
         return {"intent_label": "contact_invalid", "action_required": "normal",
                 "ai_summary": "正文含邮箱迁移/停用通知，建议核实新联系方式", "revisit_after": ""}
-    if et == "mailbox_moved":
-        return {"intent_label": "contact_invalid", "action_required": "normal",
-                "ai_summary": "", "revisit_after": ""}
     if et == "ooo":
         return {"intent_label": "system_ooo", "action_required": "none",
                 "ai_summary": "", "revisit_after": ""}
@@ -775,7 +772,7 @@ def _classify(con, msg, full_raw, from_email, subject):
         for addr, meth in _dsn_recipients(full_raw):
             cid, did, ameth = _match_by_addr(con, addr)
             if cid is not None:
-                return "bounced", cid, did, ("%s+%s" % (meth, ameth) if ameth else meth), None
+                return "bounced", cid, did, ("%s+%s" % (meth, ameth) if ameth else meth), None, False
         return None
 
     body_text = _body_text(full_raw) if full_raw else ""
@@ -822,22 +819,22 @@ def _classify(con, msg, full_raw, from_email, subject):
             matched = (d["candidate_id"], d["id"], "domain_subject", True)
     if matched is None:
         return None
-    cid, did, method, _sender_changed = matched
+    cid, did, method, sender_changed = matched
 
     # 只对「主题 + 最新新写正文」做工单回执/迁移判定，历史引用与平台页脚已截断
     topic_text = (subject or "") + "\n" + fresh_body
     if _MOVED_RE.search(topic_text):
-        return "mailbox_moved", cid, did, method, parent_reply_id
+        return "mailbox_moved", cid, did, method, parent_reply_id, bool(sender_changed)
     if _AUTO_ACK_RE.search(topic_text):
-        return "auto_ack", cid, did, method, parent_reply_id
+        return "auto_ack", cid, did, method, parent_reply_id, bool(sender_changed)
 
     is_ooo = bool((auto_sub and auto_sub != "no") or msg.get("X-Autoreply") or msg.get("X-Autoresponder")
                   or precedence in ("bulk", "auto_reply") or _OOO_SUBJECT_RE.search(subject or ""))
     if is_ooo:
-        return "ooo", cid, did, method, parent_reply_id
+        return "ooo", cid, did, method, parent_reply_id, bool(sender_changed)
     # 发件人不同（in_reply_to_other_sender / domain_subject）不再机械判 referral；
     # event_type 统一为 replied，内部转介由 DeepSeek 依据正文意图 label=referral 判定。
-    return "replied", cid, did, method, parent_reply_id
+    return "replied", cid, did, method, parent_reply_id, bool(sender_changed)
 
 
 def _company_of(con, cid):
@@ -877,9 +874,15 @@ def _process_message(con, folder, uidvalidity, uid, M, llm_fn=None, only_candida
             cls = _classify(con, msg, full_raw, from_email, subject)
     if cls is None:
         return None, None
-    event_type, cid, did, method, parent_reply_id = cls
+    event_type, cid, did, method, parent_reply_id, sender_changed = cls
     if only_candidate_id is not None and cid != int(only_candidate_id):
         return None, None
+    # 幂等：命中候选后立即按 message_id 去重，避免历史回溯/重扫重复拉正文和调 LLM
+    if (mid or "").strip():
+        dup = _dict_rows(con, "SELECT id FROM reply_events WHERE COALESCE(message_id,'')<>'' "
+                              "AND LOWER(message_id)=LOWER(?) LIMIT 1", (mid.strip(),))
+        if dup:
+            return None, {"deduped": True, "event_type": event_type}
     if full_raw is None:
         full_raw = _fetch_full(M, uid)          # 只对命中候选的邮件拉正文（BODY.PEEK[]）
     body_text = _body_text(full_raw)
@@ -887,15 +890,14 @@ def _process_message(con, folder, uidvalidity, uid, M, llm_fn=None, only_candida
         # 首次 _classify 时未取正文；拿到正文后再分类一次，让 mailbox_moved / auto_ack 覆盖 ooo/replied/referral
         cls2 = _classify(con, msg, full_raw, from_email, subject)
         if cls2 is not None:
-            event_type, cid, did, method, parent_reply_id = cls2
+            event_type, cid, did, method, parent_reply_id, sender_changed = cls2
             if only_candidate_id is not None and cid != int(only_candidate_id):
                 return None, None
     fresh_body = _extract_fresh_body(body_text)
     ticket_id = (_extract_ticket_id(subject, fresh_body)
                  or _extract_ticket_id(subject, body_text))
-    sender_changed = ("other_sender" in (method or "") or (method or "") == "domain_subject")
     intent = _classify_intent(event_type, subject, fresh_body, from_email, llm_fn=llm_fn,
-                              sender_changed=sender_changed)
+                              sender_changed=bool(sender_changed))
     snippet_src = fresh_body if fresh_body.strip() else body_text
     snippet = _snippet(snippet_src)
     if event_type == "mailbox_moved":
@@ -906,13 +908,6 @@ def _process_message(con, folder, uidvalidity, uid, M, llm_fn=None, only_candida
             snippet = (prefix + _snippet(snippet_src, limit=room))[:SNIPPET_LEN]
     _, received_dt = _parse_mail_date_local(_hdr(msg, "Date"))
     received_at = received_dt or date.today().isoformat()
-
-    # 幂等：同 message_id 已在库（如 UIDVALIDITY 变更重扫）→ 不重复入库
-    if (mid or "").strip():
-        dup = _dict_rows(con, "SELECT id FROM reply_events WHERE COALESCE(message_id,'')<>'' "
-                              "AND LOWER(message_id)=LOWER(?) LIMIT 1", (mid.strip(),))
-        if dup:
-            return None, {"deduped": True, "event_type": event_type}
 
     # 同线程已有未忽略 auto_ack → human 回复挂 parent_reply_id 并在同事务忽略旧回执
     prior_ack_id = None

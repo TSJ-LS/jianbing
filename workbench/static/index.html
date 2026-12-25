@@ -3266,9 +3266,8 @@ select.input { padding-right: 6px; }
     system_ooo: { label: 'OOO 自动回复', cls: 'muted' }, system_bounce: { label: '退信', cls: 'muted' },
     unclassified: { label: '待核实（未分类）', cls: 'muted' }
   };
-  const REPLY_INTENT_KEYS = ['meeting', 'positive', 'question', 'referral', 'negotiation', 'catalog_only',
-    'soft_decline', 'hard_decline', 'contact_invalid', 'risk_unsub', 'risk_alert',
-    'system_auto_ack', 'system_ooo', 'system_bounce'];
+  // 与后端 tools/reply_sync.py 的 INTENT_LABELS 保持同步（后端新增意图时需同步更新 REPLY_INTENT_META）
+  const REPLY_INTENT_KEYS = Object.keys(REPLY_INTENT_META).filter(k => k !== 'unclassified');
   const REPLY_ACTION_META = {
     urgent: { label: '必回', cls: 'hot' }, normal: { label: '跟进', cls: 'warn' },
     none: { label: '免回', cls: 'muted' }
@@ -3653,16 +3652,21 @@ select.input { padding-right: 6px; }
     const oldText = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
     try {
-      const res = await api('/api/feedback/customers/' + encodeURIComponent(cid) + '/sync-history',
-        { method: 'POST', body: { days: 60 } });
+      let res;
+      try {
+        res = await api('/api/feedback/customers/' + encodeURIComponent(cid) + '/sync-history',
+          { method: 'POST', body: { days: 60 } });
+      } catch (e) {
+        showErrorModal('同步历史邮件失败', e);
+        return;
+      }
       if (String(state.feedback.openId) !== String(cid)) return;
       const wc = (res.warnings || []).length;
       toast('历史邮件同步完成：企邮手动回复 +' + num(res.manual_added || 0) +
         ' 条 · 客户来信 +' + num(res.reply_added || 0) + ' 条' + (wc ? ' · 告警 ' + wc + ' 条' : ''));
       try { await loadReplies(); } catch (e1) { /* 顶部回信列表刷新失败不阻断对话 */ }
-      await fbOpenChat(cid);
-    } catch (e) {
-      showErrorModal('同步历史邮件失败', e);
+      try { await fbOpenChat(cid); } catch (e) { showErrorModal('同步完成，但刷新对话失败', e); }
+    } finally {
       if (btn) { btn.disabled = false; btn.textContent = oldText; }
     }
   }

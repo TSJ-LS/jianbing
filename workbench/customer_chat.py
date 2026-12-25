@@ -374,8 +374,9 @@ def _manual_known_maps(con, candidate_id=None):
                 known_mids.add(k)
 
     latest_draft = {}
-    for r in con.execute("SELECT candidate_id, MAX(id) AS id FROM outreach_drafts GROUP BY candidate_id"):
-        latest_draft[int(r[0])] = r[1]
+    if "outreach_drafts" in tables:
+        for r in con.execute("SELECT candidate_id, MAX(id) AS id FROM outreach_drafts GROUP BY candidate_id"):
+            latest_draft[int(r[0])] = r[1]
     return email_to_cid, msg_to_cid, known_mids, latest_draft, target_domain, companies
 
 
@@ -479,11 +480,12 @@ def sync_manual_sent(con, env, days=30, candidate_id=None, activity_path=None):
             body = reply_sync._body_text(raw_full)[:MAX_BODY]
             to_first = [a for _, a in getaddresses([hdr_to]) if _valid_email(a)]
             cc_first = [a for _, a in getaddresses([hdr_cc]) if _valid_email(a)]
-            recipient = (to_first or cc_first or [""])[0].strip().lower()
+            matched_addr = next((a for a in to_first + cc_first if email_to_cid.get(a) == cid), "")
+            recipient = (matched_addr or (to_first or cc_first or [""])[0]).strip().lower()
             if not recipient:
                 summary["unmatched"] += 1
                 continue
-            sent_day, sent_dt = reply_sync._parse_mail_date_local(reply_sync._hdr(msg, "Date"))
+            _, sent_dt = reply_sync._parse_mail_date_local(reply_sync._hdr(msg, "Date"))
             sent_at = sent_dt or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             subject = reply_sync._hdr(msg, "Subject")[:MAX_SUBJECT]
             in_reply_to = _mid_with_angles(reply_sync._hdr(msg, "In-Reply-To"))

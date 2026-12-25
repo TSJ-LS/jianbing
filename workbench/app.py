@@ -2012,9 +2012,15 @@ def _reply_reclassify_rows(rows, con, env, fetch_bodies=None):
     warnings = []
     bodies, sources = {}, {}
     cached = {}
-    if _reply_body_cache_exists(con):
-        cached = {int(r["reply_event_id"]): (r["body_text"] or "")
-                  for r in con.execute("SELECT reply_event_id, body_text FROM reply_event_bodies")}
+    cache_exists = _reply_body_cache_exists(con)
+    if cache_exists:
+        ids = [int(r["id"]) for r in rows]
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            cached = {int(r["reply_event_id"]): (r["body_text"] or "")
+                      for r in con.execute(
+                          "SELECT reply_event_id, body_text FROM reply_event_bodies "
+                          "WHERE reply_event_id IN (%s)" % placeholders, tuple(ids))}
     missing = []
     for r in rows:
         rid = int(r["id"])
@@ -2042,7 +2048,7 @@ def _reply_reclassify_rows(rows, con, env, fetch_bodies=None):
                 continue
             bodies[rid] = text
             sources[rid] = "imap"
-            if _reply_body_cache_exists(con):
+            if cache_exists:
                 con.execute(
                     "INSERT INTO reply_event_bodies (reply_event_id, body_text, fetched_at) "
                     "VALUES (?,?,?) ON CONFLICT(reply_event_id) DO UPDATE SET "
@@ -2127,9 +2133,23 @@ def api_replies_reclassify(payload: dict = Body(default={})):
     if reply_id is None:
         if scope not in ("empty", "all"):
             raise HTTPException(400, detail="需提供 reply_id，或 scope=empty / all")
+    if not _REPLY_SYNC_MUTEX.acquire(blocking=False):
+        raise HTTPException(409, detail="已有同步在运行，请稍后重试")
+    try:
+        try:
+            with file_lock(OUT_DIR / ".reply_sync_cron.lock", timeout=1.0):
+                return _api_replies_reclassify_body(payload, reply_id, scope)
+        except TimeoutError:
+            raise HTTPException(409, detail="已有回信同步在运行（外部 cron 或另一工作进程），请稍后重试")
+    finally:
+        _REPLY_SYNC_MUTEX.release()
+
+
+def _api_replies_reclassify_body(payload, reply_id, scope):
     con = get_conn(DB)
     try:
         _ensure_reply_sync(con)
+        _ensure_customer_chat(con)
         base_sql = ("SELECT r.*, COALESCE(NULLIF(c.company,''), c.name, '') AS company "
                     "FROM reply_events r LEFT JOIN candidates c ON c.id = r.candidate_id ")
         if reply_id is not None:
@@ -2847,8 +2867,11 @@ def _ensure_customer_chat(con):
     res = migrate_customer_chat(con, db_path=DB, backup_dir=BACKUP_DIR)
     try:
         customer_chat.ensure_outbound_source_schema(con, backup_dir=BACKUP_DIR)
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        print("[workbench] ensure_outbound_source_schema failed: %s: %s" % (type(e).__name__, e),
+              file=sys.stderr)
+        if isinstance(res, dict):
+            res["source_schema_warning"] = "%s: %s" % (type(e).__name__, str(e)[:200])
     return res
 
 
@@ -2899,6 +2922,7 @@ def _api_feedback_sync_history_body(candidate_id: int, days: int):
                 sent_rc = outreach_push.sync_sent(con, env, days=days)
         except Exception as e:  # noqa: BLE001
             warnings.append("sync_sent 失败：%s" % str(e)[:120])
+        sent_output = out_buf.getvalue()
         manual = customer_chat.sync_manual_sent(
             con, env, days=days, candidate_id=candidate_id, activity_path=ACTIVITY_FILE)
         manual = manual if isinstance(manual, dict) else {}
@@ -2918,7 +2942,7 @@ def _api_feedback_sync_history_body(candidate_id: int, days: int):
             old_val="", new_val="近 %d 天：企邮手动回复 +%d · 客户来信 +%d" % (days, manual_new, reply_new),
             path=ACTIVITY_FILE)
         return {"ok": True, "candidate_id": candidate_id, "company": company, "days": days,
-                "sent_sync": {"rc": sent_rc}, "manual_added": manual_new, "reply_added": reply_new,
+                "sent_sync": {"rc": sent_rc, "output": sent_output}, "manual_added": manual_new, "reply_added": reply_new,
                 "manual_sent": manual, "replies": hist, "warnings": warnings,
                 "activity": rec, "schedule_note": SCHEDULE_NOTE}
     finally:

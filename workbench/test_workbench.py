@@ -2702,10 +2702,11 @@ def test_reply_v21_intent_precision():
     check("M33 顶部 reply-above 分隔线不截空正文（Wheelspinmodels Freshdesk 结构）",
           fresh.startswith("Hi Suzhi,") and "happy with our current servo range and suppliers" in fresh
           and "Please reply above this line" not in fresh, repr(fresh[:100]))
-    check("M33 分隔线前已有实质正文仍截断；仅 <15 字则删除分隔行保留后文",
+    check("M33 分隔线前已有任何非空正文即截断（含 Hi/Yes/OK 短回复）；顶部无正文才保留后文",
           rs._extract_fresh_body("Hi, we need 50 pcs and lead time.\n"
                                  "-- Please reply above this line --\nold") == "Hi, we need 50 pcs and lead time."
-          and "Body here" in rs._extract_fresh_body("Hi\n-- Please reply above this line --\nBody here"))
+          and rs._extract_fresh_body("Hi\n-- Please reply above this line --\nBody here") == "Hi"
+          and rs._extract_fresh_body("Yes\n-- Please reply above this line --\nFrom: Auto\nThank you") == "Yes")
 
     calls = []
     def llm_boom(s, u):
@@ -3173,7 +3174,7 @@ def test_manual_sent_sync_and_history():
                   and ob["candidate_id"] == cid and ob["message_id"] == manual_mid
                   and ob["source"] == "imap_sent" and ev7["candidate_id"] == cid
                   and ev7["match_method"] == "in_reply_to_chat_reply" and ev7["intent_label"] == "positive"
-                  and cur_row["last_uid"] == 999,
+                  and cur_row["last_uid"] == 999 and "output" in (d1.get("sent_sync") or {}),
                   str({k: d1.get(k) for k in ("manual_added", "reply_added", "days")}))
             check("M34 端点重复点击幂等：第二次 manual_added=0 / reply_added=0，DB 各 1 行无重复",
                   r2.status_code == 200 and d2.get("manual_added") == 0 and d2.get("reply_added") == 0
@@ -8705,6 +8706,201 @@ def test_launcher_m4():
           ("尾号" in joined) or ("未配置 DEEPSEEK_API_KEY" in joined), joined[-140:])
 
 
+def test_review_fixes_m36():
+    print("\n[M36] 代码审查修复回归：短回复分隔线/Cc 收件人/ticket_id 发件人标记/重判锁/去重前置/展示清理")
+
+    # 1) P1-3 短回复不被分隔线后历史引用污染；P2-5 mailbox_moved 分支可达
+    check("M36 P1-3 reply-above 分隔线上方 Yes/OK 短回复不被下方历史引用污染",
+          rs._extract_fresh_body("Yes\n-- Please reply above this line --\nFrom: Auto\nThank you") == "Yes"
+          and rs._extract_fresh_body("Hi\n-- Please reply above this line --\nBody here") == "Hi"
+          and rs._extract_fresh_body("-- Please reply above this line --\nHi\n-- Please reply above this line --\nold") == "Hi",
+          repr(rs._extract_fresh_body("Yes\n-- Please reply above this line --\nFrom: Auto\nThank you")))
+    llm_calls = []
+    r_moved = rs._classify_intent("mailbox_moved", "Re: x", "plain body", "a@b.test",
+                                  llm_fn=lambda *a, **k: llm_calls.append(1))
+    check("M36 P2-5 mailbox_moved 明确事件类型合并分支可达（contact_invalid/迁移摘要）",
+          r_moved.get("intent_label") == "contact_invalid" and "邮箱迁移" in (r_moved.get("ai_summary") or "")
+          and not llm_calls, str(r_moved))
+
+    # 2) P1-1 Cc 命中时 recipient 存实际命中地址；P2-1 缺 outreach_drafts 表不抛错
+    with tempfile.TemporaryDirectory(prefix="wb_m36_cc_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            crow = con.execute("SELECT id FROM candidates ORDER BY id LIMIT 1").fetchone()
+            cid = int(crow[0])
+            known = "buyer-cc-m36@fixm36.test"
+            other = "other-m36@unrelated.test"
+            cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+            sets = ["verified_email=?", "emails=?", "root_domain=?", "domain=?", "company=?", "name=?"]
+            args = [known, "", "fixm36.test", "fixm36.test", "M36Fix", "M36Fix"]
+            for col in ("hunter_email", "hunter_email2"):
+                if col in cols:
+                    sets.append(col + "=?")
+                    args.append("")
+            args.append(cid)
+            con.execute("UPDATE candidates SET " + ", ".join(sets) + " WHERE id=?", args)
+            con.execute("DELETE FROM customer_outbound_emails WHERE candidate_id=?", (cid,))
+            con.commit()
+            mid = "<m36-cc-recipient@robotreal.cn>"
+            raw_msg = _mail([
+                "From: Suzhi Ou <suzhi@robotreal.cn>",
+                "To: Other Person <" + other + ">",
+                "Cc: Buyer <" + known + ">",
+                "Subject: Re: Quote",
+                "Date: Wed, 23 Dec 2026 09:30:00 +0800",
+                "Message-ID: " + mid,
+            ], "Cc recipient fixture body")
+            fake = FakeReplyIMAP({"Sent": {"flags": "", "uidvalidity": "3",
+                                           "msgs": [{"uid": 1, "raw": raw_msg}]}})
+            with patch.object(outreach_push, "imap_connect", lambda env: fake):
+                s_cc = wbchat.sync_manual_sent(con, {"MAIL_USER": "suzhi@robotreal.cn"}, days=30,
+                                                candidate_id=cid, activity_path=Path(tmp) / "_activity.jsonl")
+            row_cc = _row1(con, "SELECT * FROM customer_outbound_emails WHERE message_id=?", (mid,))
+            check("M36 P1-1 手动回复经 Cc 命中候选：recipient_email 存实际命中邮箱而非首个 To",
+                  s_cc.get("ok") is True and s_cc.get("new") == 1 and bool(row_cc)
+                  and row_cc["recipient_email"] == known and row_cc["source"] == "imap_sent"
+                  and row_cc["candidate_id"] == cid,
+                  str({k: row_cc.get(k) for k in ("recipient_email", "source")} if row_cc else s_cc))
+            con.execute("DROP TABLE outreach_drafts")
+            con.commit()
+            maps = wbchat._manual_known_maps(con)
+            check("M36 P2-1 _manual_known_maps 缺 outreach_drafts 表时优雅跳过（latest_draft={}）",
+                  len(maps) == 6 and maps[3] == {}, str(maps[3]))
+        finally:
+            con.close()
+
+    # 3) P1-2 reclassify 持互斥锁（忙碌 409）+ P2-9 首次重判自建 reply_event_bodies 缓存表
+    with tempfile.TemporaryDirectory(prefix="wb_m36_api_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            con = sqlite3.connect(str(dst))
+            con.row_factory = sqlite3.Row
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            con.execute("DROP TABLE IF EXISTS reply_event_bodies")
+            con.commit()
+            erow = con.execute("SELECT id FROM reply_events ORDER BY id DESC LIMIT 1").fetchone()
+            con.close()
+            rid = int(erow[0]) if erow else None
+            with TestClient(wbapp.app) as client:
+                got = wbapp._REPLY_SYNC_MUTEX.acquire(blocking=False)
+                try:
+                    r_lock = client.post("/api/replies/reclassify", json={"scope": "all"})
+                finally:
+                    if got:
+                        wbapp._REPLY_SYNC_MUTEX.release()
+                r_ok = None
+                if rid is not None:
+                    with patch.object(wbapp, "_chat_load_env", lambda: None), \
+                            patch.object(llm_client, "chat_json", lambda *a, **k: {
+                                "intent_label": "unclassified", "action_required": "normal",
+                                "ai_summary": "", "revisit_days": 0}):
+                        r_ok = client.post("/api/replies/reclassify", json={"reply_id": rid})
+            con = sqlite3.connect(str(dst))
+            has_body_tbl = bool(con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_event_bodies'").fetchone())
+            con.close()
+            check("M36 P1-2/P2-9 reclassify 持 _REPLY_SYNC_MUTEX（忙碌 409）且首次重判自动建 reply_event_bodies",
+                  got is True and r_lock.status_code == 409 and "已有同步" in (r_lock.json().get("detail") or "")
+                  and rid is not None and r_ok is not None and r_ok.status_code == 200 and has_body_tbl,
+                  "lock=%s ok=%s tbl=%s" % (r_lock.status_code, r_ok is not None and r_ok.status_code, has_body_tbl))
+
+    # 4) P2-8 ensure_outbound_source_schema 失败不再静默吞
+    with tempfile.TemporaryDirectory(prefix="wb_m36_schema_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            with patch.object(wbchat, "ensure_outbound_source_schema", side_effect=RuntimeError("m36-schema-boom")):
+                res_schema = wbapp._ensure_customer_chat(con)
+            check("M36 P2-8 source 列迁移异常记录 warning 不静默 pass",
+                  isinstance(res_schema, dict) and "m36-schema-boom" in str(res_schema.get("source_schema_warning") or ""),
+                  str(res_schema)[:160])
+        finally:
+            con.close()
+
+    # 5) P2-6 _classify 返回 sender_changed：ticket_id 异发件人也能触发 sender_note
+    with tempfile.TemporaryDirectory(prefix="wb_m36_ticket_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            drow = con.execute("SELECT id, candidate_id FROM outreach_drafts LIMIT 1").fetchone()
+            if drow:
+                did, cid = int(drow[0]), int(drow[1])
+                con.execute("UPDATE outreach_drafts SET recipient_email='buyer-ticket-m36@fixm36.test' WHERE id=?", (did,))
+                con.execute("DELETE FROM reply_events WHERE ticket_id='777777'")
+                con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, from_email, "
+                    "subject, snippet, received_at, candidate_id, draft_id, match_method, confirmed, ignored, "
+                    "intent_label, action_required, ai_summary, ticket_id, created_at) "
+                    "VALUES ('INBOX','1','8','auto_ack','<ticket-seed-m36@x>','buyer-ticket-m36@fixm36.test',"
+                    "'[Ticket #777777]','seed',?,?,?,'ticket_id',1,0,'positive','urgent','', '777777', ?)",
+                    (date.today().isoformat(), cid, did, date.today().isoformat() + " 09:00:00"))
+                con.commit()
+                raw_t = _mail([
+                    "From: Boss <boss-m36@icloud.test>", "To: suzhi@robotreal.cn",
+                    "Subject: Re: [Ticket #777777] Quote",
+                    "Date: Wed, 23 Dec 2026 09:30:00 +0800",
+                    "Message-ID: <ticket-m36@icloud.test>",
+                ], "Please quote 20 pcs")
+                msg_t = rs._email.message_from_bytes(raw_t)
+                cls_t = rs._classify(con, msg_t, raw_t, "boss-m36@icloud.test", "Re: [Ticket #777777] Quote")
+                check("M36 P2-6 _classify 返回 sender_changed：ticket_id 异发件人不丢标记",
+                      cls_t is not None and len(cls_t) == 6 and cls_t[3] == "ticket_id" and cls_t[5] is True,
+                      str(cls_t))
+        finally:
+            con.close()
+
+    # 6) P2-10 重复 message_id 在拉全文/LLM 之前去重
+    with tempfile.TemporaryDirectory(prefix="wb_m36_dedup_", ignore_cleanup_errors=True) as tmp:
+        dst = copy_db(tmp)
+        con = wdb.get_conn(dst)
+        try:
+            wdb.migrate_reply_sync(con, db_path=dst, backup_dir=Path(tmp) / "b")
+            drow = con.execute(
+                "SELECT d.id, d.candidate_id, d.recipient_email, d.sent_message_id FROM outreach_drafts d "
+                "WHERE COALESCE(d.sent_message_id,'')<>'' LIMIT 1").fetchone()
+            if drow:
+                did, cid, recipient, sent_mid = int(drow[0]), int(drow[1]), drow[2], drow[3]
+                dup_mid = "<dup-early-dedup-m36@tronbots.test>"
+                con.execute("DELETE FROM reply_events WHERE message_id=?", (dup_mid,))
+                con.execute(
+                    "INSERT INTO reply_events (folder, uidvalidity, uid, event_type, message_id, from_email, "
+                    "received_at, candidate_id, draft_id, created_at) VALUES ('INBOX','1','9','replied',?,?,?,?,?,?)",
+                    (dup_mid, recipient, date.today().isoformat(), cid, did, date.today().isoformat() + " 09:00:00"))
+                con.commit()
+                fake = FakeReplyIMAP({"INBOX": {"flags": "", "uidvalidity": "1", "msgs": [{"uid": 9, "raw": _mail([
+                    "From: " + recipient, "To: suzhi@robotreal.cn", "Subject: Re: Early dedup",
+                    "Date: Wed, 23 Dec 2026 09:30:00 +0800", "Message-ID: " + dup_mid,
+                    "In-Reply-To: " + sent_mid,
+                ], "duplicate body")}]}})
+                called = []
+
+                def llm_should_not(*a, **k):
+                    called.append(1)
+                    raise AssertionError("LLM called for duplicate")
+
+                fake.select('"INBOX"', readonly=True)
+                new_id, info = rs._process_message(con, "INBOX", "1", 9, fake, llm_fn=llm_should_not)
+                full_fetched = any(c[0] == "uid" and c[1] == "fetch" and "BODY.PEEK[]" in str(c[2])
+                                   for c in fake.calls)
+                check("M36 P2-10 历史回溯重复来信在拉全文/LLM 前按 message_id 去重",
+                      new_id is None and bool(info) and info.get("deduped") is True
+                      and not called and not full_fetched,
+                      "info=%s llm=%s full=%s" % (info, len(called), full_fetched))
+        finally:
+            con.close()
+
+    # 7) P2-11/P2-12 前端意图下拉派生 + 同步按钮 finally 恢复与刷新错误区分
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("M36 P2-11/12 前端意图 key 从 REPLY_INTENT_META 派生 + 历史同步 finally/刷新错误区分",
+          "Object.keys(REPLY_INTENT_META)" in html
+          and "showErrorModal('同步完成，但刷新对话失败', e)" in html
+          and "showErrorModal('同步历史邮件失败', e)" in html
+          and "if (btn) { btn.disabled = false; btn.textContent = oldText; }" in html)
+
+
+
 def main():
     print("=== 工作台 M0 + M1 回归测试（临时库） ===")
     for fn in (test_file_lock, test_wal_concurrency, test_backup_db, test_feedback_migration,
@@ -8724,6 +8920,7 @@ def main():
                test_reply_v21_intent_precision,
                test_manual_sent_sync_and_history,
                test_chat_quote_fold_and_clean,
+               test_review_fixes_m36,
                test_reply_api_and_confirm, test_reply_frontend_guards,
                test_reply_auto_scheduler, test_review_fixes_round2,
                test_touch2_migration, test_touch2_biz_days_and_eligibility, test_touch2_locks,
