@@ -2252,6 +2252,120 @@ def main():
     check("12-24: usage_log 显式写本地 day/ts（不依赖 SQLite UTC 默认值）",
           _ok34, f"row={_row34} expected={_date34.today().isoformat()}")
 
+    # ── [35] 2026-12-25 Phase 4.3：enrich_candidates 首页不可达熔断 + 域名级并发 + 主线程逐行落盘 ──
+    print()
+    print("[35] 12-25 enrich_candidates 首页不可达熔断 / HTTP403 继续 / 域名并发落盘")
+    import tempfile, sqlite3, threading, time as _t35, urllib.error as _ue35
+    import enrich_candidates as _ec35
+    with tempfile.TemporaryDirectory(prefix="t_", ignore_cleanup_errors=True) as _td35:
+        _old_fetch35 = _ec35.fetch
+        # 1) 首页 TimeoutError：只调用 fetch 1 次即熔断
+        _calls35 = []
+        def _fake_fto35(url, timeout=None):
+            _calls35.append(url)
+            raise TimeoutError("timed out")
+        try:
+            _ec35.fetch = _fake_fto35
+            _r_to35 = _ec35.enrich_one({"domain": "dead-timeout.test"})
+        finally:
+            _ec35.fetch = _old_fetch35
+        check("12-25: enrich 首页 TimeoutError 只抓 1 次即熔断返回站点不可达",
+              _r_to35 == {"error": "站点不可达"} and len(_calls35) == 1,
+              f"res={_r_to35} calls={len(_calls35)}")
+
+        # 2) 首页 URLError（非 HTTP）：同样熔断
+        _calls35 = []
+        def _fake_furl35(url, timeout=None):
+            _calls35.append(url)
+            raise _ue35.URLError("Name or service not known")
+        try:
+            _ec35.fetch = _fake_furl35
+            _r_url35 = _ec35.enrich_one({"domain": "dead-dns.test"})
+        finally:
+            _ec35.fetch = _old_fetch35
+        check("12-25: enrich 首页 URLError(DNS) 只抓 1 次即熔断返回站点不可达",
+              _r_url35 == {"error": "站点不可达"} and len(_calls35) == 1,
+              f"res={_r_url35} calls={len(_calls35)}")
+
+        # 3) 首页 HTTP 403 不熔断：继续抓 /contact 并提取邮箱
+        _calls35 = []
+        _old_sleep35 = _ec35.time.sleep
+        def _fake_f40335(url, timeout=None):
+            _calls35.append(url)
+            if url.rstrip("/") == "https://http403.test":
+                raise _ue35.HTTPError(url, 403, "Forbidden", {}, None)
+            if url.rstrip("/").endswith("/contact"):
+                return ("<html><head><title>HTTP403 Co</title></head>"
+                        "<body>servo actuator joint robot arm contact hello@http403.test</body></html>")
+            raise _ue35.HTTPError(url, 404, "Not Found", {}, None)
+        try:
+            _ec35.fetch = _fake_f40335
+            _ec35.time.sleep = lambda *a: None
+            _r_40335 = _ec35.enrich_one({"domain": "http403.test"})
+        finally:
+            _ec35.fetch = _old_fetch35
+            _ec35.time.sleep = _old_sleep35
+        check("12-25: enrich 首页 HTTP403 不熔断，继续子页并提取邮箱",
+              isinstance(_r_40335, dict) and not _r_40335.get("error")
+              and "hello@http403.test" in (_r_40335.get("emails") or ""),
+              f"res={_r_40335}")
+
+        # 4) workers=4 并发落盘 / workers=1 串行；主线程逐行 commit
+        _db35 = Path(_td35) / "enrich35.db"
+        _c35 = sqlite3.connect(str(_db35))
+        _c35.executescript("""
+            CREATE TABLE candidates (
+              id INTEGER PRIMARY KEY, name TEXT, domain TEXT, location TEXT, status TEXT,
+              stars INTEGER DEFAULT 0, fetched INTEGER DEFAULT 0, title TEXT, summary TEXT,
+              servo_hits INTEGER DEFAULT 0, suppliers TEXT, emails TEXT,
+              score INTEGER DEFAULT 0, enriched_on TEXT, note TEXT
+            );
+            INSERT INTO candidates (id,name,domain,location,status) VALUES (1,'C1','c1.test','美国','new');
+            INSERT INTO candidates (id,name,domain,location,status) VALUES (2,'C2','c2.test','美国','new');
+            INSERT INTO candidates (id,name,domain,location,status) VALUES (3,'C3','c3.test','美国','new');
+            INSERT INTO candidates (id,name,domain,location,status) VALUES (4,'C4','c4.test','美国','new');
+        """)
+        _c35.commit(); _c35.close()
+        _old_db35, _old_en35 = _ec35.DB, _ec35.enrich_one
+        _th35 = []
+        _lock35 = threading.Lock()
+        _act35 = [0, 0]   # [active, max_active]
+        def _fake_en35(rec):
+            with _lock35:
+                _th35.append(threading.current_thread().name)
+                _act35[0] += 1
+                _act35[1] = max(_act35[1], _act35[0])
+            _t35.sleep(0.08)
+            with _lock35:
+                _act35[0] -= 1
+            return {"title": "T" + str(rec["id"]), "summary": "S", "servo_hits": 1,
+                    "suppliers": "", "emails": "", "score": 2, "ok_pages": 1}
+        try:
+            _ec35.DB = _db35
+            _ec35.enrich_one = _fake_en35
+            _ec35.run(limit=4, workers=4)
+            _c35 = sqlite3.connect(str(_db35))
+            _rows_conc35 = _c35.execute("SELECT id,fetched FROM candidates ORDER BY id").fetchall()
+            _c35.execute("UPDATE candidates SET fetched=0")
+            _c35.commit(); _c35.close()
+            _th_conc35 = set(_th35)
+            _max_conc35 = _act35[1]
+            _th35.clear(); _act35[0] = 0; _act35[1] = 0
+            _ec35.run(limit=4, workers=1)
+            _c35 = sqlite3.connect(str(_db35))
+            _rows_ser35 = _c35.execute("SELECT id,fetched FROM candidates ORDER BY id").fetchall()
+            _c35.close()
+            _th_ser35 = set(_th35)
+        finally:
+            _ec35.DB, _ec35.enrich_one = _old_db35, _old_en35
+        _conc_ok35 = (len(_rows_conc35) == 4 and all(r[1] == 1 for r in _rows_conc35)
+                      and _max_conc35 >= 2 and len(_th_conc35) >= 2)
+        _ser_ok35 = len(_rows_ser35) == 4 and all(r[1] == 1 for r in _rows_ser35) and len(_th_ser35) == 1
+        check("12-25: enrich workers=4 并发落盘 fetched=1 / workers=1 纯串行",
+              _conc_ok35 and _ser_ok35,
+              f"conc={_rows_conc35} max_active={_max_conc35} threads={len(_th_conc35)} "
+              f"serial={_rows_ser35} ser_threads={len(_th_ser35)}")
+
     _sh33.rmtree(_td33, ignore_errors=True)
     return 1 if FAILED else 0
 

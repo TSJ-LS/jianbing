@@ -18,6 +18,7 @@ import ssl
 import sys
 import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -34,6 +35,8 @@ CTX.verify_mode = ssl.CERT_NONE
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
       "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+
+DEFAULT_TIMEOUT = 10   # 单次请求超时：死站首页失败即熔断，子页不拖满 11×12s
 
 # 不可能是客户的域名（代码托管、视频、学术页、社交）
 JUNK_DOMAIN = re.compile(
@@ -132,7 +135,7 @@ def fill_cc_tld(con):
     return n
 
 
-def fetch(url, timeout=20):
+def fetch(url, timeout=DEFAULT_TIMEOUT):
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
         return r.read().decode("utf-8", "ignore")
@@ -179,16 +182,22 @@ def enrich_one(rec):
                  "/company", "/support"):
         pages.append(base.rstrip("/") + path)
     html_all, text_all, ok = "", "", 0
-    for u in pages:
+    for idx, u in enumerate(pages):
         try:
-            h = fetch(u, timeout=12)
+            h = fetch(u, timeout=DEFAULT_TIMEOUT)
             html_all += h
             text_all += text_of(h) + " "
             ok += 1
             # 已有本域邮箱就不再往后翻，省时间
             if ok >= 2 and re.search(r"[A-Za-z0-9._%+\-]+@" + re.escape(dom.split(".")[-2]), html_all):
                 break
+        except urllib.error.HTTPError:
+            # 主机在线（403/404/405 等反爬或重定向异常）：保留原行为，继续试子页
+            continue
         except Exception:
+            # 首页非 HTTP 的网络级失败（DNS/连接被拒/超时/SSL/URLError）→ 立即熔断
+            if idx == 0:
+                return {"error": "站点不可达"}
             continue
         time.sleep(0.6)
     if ok == 0:
@@ -234,7 +243,13 @@ def _source_order_sql(con):
     return "NULL"
 
 
-def run(limit=200, domains=None, db_path=None):
+def run(limit=200, domains=None, db_path=None, workers=5):
+    """并发抓不同域名（网络层），数据库 UPDATE/commit 只在主线程逐行完成。
+    workers=1 时退化为串行；enrich_one 保持纯网络函数，不碰 SQLite。"""
+    try:
+        workers = max(1, int(workers))
+    except (TypeError, ValueError):
+        workers = 5
     con = connect(db_path)
     ensure_cols(con)
     _src = _source_order_sql(con)
@@ -253,27 +268,28 @@ def run(limit=200, domains=None, db_path=None):
     n_cc = fill_cc_tld(con)
     if n_cc:
         print(f"ccTLD 自动补国家：{n_cc} 条（仅补空 location）")
-    print(f"待富化 {len(rows)} 条\n")
+    print(f"待富化 {len(rows)} 条（workers={workers}）\n")
     done = junk = err = 0
-    for r in rows:
-        # 网络抓取必须在事务外；连接此时没有未提交写事务
-        res = enrich_one(r)
+
+    def _apply(r, res):
+        """主线程调用：逐行短事务落盘，绝不跨线程共用连接。"""
+        nonlocal done, junk, err
         if res is None:
-            continue
+            return
         if res.get("junk"):
             con.execute("UPDATE candidates SET status='rejected',note=? ,fetched=1 WHERE id=?",
                         ("非公司域名（代码托管/视频/学术/社交）", r["id"]))
             con.commit()          # 单行短事务：立刻释放写锁
             junk += 1
             print(f"  ✗ {r['name'][:26]:<28}{r['domain']:<26}非公司域名")
-            continue
+            return
         if res.get("error"):
             con.execute("UPDATE candidates SET note=?,fetched=1 WHERE id=?",
                         (res["error"], r["id"]))
             con.commit()          # 单行短事务：立刻释放写锁
             err += 1
             print(f"  ⚠ {r['name'][:26]:<28}{r['domain']:<26}{res['error']}")
-            continue
+            return
         con.execute("""UPDATE candidates SET fetched=1,title=?,summary=?,servo_hits=?,
                        suppliers=?,emails=?,score=?,enriched_on=date('now') WHERE id=?""",
                     (res["title"], res["summary"], res["servo_hits"],
@@ -289,7 +305,24 @@ def run(limit=200, domains=None, db_path=None):
         print(f"  {flag} {r['name'][:26]:<28}{(r['domain'] or '')[:26]:<28}"
               f"舵机词{res['servo_hits']:<3}分{res['score']:<2}"
               f"{('邮箱:' + res['emails'][:34]) if res['emails'] else '无邮箱'}")
-        time.sleep(0.5)
+
+    if workers <= 1 or len(rows) <= 1:
+        for r in rows:
+            try:
+                res = enrich_one(r)
+            except Exception:
+                res = {"error": "站点不可达"}
+            _apply(r, res)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(enrich_one, r): r for r in rows}
+            for fut in as_completed(futs):
+                r = futs[fut]
+                try:
+                    res = fut.result()
+                except Exception:
+                    res = {"error": "站点不可达"}
+                _apply(r, res)
     con.commit()
     print(f"\n富化 {done} 条，判非公司 {junk} 条，不可达 {err} 条")
     con.close()
@@ -322,6 +355,7 @@ if __name__ == "__main__":
     ap.add_argument("--report", action="store_true")
     ap.add_argument("--cc-tld", action="store_true", help="只做 ccTLD 免费补国家（location 为空才填）")
     ap.add_argument("--db", default="", help="指定 SQLite 库路径（默认主库 02-线索/leads.db）")
+    ap.add_argument("--workers", type=int, default=5, help="域名级并发数（默认 5；1=纯串行便于排查）")
     a = ap.parse_args()
     db_path = Path(a.db) if a.db else None
     if a.cc_tld:
@@ -334,4 +368,4 @@ if __name__ == "__main__":
         report(db_path)
     else:
         doms = [d.strip() for d in a.domains.split(",") if d.strip()] if a.domains else None
-        run(a.limit, domains=doms, db_path=db_path)
+        run(a.limit, domains=doms, db_path=db_path, workers=a.workers)
