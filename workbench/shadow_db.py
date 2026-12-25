@@ -6,10 +6,15 @@
 - 影子库只初始化自身表结构，并从主库（只读）/ sources.json 同步老树基线作为种子。
 """
 import json
+import logging
 import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+
+from workbench.db import OPP_DEMAND_STAGES
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 MAIN_DB = ROOT / "02-线索" / "leads.db"
@@ -364,30 +369,228 @@ def init_shadow_db(db_path=SHADOW_DB, main_db_path=MAIN_DB, sources_path=SOURCES
 
 
 # ─────────────────────────── 主库只读汲取函数（4 个） ───────────────────────────
-def read_winner_candidates(main_db_path=MAIN_DB, limit=50):
-    """读取主库赢家候选：未拒绝、terminal、已交付/已发信或有正向反馈，按 score/id 倒序。"""
-    con = get_main_ro_conn(main_db_path)
+def sanitize_need_summary(value, max_len=120):
+    """商机需求摘要脱敏：去控制符/邮箱/URL，折叠空白，限 120 字；无法安全提取时为空。"""
+    s = str(value or "")
+    if not s.strip():
+        return ""
+    s = s.replace("\x00", " ")
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
+    s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", " ", s)
+    s = re.sub(r"https?://\S+|www\.\S+", " ", s, flags=re.I)
+    s = re.sub(r"\b(?:mailto|tel|contact)\s*[:：]\s*\S+", " ", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return ""
+    return s[:max(1, int(max_len or 120))]
+
+
+def _is_banned_winner_location(location):
+    loc = str(location or "").strip()
+    if not loc:
+        return False
     try:
+        try:
+            import country_norm
+        except ImportError:
+            import sys as _sys
+            _tools = str(ROOT / "tools")
+            if _tools not in _sys.path:
+                _sys.path.insert(0, _tools)
+            import country_norm
+        fn = getattr(country_norm, "is_banned_location", None)
+        return bool(fn(loc)) if callable(fn) else False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _opp_company_key(candidate, candidate_id=None):
+    """与 app.py::_opp_company_key 对齐：root_domain/domain 优先，回退 candidate_id。"""
+    dom = str(candidate.get("root_domain") or candidate.get("domain") or "").strip().lower()
+    if dom.startswith("www."):
+        dom = dom[4:]
+    if dom:
+        return "dom:" + dom
+    cid = candidate.get("id") if candidate_id is None else candidate_id
+    if cid is not None:
+        return "cid:%s" % cid
+    comp = str(candidate.get("company") or "").strip().lower()
+    return ("co:" + comp) if comp else ""
+
+
+LAST_WINNER_SELECTION_WARNINGS = []
+
+
+def _winner_warn(msg):
+    msg = str(msg or "").strip()
+    if not msg:
+        return
+    if msg not in LAST_WINNER_SELECTION_WARNINGS:
+        LAST_WINNER_SELECTION_WARNINGS.append(msg)
+    logger.warning("shadow winner selection: %s", msg)
+
+
+def read_winner_candidates(main_db_path=MAIN_DB, limit=50):
+    """读取主库赢家候选（v4.3 S1-A 需求优先，签名/默认上限不变）。
+
+    顺序：M37 最新非空 opp_stage 的真实需求（OPP_DEMAND_STAGES；terminal 与
+    channel_parked 保留真实分桶，两组均≥2 席时各保 1 席）→ 原高分终端画像补足。
+    与旧逻辑对齐：同一公司键只取最新阶段，关闭/暂缓/禁区/禁止对象不回画像。
+    缺 feedback 表/M37 列或读取异常时显式告警并降级旧画像路径。
+    """
+    LAST_WINNER_SELECTION_WARNINGS.clear()
+    lim = max(1, int(limit or 50))
+    con = None
+    try:
+        con = get_main_ro_conn(main_db_path)
         tables = _table_names(con)
         if "candidates" not in tables:
+            _winner_warn("主库缺少 candidates 表，无法选择赢家候选")
             return []
-        fb_cond = ""
+        all_rows = [dict(r) for r in con.execute(
+            "SELECT * FROM candidates ORDER BY COALESCE(score,0) DESC, id DESC").fetchall()]
+        by_id = {int(r["id"]): r for r in all_rows if r.get("id") is not None}
+
+        fb_tables = tables
+        degrade_reason = ""
+        if "feedback" not in fb_tables:
+            degrade_reason = "缺 feedback 表，降级旧画像路径"
+        else:
+            fb_cols = {r[1] for r in con.execute("PRAGMA table_info(feedback)").fetchall()}
+            if not {"candidate_id", "opp_stage", "opp_need"} <= fb_cols:
+                missing = sorted({"candidate_id", "opp_stage", "opp_need"} - fb_cols)
+                degrade_reason = "feedback 缺 M37 商机列（%s），降级旧画像路径" % ",".join(missing)
+
+        demand_terminal, demand_channel = [], []
+        blocked_keys = set()
+        demand_keys = set()
+        if degrade_reason:
+            _winner_warn("winner_selection: " + degrade_reason)
+        else:
+            latest = {}
+            try:
+                rows = con.execute(
+                    "SELECT id, candidate_id, COALESCE(opp_stage,'') AS opp_stage, "
+                    "COALESCE(opp_need,'') AS opp_need FROM feedback "
+                    "WHERE TRIM(COALESCE(opp_stage,''))<>'' ORDER BY id ASC").fetchall()
+                for fr in rows:
+                    cid = fr["candidate_id"]
+                    if cid is None:
+                        continue
+                    try:
+                        cid_i = int(cid)
+                    except (TypeError, ValueError):
+                        continue
+                    cand = by_id.get(cid_i)
+                    if not cand:
+                        continue
+                    key = _opp_company_key(cand, cid_i)
+                    if not key:
+                        continue
+                    latest[key] = {"candidate": cand, "candidate_id": cid_i,
+                                   "feedback_id": int(fr["id"]),
+                                   "opp_stage": str(fr["opp_stage"] or "").strip(),
+                                   "opp_need": str(fr["opp_need"] or "")}
+            except sqlite3.Error as e:
+                _winner_warn("读取 feedback 商机异常，降级旧画像路径：%s: %s" % (type(e).__name__, e))
+                latest = {}
+                degrade_reason = "feedback read error"
+            for key, rec in latest.items():
+                stage = str(rec.get("opp_stage") or "").strip()
+                cand = rec["candidate"]
+                status = str(cand.get("status") or "").strip().lower()
+                bucket = str(cand.get("bucket") or "").strip().lower()
+                eligible = (
+                    stage in OPP_DEMAND_STAGES
+                    and stage not in ("暂缓", "关闭")
+                    and status not in ("rejected", "parked_qdd")
+                    and bucket in ("terminal", "channel_parked")
+                    and not _is_banned_winner_location(cand.get("location"))
+                )
+                if not eligible:
+                    blocked_keys.add(key)
+                    continue
+                row = dict(cand)
+                row["sample_kind"] = "demand"
+                row["opp_stage"] = stage
+                row["need_summary"] = sanitize_need_summary(rec.get("opp_need"))
+                row["feedback_id"] = rec.get("feedback_id")
+                row["_winner_bucket"] = bucket
+                if bucket == "channel_parked":
+                    demand_channel.append((rec, row, key))
+                else:
+                    demand_terminal.append((rec, row, key))
+            demand_terminal.sort(key=lambda x: (-int(x[0]["feedback_id"]), -int(x[1]["id"])))
+            demand_channel.sort(key=lambda x: (-int(x[0]["feedback_id"]), -int(x[1]["id"])))
+
+        demand_selected = []
+        if demand_terminal or demand_channel:
+            if lim == 1 or not (demand_terminal and demand_channel):
+                merged = demand_terminal + demand_channel
+                merged.sort(key=lambda x: (-int(x[0]["feedback_id"]), -int(x[1]["id"])))
+                demand_selected = [x[1] for x in merged[:lim]]
+                demand_keys = {x[2] for x in merged[:lim]}
+            else:
+                reserved = [demand_terminal[0], demand_channel[0]]
+                rest = demand_terminal[1:] + demand_channel[1:]
+                rest.sort(key=lambda x: (-int(x[0]["feedback_id"]), -int(x[1]["id"])))
+                chosen = reserved + rest[:max(0, lim - 2)]
+                chosen.sort(key=lambda x: (-int(x[0]["feedback_id"]), -int(x[1]["id"])))
+                demand_selected = [x[1] for x in chosen[:lim]]
+                demand_keys = {x[2] for x in chosen[:lim]}
+
+        # 原有合格终端画像补足：delivered/sent 或反馈正向；排除已选/关闭暂缓/禁区公司
+        reply_cids = set()
         if "feedback" in tables:
-            fb_cond = (
-                " OR EXISTS (SELECT 1 FROM feedback f WHERE f.candidate_id=c.id AND ("
-                "COALESCE(f.result,'') LIKE '%回复%' OR COALESCE(f.result,'') LIKE '%有兴趣%' "
-                "OR COALESCE(f.result,'') LIKE '%要样%' OR COALESCE(f.result,'') LIKE '%样品%' "
-                "OR COALESCE(f.result,'') LIKE '%成单%' OR COALESCE(f.result,'') LIKE '%成交%' "
-                "OR COALESCE(f.result,'') LIKE '%订单%'))")
-        sql = (
-            "SELECT c.* FROM candidates c "
-            "WHERE COALESCE(c.status,'') NOT IN ('rejected','parked_qdd') "
-            "AND COALESCE(c.bucket,'')='terminal' "
-            "AND (COALESCE(c.delivered_on,'')<>'' OR COALESCE(c.sent_on,'')<>''" + fb_cond + ") "
-            "ORDER BY COALESCE(c.score,0) DESC, c.id DESC LIMIT ?")
-        return [dict(r) for r in con.execute(sql, (max(1, int(limit or 50)),)).fetchall()]
+            try:
+                fcols = {r[1] for r in con.execute("PRAGMA table_info(feedback)").fetchall()}
+                if {"candidate_id", "result"} <= fcols:
+                    for fr in con.execute(
+                            "SELECT candidate_id, result FROM feedback WHERE candidate_id IS NOT NULL"):
+                        res = str(fr["result"] or "")
+                        if any(k in res for k in ("回复", "有兴趣", "要样", "样品", "成单", "成交", "订单")):
+                            reply_cids.add(int(fr["candidate_id"]))
+            except sqlite3.Error as e:
+                _winner_warn("读取 feedback 正向结果异常（画像仍可用 delivery/sent）：%s" % e)
+        selected = list(demand_selected)
+        used_keys = set(demand_keys)
+        remaining = lim - len(selected)
+        if remaining > 0:
+            for r in all_rows:
+                if remaining <= 0:
+                    break
+                cid = r.get("id")
+                if cid is None:
+                    continue
+                cid_i = int(cid)
+                status = str(r.get("status") or "").strip().lower()
+                bucket = str(r.get("bucket") or "").strip().lower()
+                if status in ("rejected", "parked_qdd") or bucket != "terminal":
+                    continue
+                if not (str(r.get("delivered_on") or "").strip()
+                        or str(r.get("sent_on") or "").strip()
+                        or cid_i in reply_cids):
+                    continue
+                if _is_banned_winner_location(r.get("location")):
+                    continue
+                key = _opp_company_key(r, cid_i)
+                if not key or key in used_keys or key in blocked_keys:
+                    continue
+                row = dict(r)
+                row["sample_kind"] = "profile"
+                row["opp_stage"] = ""
+                row["need_summary"] = ""
+                row["feedback_id"] = None
+                selected.append(row)
+                used_keys.add(key)
+                remaining -= 1
+        return selected[:lim]
+    except (sqlite3.Error, OSError) as e:
+        _winner_warn("read_winner_candidates 读取失败：%s: %s" % (type(e).__name__, e))
+        raise
     finally:
-        con.close()
+        if con is not None:
+            con.close()
 
 
 def read_feedback_node_attribution(main_db_path=MAIN_DB):

@@ -7221,16 +7221,18 @@ def test_shadow_phase3_tree_radar_worker():
                               and "steps" in (r_job.json().get("result") or {}),
                               "jobs=%s detail=%s" % (r_jobs.status_code, r_job.status_code))
 
-                        # ⑤ verify_surplus 时段门禁 / 底仓熔断 / 必带 --daily-only --reserve-daily 10
-                        g10 = sw.verify_surplus_gate(now="2026-12-23T10:00:00", balance_fn=lambda k: (20, 0))
-                        g16 = sw.verify_surplus_gate(now="2026-12-23T16:00:00", balance_fn=lambda k: (20, 0))
-                        glow = sw.verify_surplus_gate(now="2026-12-23T16:00:00", balance_fn=lambda k: (3, 0))
-                        check("M23 verify_surplus 门禁：10:00 拦、16:00 放、日额合计 ≤10 熔断",
-                              g10.get("allowed") is False and g10.get("reason") == "outside_window"
-                              and g16.get("allowed") is True
-                              and glow.get("allowed") is False and glow.get("reason") == "daily_budget_low"
-                              and int(glow.get("daily_total") or 0) <= 10,
-                              "g10=%s g16=%s glow=%s" % (g10.get("reason"), g16.get("allowed"), glow.get("reason")))
+                        # ⑤ v4.3 去 Reoon：verify_surplus 全部停用，旧 queued 记 skipped(policy_disabled) 零外部调用
+                        def _boom_balance(k):
+                            raise AssertionError("影子 Reoon balance 不应被调用")
+                        g10 = sw.verify_surplus_gate(now="2026-12-23T10:00:00", balance_fn=_boom_balance)
+                        g16 = sw.verify_surplus_gate(now="2026-12-23T16:00:00", balance_fn=_boom_balance)
+                        glow = sw.verify_surplus_gate(now="2026-12-23T16:00:00", balance_fn=_boom_balance)
+                        check("M23 v4.3 verify_surplus 门禁停用：任意时刻/余额均 policy_disabled，零余额调用",
+                              g10.get("allowed") is False and g10.get("reason") == "policy_disabled"
+                              and g16.get("allowed") is False and g16.get("reason") == "policy_disabled"
+                              and glow.get("allowed") is False and glow.get("reason") == "policy_disabled"
+                              and g16.get("daily_total") is None,
+                              "g10=%s g16=%s" % (g10.get("reason"), g16.get("reason")))
 
                         cmds.clear()
                         job_v = sw.enqueue_job(con, "verify_surplus",
@@ -7238,20 +7240,16 @@ def test_shadow_phase3_tree_radar_worker():
                         res_v = sw.run_once(db_path=shadow_path, main_db_path=dst,
                                             activity_path=shadow_activity,
                                             lock_path=Path(tmp) / ".shadow_worker.lock",
-                                            runner=fake_runner, balance_fn=lambda k: (20, 0),
+                                            runner=fake_runner, balance_fn=_boom_balance,
                                             now="2026-12-23T16:00:00")
-                        verify_cmd = cmds[-1] if cmds else []
-                        check("M23 verify_surplus 许可后执行：必带 --db shadow --phase a --daily-only --reserve-daily 10 --budget 12（绝不动 instant/Hunter）",
-                              res_v.get("ok") is True and len(cmds) == 1
-                              and Path(verify_cmd[1]).name == "verify_api.py"
-                              and _flag(verify_cmd, "--db") == str(shadow_path)
-                              and _flag(verify_cmd, "--phase") == "a"
-                              and "--daily-only" in verify_cmd
-                              and _flag(verify_cmd, "--reserve-daily") == "10"
-                              and _flag(verify_cmd, "--budget") == "12"
-                              and "--allow-instant" not in verify_cmd
-                              and "hunter" not in " ".join(verify_cmd).lower(),
-                              "cmd=%s" % " ".join(verify_cmd))
+                        v_job_after = sdb_rows("SELECT * FROM shadow_jobs WHERE id=?", (job_v["id"],))[0]
+                        check("M23 v4.3 旧 queued verify_surplus 兼容处理器：skipped reason=policy_disabled，零子进程/零余额",
+                              res_v.get("ok") is True and res_v.get("status") == "skipped"
+                              and (res_v.get("result") or {}).get("skipped") is True
+                              and (res_v.get("result") or {}).get("reason") == "policy_disabled"
+                              and v_job_after.get("status") == "skipped"
+                              and len(cmds) == 0,
+                              "status=%s cmds=%d" % (res_v.get("status"), len(cmds)))
 
                         cmds.clear()
                         sw.enqueue_job(con, "verify_surplus",
@@ -7259,36 +7257,38 @@ def test_shadow_phase3_tree_radar_worker():
                         res_v10 = sw.run_once(db_path=shadow_path, main_db_path=dst,
                                               activity_path=shadow_activity,
                                               lock_path=Path(tmp) / ".shadow_worker.lock",
-                                              runner=fake_runner, balance_fn=lambda k: (20, 0),
+                                              runner=fake_runner, balance_fn=_boom_balance,
                                               now="2026-12-23T10:00:00")
-                        check("M23 verify_surplus 时段外（10:00）Job 跳过且不调用子进程",
+                        check("M23 v4.3 verify_surplus 不再区分时段：一律 policy_disabled 跳过且零外部调用",
                               res_v10.get("ok") is True and (res_v10.get("result") or {}).get("skipped") is True
-                              and (res_v10.get("result") or {}).get("reason") == "outside_window"
+                              and (res_v10.get("result") or {}).get("reason") == "policy_disabled"
                               and len(cmds) == 0,
-                              "skipped=%s cmds=%d" % ((res_v10.get("result") or {}).get("skipped"), len(cmds)))
+                              "skipped=%s reason=%s cmds=%d" % (
+                                  (res_v10.get("result") or {}).get("skipped"),
+                                  (res_v10.get("result") or {}).get("reason"), len(cmds)))
 
                         sch1 = sw.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 25, 15, 30, 0),
                                                                db_path=shadow_path, main_db_path=dst)
                         sch2 = sw.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 25, 15, 30, 0),
                                                                db_path=shadow_path, main_db_path=dst)
-                        check("M23 每日 15:30 verify_surplus 自动入队一次（幂等，不重复）",
-                              any(x.get("job_type") == "verify_surplus" for x in sch1.get("enqueued") or [])
+                        check("M23 v4.3 15:30 定时只保留雷达计划、不再自动入队 verify_surplus（同日幂等）",
+                              "radar_scan" in [x.get("job_type") for x in sch1.get("enqueued") or []]
+                              and all(x.get("job_type") != "verify_surplus"
+                                      for x in sch1.get("enqueued") or [])
                               and len(sch2.get("enqueued") or []) == 0,
                               "first=%s second=%s" % (sch1.get("enqueued"), sch2.get("enqueued")))
 
-                        with patch.object(sw, "reoon_balance", return_value={
-                                "keys": [{"key_idx": i, "daily_remaining": 20, "instant_remaining": 0,
-                                          "ok": True, "error": ""} for i in (1, 2, 3)],
-                                "key_count": 3, "daily_total": 60, "instant_total": 0,
-                                "reserve_daily": 10, "floor": 10, "ok": True}):
+                        with patch.object(sw, "reoon_balance", side_effect=AssertionError("不得查 Reoon")):
                             r_status = client.get("/api/shadow/status")
                         sj = r_status.json() if r_status.status_code == 200 else {}
-                        check("M23 GET /api/shadow/status：Worker 运行态 + 队列数 + Reoon 3 把 Key 日额与底仓线（10）",
+                        check("M23 v4.3 GET /api/shadow/status：不查 Reoon；reoon=null / can_run=false / main_only",
                               r_status.status_code == 200 and isinstance(sj.get("worker"), dict)
-                              and "queue" in sj and (sj.get("reoon") or {}).get("key_count") == 3
-                              and (sj.get("reoon") or {}).get("daily_total") == 60
-                              and int(sj.get("reserve_daily") or 0) == 10,
-                              "status=%s" % str(sj)[:200])
+                              and "queue" in sj and sj.get("reoon") is None
+                              and sj.get("daily_total") is None and sj.get("reserve_daily") is None
+                              and sj.get("verify_surplus_can_run") is False
+                              and sj.get("verification_policy") == "main_only"
+                              and sj.get("reoon_applicable") is False,
+                              "status=%s" % str(sj)[:240])
 
                         # approve run_now 入队（不执行）
                         q_rn = sdb_exec(
@@ -7442,8 +7442,8 @@ def test_shadow_phase4_cards_and_promote():
                       and by_id[c1]["trunk_label"] == "行业树"
                       and by_id[c1]["public_email"] == "alice@shadow-promo-a.example",
                       "c1=%s" % str(by_id.get(c1, {}))[:240])
-                check("M24 cards 排序：verify_status 有效优先 → score 降序（safe c1 排在 catch_all 高分 c2 前）",
-                      c1 in ids and c2 in ids and ids.index(c1) < ids.index(c2),
+                check("M24 cards 排序：联系路径 email 优先 → score 降序（v4.3 不再依赖验活状态排序）",
+                      c1 in ids and c2 in ids and ids.index(c2) < ids.index(c1),
                       "order=%s" % ids)
                 check("M24 cards already_in_main 只读比对主库 candidates：已在主域标 true 并附 main_candidate_id",
                       by_id[c3]["already_in_main"] is True and by_id[c3]["main_candidate_id"] == existing_cid
@@ -7472,7 +7472,7 @@ def test_shadow_phase4_cards_and_promote():
                 r_ver = client.get("/api/shadow/cards?verified_only=true")
                 ver_items = r_ver.json().get("items", []) if r_ver.status_code == 200 else []
                 ver_ids = {c["id"] for c in ver_items}
-                check("M24 GET /api/shadow/cards?verified_only=true：仅 safe/valid/role_account，catch_all 被排除",
+                check("M24 GET /api/shadow/cards?verified_only=true：历史参数含义保留（仅 safe/valid/role_account）",
                       r_ver.status_code == 200 and c1 in ver_ids and c3 in ver_ids and c2 not in ver_ids
                       and all(c.get("verify_status") in ("safe", "valid", "role_account") for c in ver_items),
                       "ids=%s" % sorted(ver_ids))
@@ -7614,14 +7614,17 @@ def test_shadow_phase4_cards_and_promote():
             html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
             need = ("影子实验室（Shadow）", "影子试跑态 · 独立库 shadow_leads.db · 仅验证不出卡 · 主轨零影响",
                     "实时状态栏", "动态森林与活水控制台", "外部情报雷达", "虚拟模拟卡池",
-                    "手动余量抽验", "立即巡检雷达", "基于此情报生成种树提案", "晋升入主库",
+                    "探索判定", "shadow-filter-contact-kind", "contact_kind", "立即巡检雷达",
+                    "基于此情报生成种树提案", "晋升入主库",
                     "noopener noreferrer", "/api/shadow/cards", "/api/shadow/activity",
                     "/api/shadow/radar/signals", "/api/shadow/jobs", "/api/shadow/status",
                     "shadowSafeHttpUrl", "esc(")
             missing = [x for x in need if x not in html]
-            check("M24 index.html 影子实验室关键元素 / API / esc / 安全外链齐全",
+            check("M24 index.html 影子实验室关键元素 / API / esc / 安全外链齐全（v4.3 去 Reoon 入口）",
                   not missing and 'rel="noopener noreferrer"' in html
                   and "protocol === 'http:'" in html and "protocol === 'https:'" in html
+                  and "shadow-btn-verify" not in html
+                  and "/api/shadow/verify-surplus" not in html
                   and not re.search(r'(?:src|href)\s*=\s*["\']https?://', html)
                   and "<img" not in html,
                   "missing=%s" % missing)
@@ -8098,12 +8101,12 @@ def test_shadow_autopilot_settings_and_schedule():
                 s5 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 24, 16, 30), con=con)
                 s6 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 25, 11, 0), con=con)
                 s7 = sw42.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 26, 23, 5), con=con)
-                check("M28 定时窗口补跑：11:45 补 radar、14:00 不补 verify、15:45 补 verify，同日幂等",
+                check("M28 v4.3 定时窗口补跑：只补 radar，15:30/16:30 不再补 verify，同日幂等",
                       "radar_scan" in kinds(s1) and not kinds(s2)
-                      and "verify_surplus" not in kinds(s3)
-                      and "verify_surplus" in kinds(s4) and not kinds(s5),
+                      and all("verify_surplus" not in kinds(x) for x in (s3, s4, s5))
+                      and "radar_scan" in kinds(s1),
                       "s1=%s s2=%s s3=%s s4=%s s5=%s" % (kinds(s1), kinds(s2), kinds(s3), kinds(s4), kinds(s5)))
-                check("M28 雷达放宽每日一次（周五 11:00 入队）；verify 23:05 超过 23:00 上限不入队",
+                check("M28 雷达放宽每日一次（周五 11:00 入队）；verify_surplus 已从定时计划彻底移除",
                       "radar_scan" in kinds(s6) and "verify_surplus" not in kinds(s7),
                       "s6=%s s7=%s" % (kinds(s6), kinds(s7)))
             except Exception:
@@ -8229,24 +8232,34 @@ def test_shadow_quality_gates():
                   all(probes[k] for k in ("peer_lewansoul", "portal_robotspoint", "expo_ces2026", "empty_shell"))
                   and probes["normal"] == "", str(probes))
 
+            con.execute("UPDATE living_water_batches SET status='evaluated' WHERE id=?", (bid,))
+            con.commit()
             ev1 = st42.evaluate_batch(con, bid, write_event=False)
             m1 = ev1.get("metrics") or {}
-            check("M28 被拦同行/门户/空壳不计入 live_terminal；未验活 → awaiting_verify 不亮绿灯",
+            check("M28 v4.3 噪音过滤：被拦同行/门户/空壳不计 live；R>=2+E>=1 即绿灯（不依赖 Reoon 验活）",
                   m1.get("live_terminal") == 2 and m1.get("with_email") == 2
                   and m1.get("verified_ok") == 0
-                  and ev1.get("green_light") is False and ev1.get("ready_state") == "awaiting_verify"
-                  and "healthy_ready_promote" not in (ev1.get("diagnostic_codes") or []),
-                  "metrics=%s ready=%s codes=%s" % (m1, ev1.get("ready_state"), ev1.get("diagnostic_codes")))
+                  and (ev1.get("counts") or {}).get("R") == 2
+                  and (ev1.get("counts") or {}).get("E") == 2
+                  and ev1.get("rule_version") == "exploration_v2"
+                  and ev1.get("verdict") == "green"
+                  and ev1.get("green_light") is True and ev1.get("ready_state") == "healthy_ready_promote"
+                  and ev1.get("awaiting_verify") is False,
+                  "metrics=%s verdict=%s ready=%s codes=%s" % (
+                      m1, ev1.get("verdict"), ev1.get("ready_state"), ev1.get("diagnostic_codes")))
 
             con.execute("UPDATE candidates SET verify_status='safe', verified_email='a@qg-live-one.example' "
                         "WHERE id=?", (live1,))
             con.commit()
             ev2 = st42.evaluate_batch(con, bid, write_event=False)
             m2 = ev2.get("metrics") or {}
-            check("M28 绿灯收紧：live_terminal>=2 + with_email>=1 + verified_ok>=1 才 healthy_ready_promote",
+            check("M28 v4.3 绿灯不再以 verified_ok 为硬条件（历史 verified_ok 仍保留展示）",
                   m2.get("live_terminal") == 2 and m2.get("verified_ok") == 1
+                  and ev2.get("verdict") == "green"
                   and ev2.get("green_light") is True
                   and ev2.get("ready_state") == "healthy_ready_promote"
+                  and ev2.get("verification_policy") == "main_only"
+                  and ev2.get("verification_applicable") is False
                   and "healthy_ready_promote" in (ev2.get("diagnostic_codes") or []),
                   "metrics=%s ready=%s codes=%s" % (m2, ev2.get("ready_state"), ev2.get("diagnostic_codes")))
 
@@ -8393,41 +8406,27 @@ def test_shadow_autopilot_chain_and_prune():
             batch2 = dict(con.execute("SELECT * FROM living_water_batches WHERE id=?", (bid,)).fetchone())
             v_jobs = [dict(r) for r in con.execute(
                 "SELECT * FROM shadow_jobs WHERE job_type='verify_surplus' ORDER BY id DESC").fetchall()]
-            v_payload = json.loads(v_jobs[0]["payload_json"]) if v_jobs else {}
             ev_row = con.execute(
                 "SELECT metric_json FROM living_water_events WHERE batch_id=? AND stage='evaluate' "
                 "ORDER BY id DESC LIMIT 1", (bid,)).fetchone()
-            check("M28 run_batch 成功 → 窗口内自动入队 verify_surplus（带 batch 标记，等 gate 放行）",
+            ev_json = str(ev_row[0] or "") if ev_row else ""
+            check("M28 v4.3 run_batch 成功不再自动入队 verify_surplus；评估落 exploration_v2",
                   res2.get("ok") is True and batch2.get("status") == "evaluated"
-                  and v_jobs and v_jobs[0]["status"] == "queued"
-                  and v_payload.get("auto_verify_batch_id") == bid
-                  and v_payload.get("autopilot_once") is True
-                  and v_payload.get("autopilot_budget") == {"batches": 1, "queries": 4},
-                  "batch=%s verify_job=%s payload=%s" % (
-                      batch2.get("status"), v_jobs[0]["status"] if v_jobs else None, v_payload))
+                  and not v_jobs and '"exploration_v2"' in ev_json
+                  and '"verdict"' in ev_json,
+                  "batch=%s verify_jobs=%d ev=%s" % (
+                      batch2.get("status"), len(v_jobs), ev_json[:120]))
 
-            res3 = sw42.run_once(db_path=shadow_path, main_db_path=dst, activity_path=act,
-                                 lock_path=lock, runner=fake_runner, llm_fn=fake_llm,
-                                 balance_fn=lambda k: (20, 0), now=_dt(2026, 12, 24, 16, 10))
-            v_done = dict(con.execute("SELECT * FROM shadow_jobs WHERE id=?",
-                                      (v_jobs[0]["id"],)).fetchone()) if v_jobs else {}
             verify_cmds = [c for c in cmds if "verify_api.py" in " ".join(str(x) for x in c)]
-            vcmd = verify_cmds[-1] if verify_cmds else []
-            vtext = " ".join(str(x) for x in vcmd).lower()
-            check("M28 verify_surplus 自动链执行：严格 --daily-only --reserve-daily 10 --budget 12，不碰 instant/Hunter",
-                  res3.get("ok") is True and v_done.get("status") == "done"
-                  and bool(vcmd) and "--daily-only" in vcmd
-                  and "--reserve-daily" in vcmd and vcmd[vcmd.index("--reserve-daily") + 1] == "10"
-                  and "--budget" in vcmd and vcmd[vcmd.index("--budget") + 1] == "12"
-                  and "--phase" in vcmd and vcmd[vcmd.index("--phase") + 1] == "a"
-                  and "instant" not in vtext and "hunter" not in vtext,
-                  "status=%s cmd=%s" % (v_done.get("status"), vtext[-260:]))
+            check("M28 v4.3 影子链不调用 verify_api/Reoon（run_batch 之后零 verify 命令）",
+                  len(verify_cmds) == 0,
+                  "verify_cmds=%d" % len(verify_cmds))
 
             audit_txt = act.read_text(encoding="utf-8") if act.is_file() else ""
             usage = sw42._autopilot_usage(con, "2026-12-24")
-            check("M28 Autopilot 全部自动动作 actor=autopilot 写入独立活动日志",
+            check("M28 v4.3 Autopilot 自动动作 actor=autopilot 写独立审计，且不再记录 verify_queued",
                   '"actor": "autopilot"' in audit_txt and "autopilot_run_batch_queued" in audit_txt
-                  and "autopilot_verify_queued" in audit_txt,
+                  and "autopilot_verify_queued" not in audit_txt,
                   "acts=%s" % audit_txt[-220:].replace("\n", " "))
 
             # 日预算熔断：1 批 / 4 词已用尽，即便有新信号也不得再自动起草/审批
@@ -8507,6 +8506,19 @@ def test_shadow_autopilot_chain_and_prune():
             pre_active = st42._active_sandbox_count(con2)
             for qid in qids2:
                 con2.execute("UPDATE query_queue SET status='done', found_cnt=1 WHERE id=?", (qid,))
+            # v4.3 red 判定成立条件：Q>=3、N=15、S=15（覆盖 100%）、R=0 且无 live 终端；
+            # 用非终端 hard_reject 记录占位，确保不依赖“无关联候选”误触发剪枝。
+            for i in range(15):
+                cid2 = con2.execute(
+                    "INSERT INTO candidates(source,handle,name,company,domain,root_domain,bucket,"
+                    "status,fetched,score,website,tree_node_id,f_what,f_hook,f_pain,emails,verified_email,"
+                    "verify_status,found_on,enriched_on) VALUES ('test',?,?,?,?,?,'hard_reject',"
+                    "'enriched',1,1,?,'industry/p42-zero','','','','','','','2026-12-24','2026-12-24')",
+                    ("h-z%d" % i, "Zero %d" % i, "Zero Co %d" % i, "zero-%d.example" % i,
+                     "zero-%d.example" % i, "https://zero-%d.example" % i)).lastrowid
+                con2.execute(
+                    "INSERT INTO candidate_nodes(candidate_id,tree_node_id,query_id) VALUES (?,?,?)",
+                    (cid2, "industry/p42-zero", qids2[i % 3]))
             con2.commit()
             sw42.run_batch_job(con2, {"batch_id": bid2},
                                runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "ok", ""),
@@ -8524,9 +8536,10 @@ def test_shadow_autopilot_chain_and_prune():
                 "SELECT actor FROM living_water_events WHERE batch_id=? AND stage='stop' "
                 "ORDER BY id DESC LIMIT 1", (bid2,)).fetchone()
             acts_p = [x.get("action") for x in tick_prune.get("actions") or []]
-            check("M28 0 存活废枝自动止损：queries_done>=3+live=0 → stopped + pruned_query + 避坑词 + 释放坑位",
+            check("M28 v4.3 完整 red 批次自动止损：Q>=3/S>=12/覆盖>=80%/R=0 → stopped + pruned_query + 避坑词",
                   (ev_zero.get("metrics") or {}).get("queries_done") == 3
                   and (ev_zero.get("metrics") or {}).get("live_terminal") == 0
+                  and ev_zero.get("verdict") == "red" and ev_zero.get("phase") == "complete"
                   and pre_active == 1
                   and b2_after.get("status") == "stopped"
                   and node2.get("status") == "pruned_query"
@@ -8534,8 +8547,8 @@ def test_shadow_autopilot_chain_and_prune():
                   and stop_ev and stop_ev[0] == "autopilot"
                   and "pruned_zero_live" in acts_p
                   and st42._active_sandbox_count(con2) == 0,
-                  "status=%s node=%s acts=%s active=%s→%s" % (
-                      b2_after.get("status"), node2.get("status"), acts_p, pre_active,
+                  "verdict=%s status=%s node=%s acts=%s active=%s→%s" % (
+                      ev_zero.get("verdict"), b2_after.get("status"), node2.get("status"), acts_p, pre_active,
                       st42._active_sandbox_count(con2)))
             con2.close()
             con.close()
@@ -8643,11 +8656,10 @@ def test_shadow_review_fixes_m29():
             con.commit()
             actions = []
             with patch.object(st, "evaluate_batch", side_effect=RuntimeError("boom")):
-                sw._autopilot_verify_after_batch(
-                    con, _dt(2026, 12, 25, 16, 0), lambda k: (20, 0), act, False, None, actions)
+                sw._autopilot_prune_zero_live(con, {"auto_prune_zero_live": True}, act, actions)
             con.close()
-            hit = [a for a in actions if a.get("action") == "verify_skipped_evaluate"]
-            check("M29 evaluate_batch 异常不再静默：记录 verify_skipped_evaluate",
+            hit = [a for a in actions if a.get("action") == "prune_skipped"]
+            check("M29 prune 阶段 evaluate_batch 异常不再静默：记录 prune_skipped + error",
                   bool(hit) and hit[0].get("batch_id") == bid
                   and "RuntimeError" in str(hit[0].get("error") or ""),
                   str(actions))
@@ -9219,6 +9231,914 @@ def test_feedback_opp_and_reply_company_stats_m37():
 
 
 
+
+def test_v43_s1_acceptance():
+    print("\n[M30] V4.3 v1.1 第一波 S1：A01–A14 + C01 隔离验收")
+    import hashlib
+    from datetime import datetime as _dt
+    from workbench import shadow_db as sdb43
+    from workbench import shadow_trees as st43
+    from workbench import shadow_worker as sw43
+    from workbench import shadow_cards as sc43
+    import intel_radar as ir43
+
+    fixture_path = ROOT / "00-方案" / "尖兵V4.3-影子加速与任务解耦-执行交接包" / "尖兵V4.3-影子加速与任务解耦" / "基线与验收样例.json"
+    fx = json.loads(fixture_path.read_text(encoding="utf-8"))
+    prod_files = [Path(PROD_DB), SRC_DIR / "_activity.jsonl", SRC_DIR / "_shadow_activity.jsonl"]
+
+    def _fp(path):
+        pth = Path(path)
+        stt = pth.stat()
+        return (stt.st_size, stt.st_mtime_ns, hashlib.sha256(pth.read_bytes()).hexdigest())
+
+    prod_before = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
+
+    def _init_shadow(shadow_path, dst, tools):
+        sdb43.init_shadow_db(db_path=shadow_path, main_db_path=dst,
+                             sources_path=tools / "sources.json")
+
+    def _scon(shadow_path):
+        con = sqlite3.connect(str(shadow_path))
+        con.row_factory = sqlite3.Row
+        return con
+
+    def _add_batch(con, code, bucket="terminal", status="evaluated", target="industry/animatronics",
+                   parent="industry", now="2026-12-25T10:00:00", mode="new_branch"):
+        return con.execute(
+            "INSERT INTO living_water_batches(code,trigger_type,mode,target_tree_node_id,"
+            "parent_tree_node_id,bucket_hint,seed_candidate_ids,hypothesis,status,decision_note,"
+            "created_at,updated_at) VALUES (?,?,?,?,?,?, '[]',?,?,'',?,?)",
+            (code, "manual_new_branch", mode, target, parent, bucket, code, status, now, now)).lastrowid
+
+    def _add_query(con, bid, target, q, status="done", found=2):
+        return con.execute(
+            "INSERT INTO query_queue(tree_node_id,bucket_hint,query,status,found_cnt,batch_id,"
+            "origin,approval_status) VALUES (?, 'terminal', ?, ?, ?, ?, 'shadow_test', 'approved')",
+            (target, q, status, found, bid)).lastrowid
+
+    def _ins_shadow(con, root, **kw):
+        vals = {
+            "source": "tavily", "handle": "h-" + (root or "empty"), "name": "V43 " + (root or "empty"),
+            "company": "V43 Co " + (root or "empty"), "domain": root, "root_domain": root,
+            "location": "美国", "status": "enriched", "fetched": 1, "score": 5,
+            "website": "https://" + root if root else "", "bucket": "terminal",
+            "tree_node_id": "industry/animatronics", "f_what": "机器人整机厂",
+            "f_hook": "缺小型舵机", "f_pain": "交期与降本", "f_caution": "非 FEETECH 代理",
+            "f_contact": "Alice", "f_contact_title": "Buyer", "servo_hits": 6,
+            "emails": "", "verified_email": "", "verify_status": "", "contact_url": "",
+            "found_on": "2026-12-25", "enriched_on": "2026-12-25",
+        }
+        vals.update(kw)
+        cols = list(vals.keys())
+        cid = con.execute("INSERT INTO candidates (%s) VALUES (%s)" % (
+            ",".join(cols), ",".join("?" for _ in cols)), tuple(vals[c] for c in cols)).lastrowid
+        return int(cid)
+
+    def _link(con, cid, qid, tid="industry/animatronics"):
+        con.execute("INSERT INTO candidate_nodes(candidate_id, tree_node_id, query_id) VALUES (?,?,?)",
+                    (int(cid), tid, int(qid)))
+
+    def _walk_node(forest, nid):
+        def rec(node):
+            if not isinstance(node, dict):
+                return None
+            if node.get("id") == nid:
+                return node
+            for ch in (node.get("children") or node.get("branches") or []):
+                got = rec(ch)
+                if got:
+                    return got
+            return None
+        for t in (forest or {}).get("trunks") or []:
+            got = rec(t)
+            if got:
+                return got
+        return None
+
+    def _mini_db(path, cands, fbs, with_fb=True, opp_cols=True):
+        c = sqlite3.connect(str(path))
+        c.execute("CREATE TABLE candidates (id INTEGER PRIMARY KEY, root_domain TEXT DEFAULT '', "
+                  "domain TEXT DEFAULT '', bucket TEXT DEFAULT '', score INTEGER DEFAULT 0, "
+                  "status TEXT DEFAULT 'delivered', delivered_on TEXT DEFAULT '2026-12-01', "
+                  "sent_on TEXT DEFAULT '', location TEXT DEFAULT '', company TEXT DEFAULT '', "
+                  "name TEXT DEFAULT '', f_what TEXT DEFAULT '', tree_node_id TEXT DEFAULT '')")
+        if with_fb:
+            coldefs = "id INTEGER PRIMARY KEY, candidate_id INTEGER, result TEXT DEFAULT ''"
+            if opp_cols:
+                coldefs += ", opp_stage TEXT DEFAULT '', opp_need TEXT DEFAULT ''"
+            c.execute("CREATE TABLE feedback (%s)" % coldefs)
+            for f in fbs:
+                if opp_cols:
+                    c.execute("INSERT INTO feedback (id,candidate_id,result,opp_stage,opp_need) VALUES (?,?,?,?,?)",
+                              (f["id"], f.get("candidate_id"), str(f.get("result") or ""),
+                               str(f.get("opp_stage") or ""), str(f.get("opp_need") or "")))
+                else:
+                    c.execute("INSERT INTO feedback (id,candidate_id,result) VALUES (?,?,?)",
+                              (f["id"], f.get("candidate_id"), str(f.get("result") or "")))
+        for x in cands:
+            c.execute("INSERT INTO candidates (id,root_domain,domain,bucket,score,status,delivered_on,"
+                      "sent_on,location,company,name,f_what) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (x["id"], x.get("root_domain", x.get("domain", "")), x.get("domain", ""),
+                       x.get("bucket", "terminal"), x.get("score", 0), x.get("status", "delivered"),
+                       x.get("delivered_on", "2026-12-01"), x.get("sent_on", ""),
+                       x.get("location", ""), x.get("company", ""), x.get("name", ""),
+                       x.get("f_what", "")))
+        c.commit()
+        c.close()
+
+    # ── A01 + A02：Reoon 全路径零调用；旧 queued 抽验 skipped；历史完成/运行中保留 ──
+    print("\n[M30-A] A01/A02 去 Reoon 与旧队列兼容")
+    with tempfile.TemporaryDirectory(prefix="wb_v43_a01_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(wbapp.SHADOW_DB)
+            _init_shadow(shadow_path, dst, tools)
+            calls = {"balance": 0, "verify": 0}
+
+            def _boom_balance(*a, **k):
+                calls["balance"] += 1
+                raise AssertionError("Reoon balance must not be called")
+
+            def _boom_verify(*a, **k):
+                calls["verify"] += 1
+                raise AssertionError("Reoon verify must not be called")
+
+            def _bad_runner(cmd, **kw):
+                if "verify_api" in " ".join(str(x) for x in cmd):
+                    calls["verify"] += 1
+                    raise AssertionError("verify_api must not be called")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            saved_env = {k: os.environ.get(k) for k in ("JIANBING_REPLY_AUTO_SYNC", "JIANBING_SHADOW_WORKER",
+                                                         "JIANBING_RADAR_WEEKDAYS")}
+            try:
+                with patch.dict(os.environ, {"JIANBING_REPLY_AUTO_SYNC": "0",
+                                             "JIANBING_SHADOW_WORKER": "0",
+                                             "JIANBING_RADAR_WEEKDAYS": "0,1,2,3,4,5,6"}):
+                    with patch.object(sw43, "reoon_balance", side_effect=_boom_balance):
+                        con = _scon(shadow_path)
+                        try:
+                            # A02：旧 queued 抽验 + done 历史 + running 残留
+                            q_job = sw43.enqueue_job(con, "verify_surplus", {"date": "2026-12-25", "legacy": True})
+                            done_id = con.execute(
+                                "INSERT INTO shadow_jobs(job_type,payload_json,status,log_text,result_json,created_at,started_at,finished_at) "
+                                "VALUES ('verify_surplus','{}','done','old ok','{\"ok\": true}',"
+                                "'2026-12-24T15:30:00','2026-12-24T15:30:00','2026-12-24T15:31:00')").lastrowid
+                            run_id = con.execute(
+                                "INSERT INTO shadow_jobs(job_type,payload_json,status,log_text,result_json,created_at,started_at) "
+                                "VALUES ('verify_surplus','{}','running','old running','{}',"
+                                "'2026-12-24T18:00:00','2026-12-24T18:00:01')").lastrowid
+                            con.commit()
+                            done_before = dict(con.execute("SELECT * FROM shadow_jobs WHERE id=?", (done_id,)).fetchone())
+                            run_before = dict(con.execute("SELECT * FROM shadow_jobs WHERE id=?", (run_id,)).fetchone())
+                            res_q = sw43.run_once(db_path=shadow_path, main_db_path=dst,
+                                                  activity_path=out / "_shadow_a01.jsonl",
+                                                  lock_path=Path(tmp) / ".lock_a01",
+                                                  runner=_bad_runner, balance_fn=_boom_balance,
+                                                  now=_dt(2026, 12, 25, 15, 30))
+                            job_q = dict(con.execute("SELECT * FROM shadow_jobs WHERE id=?", (q_job["id"],)).fetchone())
+                            done_after = dict(con.execute("SELECT * FROM shadow_jobs WHERE id=?", (done_id,)).fetchone())
+                            run_after = dict(con.execute("SELECT * FROM shadow_jobs WHERE id=?", (run_id,)).fetchone())
+                            audit_txt = (out / "_shadow_a01.jsonl").read_text(encoding="utf-8") if (out / "_shadow_a01.jsonl").is_file() else ""
+                            check("A02 旧 queued 抽验 skipped(policy_disabled) 并写审计；done/running 历史保留不重放",
+                                  res_q.get("ok") is True and res_q.get("status") == "skipped"
+                                  and job_q.get("status") == "skipped"
+                                  and "policy_disabled" in str(job_q.get("result_json") or "")
+                                  and "policy_disabled" in str(job_q.get("log_text") or "")
+                                  and "policy_disabled" in audit_txt
+                                  and done_before == done_after and run_before == run_after,
+                                  "status=%s done_same=%s run_same=%s" % (res_q.get("status"),
+                                                                        done_before == done_after, run_before == run_after))
+                            # 15:30 / 23:00 定时只保留 radar，不再入队 verify
+                            s1530 = sw43.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 25, 15, 30), con=con)
+                            s2300 = sw43.maybe_enqueue_scheduled_jobs(now=_dt(2026, 12, 25, 23, 0), con=con)
+                            types_all = [x.get("job_type") for x in (s1530.get("enqueued") or []) +
+                                         (s2300.get("enqueued") or [])]
+                            check("A01 定时 15:30/23:00 只允许 radar_scan，verify_surplus 零入队、零 Reoon 调用",
+                                  "radar_scan" in types_all and "verify_surplus" not in types_all
+                                  and calls["balance"] == 0 and calls["verify"] == 0,
+                                  "scheduled=%s calls=%s" % (types_all, calls))
+                        finally:
+                            con.close()
+                    with patch.object(sw43.intel_radar, "run_radar_scan",
+                                      return_value={"ok": True, "generated": 0, "inserted": 0,
+                                                    "tavily_calls": 0, "warnings": []}):
+                        rr = TestClient(wbapp.app)
+                    with TestClient(wbapp.app) as client:
+                        r_manual = client.post("/api/shadow/verify-surplus", json={})
+                        r_status = client.get("/api/shadow/status")
+                        sj = r_status.json() if r_status.status_code == 200 else {}
+                        n_verify_jobs = 0
+                        c2 = _scon(shadow_path)
+                        try:
+                            n_verify_jobs = int(c2.execute(
+                                "SELECT COUNT(*) FROM shadow_jobs WHERE job_type='verify_surplus' "
+                                "AND status IN ('queued','running')").fetchone()[0] or 0)
+                        finally:
+                            c2.close()
+                        check("A01 手动抽验路由 409 + SHADOW_VERIFY_DISABLED；状态 reoon=null / can_run=false / 零调用",
+                              r_manual.status_code == 409
+                              and (r_manual.json() or {}).get("code") == "SHADOW_VERIFY_DISABLED"
+                              and (r_manual.json() or {}).get("error") == "SHADOW_VERIFY_DISABLED"
+                              and r_status.status_code == 200 and sj.get("reoon") is None
+                              and sj.get("verify_surplus_can_run") is False
+                              and sj.get("verification_policy") == "main_only"
+                              and sj.get("reoon_applicable") is False
+                              and calls["balance"] == 0 and calls["verify"] == 0,
+                              "manual=%s status_reoon=%s calls=%s" % (
+                                  r_manual.status_code, sj.get("reoon"), calls))
+                        check("A01 页面轮询/前端：无手动抽验按钮、无 verify-surplus 调用；contact_kind 筛选存在",
+                              (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8").find("shadow-btn-verify") < 0
+                              and "/api/shadow/verify-surplus" not in (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+                              and "shadow-filter-contact-kind" in (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8"))
+                        # 自动巡检（force 一次性链）不触发 verify
+                        c3 = _scon(shadow_path)
+                        try:
+                            n_v2_before = int(c3.execute(
+                                "SELECT COUNT(*) FROM shadow_jobs WHERE job_type='verify_surplus'").fetchone()[0] or 0)
+                            tick = sw43.autopilot_tick(c3, now=_dt(2026, 12, 25, 16, 0), force=True,
+                                                       db_path=shadow_path, main_db_path=dst,
+                                                       activity_path=out / "_shadow_a01.jsonl",
+                                                       runner=_bad_runner, balance_fn=_boom_balance)
+                            n_v2 = int(c3.execute(
+                                "SELECT COUNT(*) FROM shadow_jobs WHERE job_type='verify_surplus'").fetchone()[0] or 0)
+                        finally:
+                            c3.close()
+                        check("A01 自动巡检/一次性链无 verify_surplus 入队、零 Reoon 调用；普通雷达仍可运行",
+                              tick.get("ok") is True and n_v2 == n_v2_before
+                              and calls["balance"] == 0 and calls["verify"] == 0
+                              and ir43.run_radar_scan(shadow_db=shadow_path, main_db=dst,
+                                                      tavily_fn=lambda q: [], dry_run=True).get("ok") is True,
+                              "jobs_before=%s after=%s calls=%s" % (n_v2_before, n_v2, calls))
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    # ── A03–A06：5 档判定、E01–E16、主域去重、未完成不剪、渠道独立、卡池同口径 ──
+    print("\n[M30-B] A03/A04/A05/A06 探索判定与护栏")
+    with tempfile.TemporaryDirectory(prefix="wb_v43_a03_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(wbapp.SHADOW_DB)
+            _init_shadow(shadow_path, dst, tools)
+            con = _scon(shadow_path)
+            try:
+                mism = []
+                for vc in fx["verdict_cases"]:
+                    got = st43.evaluate_exploration_verdict(
+                        {k: vc[k] for k in ("Q", "N", "S", "R", "E", "F", "U")},
+                        phase=vc["phase"], bucket=vc["bucket"])
+                    if got.get("verdict") != vc["expected"] or got.get("rule_version") != "exploration_v2" \
+                            or got.get("verification_policy") != "main_only" \
+                            or got.get("verification_applicable") is not False:
+                        mism.append((vc["id"], got.get("verdict"), vc["expected"]))
+                check("A03 按 JSON E01–E16 驱动 exploration_v2：16/16 verdict 对齐，main_only 且不依赖 verified_ok",
+                      not mism and len(fx["verdict_cases"]) == 16, str(mism))
+
+                # E01 绿灯 fixture（2 家相关 + 1+ 可信邮箱，无 verified_ok）
+                bid = _add_batch(con, "LW-V43-E01", status="evaluated")
+                qids = [_add_query(con, bid, "industry/animatronics", "v43 e01 q%d" % i, "done") for i in range(4)]
+                cids = []
+                for i, root in enumerate(("v43-e01-a.example", "v43-e01-b.example")):
+                    cid = _ins_shadow(con, root, emails="buyer@" + root, fetched=1)
+                    _link(con, cid, qids[0])
+                    cid and cids.append(cid)
+                con.commit()
+                ev = st43.evaluate_batch(con, bid, write_event=True, activity_path=out / "_shadow_a03.jsonl",
+                                         main_db_path=dst)
+                check("A03 批次评估：R>=2+E>=1 无 Reoon 亦绿灯；counts/coverage/evidence_refs 齐全",
+                      ev.get("verdict") == "green" and ev.get("green_light") is True
+                      and ev.get("awaiting_verify") is False
+                      and ev.get("rule_version") == "exploration_v2"
+                      and (ev.get("counts") or {}).get("R") == 2
+                      and (ev.get("counts") or {}).get("E") == 2
+                      and "S_over_N" in (ev.get("coverage") or {})
+                      and len(ev.get("evidence_refs") or []) == 2
+                      and ev.get("verification_policy") == "main_only",
+                      "verdict=%s counts=%s" % (ev.get("verdict"), ev.get("counts")))
+                with patch.dict(os.environ, {"JIANBING_REPLY_AUTO_SYNC": "0", "JIANBING_SHADOW_WORKER": "0"}):
+                    with TestClient(wbapp.app) as client:
+                        detail = client.get("/api/shadow/batches/%s" % bid).json()
+                        forest = client.get("/api/shadow/forest").json()
+                        cards = client.get("/api/shadow/cards", params={"contact_kind": "email"}).json().get("items") or []
+                        bad_ck = client.get("/api/shadow/cards", params={"contact_kind": "bogus"})
+                node = _walk_node(forest, "industry/animatronics")
+                pq = (detail.get("queries") or [])
+                check("A03 批次详情/单词/森林/卡池共用 exploration_v2 口径（无 verified_ok 硬依赖）",
+                      (detail.get("evaluation") or {}).get("verdict") == "green"
+                      and all(q.get("rule_version") == "exploration_v2" for q in pq)
+                      and any(q.get("verdict") == "green" for q in pq)
+                      and node is not None and node.get("verdict") == "green"
+                      and node.get("rule_version") == "exploration_v2"
+                      and len(cards) >= 2 and all(c.get("rule_version") == "exploration_v2"
+                                                  and c.get("verification_policy") == "main_only"
+                                                  and c.get("contact_kind") == "email" for c in cards[:2])
+                      and bad_ck.status_code == 400,
+                      "detail=%s pq=%s node=%s cards=%d" % (
+                          (detail.get("evaluation") or {}).get("verdict"),
+                          [q.get("verdict") for q in pq], node.get("verdict") if node else None, len(cards)))
+
+                # 表单/推断邮箱不能冒充可联系邮箱（E02/E13）
+                bid2 = _add_batch(con, "LW-V43-FORM", status="evaluated")
+                q2 = _add_query(con, bid2, "industry/animatronics", "v43 form q0", "done")
+                c_form = _ins_shadow(con, "v43-form.example", emails="", verified_email="",
+                                     verify_status="", contact_url="https://v43-form.example/contact")
+                c_guess = _ins_shadow(con, "v43-guess.example", emails="guess@v43-guess.example",
+                                      verified_email="", verify_status="catch_all")
+                _link(con, c_form, q2); _link(con, c_guess, q2)
+                con.commit()
+                evf = st43.evaluate_batch(con, bid2, write_event=False, main_db_path=dst)
+                check("A03 表单可联系不冒充邮箱、推断/catch_all 地址不计 E → yellow 非 green",
+                      (evf.get("counts") or {}).get("E") == 0
+                      and (evf.get("counts") or {}).get("F") >= 1
+                      and evf.get("verdict") == "yellow" and evf.get("green_light") is False,
+                      "verdict=%s counts=%s" % (evf.get("verdict"), evf.get("counts")))
+
+                # A04：同公司两个子域 + 两关键词 + 多条邮箱 → 主域计一次；E/F 可重合不重复
+                bid4 = _add_batch(con, "LW-V43-A04", status="evaluated")
+                q41 = _add_query(con, bid4, "industry/animatronics", "v43 a04 q1", "done")
+                q42 = _add_query(con, bid4, "industry/animatronics", "v43 a04 q2", "done")
+                c_a4a = _ins_shadow(con, "shop.same-a04.example", root_domain="", domain="shop.same-a04.example",
+                                    emails="sales@same-a04.example, buyer@same-a04.example",
+                                    contact_url="https://same-a04.example/contact")
+                c_a4b = _ins_shadow(con, "api.same-a04.example", root_domain="", domain="api.same-a04.example",
+                                    emails="info@same-a04.example")
+                _link(con, c_a4a, q41); _link(con, c_a4b, q42)
+                con.commit()
+                ev4 = st43.evaluate_batch(con, bid4, write_event=False, main_db_path=dst)
+                check("A04 同公司两子域/两关键词/多邮箱按主域计一次；E/F 可重合联系并集不重复",
+                      (ev4.get("counts") or {}).get("N") == 1
+                      and (ev4.get("counts") or {}).get("S") == 1
+                      and (ev4.get("counts") or {}).get("R") == 1
+                      and (ev4.get("counts") or {}).get("E") == 1
+                      and (ev4.get("counts") or {}).get("F") == 1
+                      and len(ev4.get("evidence_refs") or []) == 1
+                      and all(q.get("counts", {}).get("N") == 1 for q in ev4.get("per_query") or []),
+                      "counts=%s refs=%d" % (ev4.get("counts"), len(ev4.get("evidence_refs") or [])))
+
+                # A05 + A06：未完成不剪、渠道独立、旧规则不剪
+                def _prune_probe(code, bucket="terminal", status="evaluated", qstatuses=("done", "done", "done"),
+                                 cand_bucket="hard_reject", n_cands=15):
+                    b = _add_batch(con, code, bucket=bucket, status=status)
+                    qs = [_add_query(con, b, "industry/animatronics", code + " q%d" % i, st)
+                          for i, st in enumerate(qstatuses)]
+                    cids = []
+                    for i in range(n_cands):
+                        root = "%s-%02d.example" % (code.lower().replace("_", "-"), i)
+                        cid = _ins_shadow(con, root, bucket=cand_bucket, f_what="", f_hook="", f_pain="",
+                                          fetched=1)
+                        if qs:
+                            _link(con, cid, qs[i % len(qs)])
+                        cids.append(cid)
+                    con.execute("INSERT INTO living_water_events(batch_id,tree_node_id,stage,actor,created_at) "
+                                "VALUES (?, 'industry/animatronics', 'approve', 'autopilot', '2026-12-25T10:00:00')",
+                                (b,))
+                    con.commit()
+                    return b
+                b_nocand = _prune_probe("LW-V43-NOCAND", qstatuses=("done", "done", "done"), n_cands=0)
+                b_found = _prune_probe("LW-V43-PROV", qstatuses=("done", "done", "failed"), n_cands=15)
+                b_stopped = _prune_probe("LW-V43-STOPPED", status="stopped", qstatuses=("done", "done", "done"))
+                b_chan = _prune_probe("LW-V43-CHAN", bucket="channel", cand_bucket="hard_reject", n_cands=15)
+                actions5 = []
+                sw43._autopilot_prune_zero_live(con, {"auto_prune_zero_live": True},
+                                                out / "_shadow_a05.jsonl", actions5, main_db_path=dst)
+                # 渠道实际产出（E06/E16）：渠道独立判定绿灯，终端 0 不算失败
+                bid6 = _add_batch(con, "LW-V43-A06", bucket="channel", status="evaluated")
+                q6 = _add_query(con, bid6, "industry/animatronics", "v43 channel q0", "done")
+                for root in ("v43-chan-a.example", "v43-chan-b.example", "v43-chan-c.example"):
+                    cid = _ins_shadow(con, root, bucket="channel_parked", emails="sales@" + root)
+                    _link(con, cid, q6)
+                con.commit()
+                ev6 = st43.evaluate_batch(con, bid6, write_event=False, main_db_path=dst)
+                actions6 = []
+                sw43._autopilot_prune_zero_live(con, {"auto_prune_zero_live": True},
+                                                out / "_shadow_a06.jsonl", actions6, main_db_path=dst)
+                statuses = {}
+                for code_b in (b_nocand, b_found, b_stopped, b_chan):
+                    statuses[code_b] = dict(con.execute(
+                        "SELECT status FROM living_water_batches WHERE id=?", (code_b,)).fetchone()).get("status")
+                reasons5 = [(a.get("batch_id"), a.get("reason")) for a in actions5 if a.get("action") == "prune_skipped"]
+                stopped_any = [a for a in actions5 if a.get("action") == "pruned_zero_live"]
+                with patch.object(st43, "evaluate_batch", return_value={
+                        "rule_version": "legacy_v1", "phase": "complete", "bucket": "terminal",
+                        "verdict": "red", "metrics": {"queries_done": 3, "live_terminal": 0},
+                        "counts": {"R": 0}}):
+                    act_legacy = []
+                    sw43._autopilot_prune_zero_live(con, {"auto_prune_zero_live": True},
+                                                    out / "_shadow_a05.jsonl", act_legacy, main_db_path=dst)
+                check("A05 无关联候选/失败词/人工停止/旧规则不触发自动剪枝；A06 渠道零终端不误剪",
+                      statuses.get(b_nocand) == "evaluated" and statuses.get(b_found) == "evaluated"
+                      and statuses.get(b_stopped) == "stopped" and statuses.get(b_chan) == "evaluated"
+                      and not stopped_any
+                      and any(b == b_found and "phase" in str(r) for b, r in reasons5)
+                      and any(b == b_chan and ("channel" in str(r) or "verdict" in str(r)) for b, r in reasons5)
+                      and any(a.get("action") == "prune_skipped" and "rule_version" in str(a.get("reason"))
+                              for a in act_legacy),
+                      "statuses=%s reasons=%s legacy=%s" % (statuses, reasons5, act_legacy))
+                check("A06 渠道批次独立判定：R_channel>=2+E>=1 绿灯，live_terminal=0 不误判；不进入终端剪枝",
+                      ev6.get("verdict") == "green" and ev6.get("bucket") == "channel"
+                      and (ev6.get("counts") or {}).get("R") == 3
+                      and (ev6.get("counts") or {}).get("E") == 3
+                      and (ev6.get("metrics") or {}).get("live_terminal") == 0
+                      and all(a.get("action") != "pruned_zero_live" for a in actions6),
+                      "verdict=%s bucket=%s counts=%s live=%s" % (
+                          ev6.get("verdict"), ev6.get("bucket"), ev6.get("counts"),
+                          (ev6.get("metrics") or {}).get("live_terminal")))
+            finally:
+                con.close()
+
+    # ── A07/A08/A09：晋升边界、旧历史不覆写、主库/历史重复排重 ──
+    print("\n[M30-C] A07/A08/A09 晋升/旧历史/去重")
+    with tempfile.TemporaryDirectory(prefix="wb_v43_a07_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(wbapp.SHADOW_DB)
+            _init_shadow(shadow_path, dst, tools)
+            mcon0 = sqlite3.connect(str(dst)); mcon0.row_factory = sqlite3.Row
+            existing_root = str(mcon0.execute(
+                "SELECT root_domain FROM candidates WHERE COALESCE(root_domain,'')<>'' LIMIT 1").fetchone()[0])
+            main_count0 = int(mcon0.execute("SELECT COUNT(*) FROM candidates").fetchone()[0])
+            main_hash0 = hashlib.sha256(dst.read_bytes()).hexdigest()
+            mcon0.close()
+            con = _scon(shadow_path)
+            try:
+                ca = _ins_shadow(con, "v43-promo-a.example", score=10, emails="sales@v43-promo-a.example",
+                                 verified_email="alice@v43-promo-a.example", verify_status="safe",
+                                 verified_on="2026-12-23", verify_note="old verify")
+                cb = _ins_shadow(con, "v43-promo-form.example", score=9, emails="", verified_email="",
+                                 verify_status="", contact_url="https://v43-promo-form.example/contact",
+                                 servo_hits=9)
+                cc = _ins_shadow(con, existing_root, score=8, emails="x@" + existing_root,
+                                 verified_email="x@" + existing_root, verify_status="safe")
+                cd = _ins_shadow(con, "v43-promo-china.example", score=7, location="中国")
+                ce = _ins_shadow(con, "v43-promo-feetech.example", score=6, location="德国",
+                                 f_what="FEETECH 欧洲经销商，主营舵机")
+                cf = _ins_shadow(con, "v43-promo-rejected.example", score=5, status="rejected")
+                legacy_card = _ins_shadow(con, "v43-legacy-card.example", score=4,
+                                          emails="", verified_email="legacy@v43-legacy-card.example",
+                                          verify_status="safe", verified_on="2026-12-20")
+                conn = con
+                bid_leg = _add_batch(conn, "LW-V43-LEGACY", status="evaluated")
+                q_leg = _add_query(conn, bid_leg, "industry/animatronics", "v43 legacy q", "done")
+                c_leg = _ins_shadow(conn, "v43-legacy-batch.example", score=5,
+                                    emails="sales@v43-legacy-batch.example",
+                                    verified_email="sales@v43-legacy-batch.example", verify_status="safe")
+                _link(conn, c_leg, q_leg)
+                conn.execute(
+                    "INSERT INTO living_water_events(batch_id,tree_node_id,stage,actor,note,metric_json,created_at) "
+                    "VALUES (?, 'industry/animatronics', 'evaluate', 'legacy', 'old', ?, '2026-12-24T10:00:00')",
+                    (bid_leg, json.dumps({"metrics": {"live_terminal": 2, "with_email": 2, "verified_ok": 0},
+                                          "green_light": False, "ready_state": "awaiting_verify"},
+                                         ensure_ascii=False)))
+                conn.commit()
+                old_ev = dict(conn.execute(
+                    "SELECT id, metric_json, created_at FROM living_water_events WHERE batch_id=? "
+                    "AND stage='evaluate' ORDER BY id LIMIT 1", (bid_leg,)).fetchone())
+                with patch.dict(os.environ, {"JIANBING_REPLY_AUTO_SYNC": "0", "JIANBING_SHADOW_WORKER": "0"}):
+                    with TestClient(wbapp.app) as client:
+                        r_before = client.get("/api/shadow/cards").json().get("items") or []
+                        r_email = client.get("/api/shadow/cards", params={"contact_kind": "email"}).json().get("items") or []
+                        r_form = client.get("/api/shadow/cards", params={"contact_kind": "form"}).json().get("items") or []
+                        r_none = client.get("/api/shadow/cards", params={"contact_kind": "none"}).json().get("items") or []
+                        r_ver = client.get("/api/shadow/cards", params={"verified_only": "true"}).json().get("items") or []
+                        mcon1 = sqlite3.connect(str(dst))
+                        cnt_read = int(mcon1.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]); mcon1.close()
+                        hash_read = hashlib.sha256(dst.read_bytes()).hexdigest()
+                        check("A07 卡池只读零写主库；contact_kind email/form/none 生效，历史 verified_only 保留",
+                              cnt_read == main_count0 and hash_read == main_hash0
+                              and any(c["id"] == ca for c in r_email) and any(c["id"] == cb for c in r_form)
+                              and any(c["id"] == cd for c in r_none)
+                              and any(c["id"] == legacy_card for c in r_ver),
+                              "count=%s/%s email=%d form=%d none=%d" % (
+                                  cnt_read, main_count0, len(r_email), len(r_form), len(r_none)))
+                        r_prom_a = client.post("/api/shadow/cards/%s/promote" % ca,
+                                               json={"confirm": True, "note": "A07 晋升"})
+                        r_prom_b = client.post("/api/shadow/cards/%s/promote" % cb,
+                                               json={"confirm": True, "note": "A07 表单"})
+                        r_dup_a = client.post("/api/shadow/cards/%s/promote" % ca, json={"confirm": True})
+                        r_dup_c = client.post("/api/shadow/cards/%s/promote" % cc, json={"confirm": True})
+                        r_bad_d = client.post("/api/shadow/cards/%s/promote" % cd, json={"confirm": True})
+                        r_bad_e = client.post("/api/shadow/cards/%s/promote" % ce, json={"confirm": True})
+                        r_bad_f = client.post("/api/shadow/cards/%s/promote" % cf, json={"confirm": True})
+                    ra = r_prom_a.json() if r_prom_a.status_code == 200 else {}
+                    rb = r_prom_b.json() if r_prom_b.status_code == 200 else {}
+                    mcon = sqlite3.connect(str(dst)); mcon.row_factory = sqlite3.Row
+                    row_a = dict(mcon.execute("SELECT * FROM candidates WHERE id=?",
+                                              (ra.get("main_candidate_id"),)).fetchone() or {})
+                    row_b = dict(mcon.execute("SELECT * FROM candidates WHERE id=?",
+                                              (rb.get("main_candidate_id"),)).fetchone() or {})
+                    main_count1 = int(mcon.execute("SELECT COUNT(*) FROM candidates").fetchone()[0])
+                    select_ids = {int(r["id"]) for r in daily_card.select(mcon, 0, "2026-12-25")}
+                    form_ids = {int(r["id"]) for r in daily_card.select_form(mcon, "2026-12-25")}
+                    mcon.close()
+
+                    def _forbidden_ok(rr_resp):
+                        return rr_resp.status_code in (400, 409)
+                    check("A07 正常晋升：复制来源证据与地址，清空正式验活标识/时间，落主轨待验不直接入可发池",
+                          r_prom_a.status_code == 200 and ra.get("verification_reset") is True
+                          and ra.get("requires_main_verify") is True and ra.get("contact_kind") == "email"
+                          and row_a.get("source") == "shadow_promoted"
+                          and row_a.get("status") == "enriched" and row_a.get("fetched") == 1
+                          and row_a.get("delivered_on") in (None, "") and row_a.get("sent_on") in (None, "")
+                          and "alice@v43-promo-a.example" in str(row_a.get("emails") or "")
+                          and "sales@v43-promo-a.example" in str(row_a.get("emails") or "")
+                          and (row_a.get("verified_email") or "") == ""
+                          and (row_a.get("verify_status") or "") == ""
+                          and (row_a.get("verified_on") or "") == ""
+                          and (row_a.get("email_status") or "") == ""
+                          and ra.get("main_candidate_id") not in select_ids,
+                          "row=%s" % {k: row_a.get(k) for k in ("emails", "verified_email", "verify_status", "verified_on", "emails")})
+                    check("A07 仅表单晋升：form_only 落主轨表单待办，无假邮箱/无验活标识",
+                          r_prom_b.status_code == 200 and rb.get("form_only") is True
+                          and rb.get("requires_main_verify") is False and rb.get("contact_kind") == "form"
+                          and (row_b.get("emails") or "") == ""
+                          and (row_b.get("verified_email") or "") == ""
+                          and (row_b.get("verify_status") or "") == ""
+                          and rb.get("main_candidate_id") in form_ids,
+                          "row_b=%s" % {k: row_b.get(k) for k in ("emails", "verified_email", "verify_status")})
+                    check("A07 重复晋升/同域已在主库/禁区/红线/历史拒绝全部拦截，主库只增 2 条",
+                          r_dup_a.status_code == 409 and r_dup_c.status_code == 409
+                          and r_bad_d.status_code == 400 and r_bad_e.status_code == 400
+                          and r_bad_f.status_code == 400
+                          and main_count1 == main_count0 + 2,
+                          "codes=%s count=%s/%s" % (
+                              [r_dup_a.status_code, r_dup_c.status_code, r_bad_d.status_code,
+                               r_bad_e.status_code, r_bad_f.status_code], main_count1, main_count0 + 2))
+
+                    # A08：旧事件不被覆写；新评估写 exploration_v2；旧 verified_ok 可读
+                    ev_leg = st43.evaluate_batch(conn, bid_leg, write_event=True,
+                                                 activity_path=out / "_shadow_a08.jsonl", main_db_path=dst)
+                    ev_rows = [dict(r) for r in conn.execute(
+                        "SELECT id, metric_json, created_at FROM living_water_events WHERE batch_id=? "
+                        "AND stage='evaluate' ORDER BY id", (bid_leg,)).fetchall()]
+                    new_ev = [x for x in ev_rows if x["id"] != old_ev["id"]]
+                    check("A08 旧 evaluate 历史事件不覆写；旧 verified_ok 保留可读，新评估按 exploration_v2 追加",
+                          any(x["id"] == old_ev["id"] and x["metric_json"] == old_ev["metric_json"]
+                              and x["created_at"] == old_ev["created_at"] for x in ev_rows)
+                          and len(new_ev) == 1
+                          and '"exploration_v2"' in (new_ev[0]["metric_json"] or "")
+                          and (ev_leg.get("metrics") or {}).get("verified_ok") == 1
+                          and ev_leg.get("verdict") == "yellow"
+                          and ev_leg.get("verification_policy") == "main_only"
+                          and any(c["id"] == legacy_card for c in r_before),
+                          "events=%d verdict=%s old_ok=%s" % (
+                              len(ev_rows), ev_leg.get("verdict"), (ev_leg.get("metrics") or {}).get("verified_ok")))
+
+                    # A09：主库已存在域 + 跨批历史重复域排重
+                    conn.execute("INSERT OR IGNORE INTO tree_nodes(id,trunk,parent_id,level,label,status,"
+                                 "origin,hypothesis,weight,created_at,updated_at) VALUES "
+                                 "('industry/a09b','industry','industry','branch','A09 B枝','active','test','',1.0,"
+                                 "'2026-12-25T10:00:00','2026-12-25T10:00:00')")
+                    bA = _add_batch(conn, "LW-V43-DEDUPE-A", status="evaluated")
+                    qa1 = _add_query(conn, bA, "industry/animatronics", "v43 dedupe A1", "done")
+                    c_main = cc  # A07 已在影子库放入同域候选（已在主库），复用避免 unique 冲突
+                    c_hist = _ins_shadow(conn, "v43-hist-repeat.example", emails="h@v43-hist-repeat.example")
+                    c_newa = _ins_shadow(conn, "v43-new-a.example", emails="a@v43-new-a.example")
+                    _link(conn, c_main, qa1); _link(conn, c_hist, qa1); _link(conn, c_newa, qa1)
+                    conn.commit()
+                    evA = st43.evaluate_batch(conn, bA, write_event=False, main_db_path=dst)
+                    ddA = evA.get("domain_dedupe") or {}
+                    bB = _add_batch(conn, "LW-V43-DEDUPE-B", status="evaluated")
+                    qb = _add_query(conn, bB, "industry/animatronics", "v43 dedupe B1", "done")
+                    c_newb = _ins_shadow(conn, "v43-new-b.example", emails="b@v43-new-b.example")
+                    _link(conn, c_hist, qb, tid="industry/a09b"); _link(conn, c_newb, qb)
+                    conn.commit()
+                    evB = st43.evaluate_batch(conn, bB, write_event=False, main_db_path=dst)
+                    ddB = evB.get("domain_dedupe") or {}
+                    check("A09 主库已存在/历史重复域单列可查不计新 N；跨批重叠明确交集批次与排除差值",
+                          existing_root in (ddA.get("main_duplicate_domains") or [])
+                          and "v43-hist-repeat.example" not in (ddA.get("historical_repeat_domains") or [])
+                          and ddA.get("raw_domains") == 3 and ddA.get("new_domains") == 2
+                          and ddA.get("delta_after_exclusion") == 1
+                          and (ddA.get("reasons") or {}).get(existing_root) == "main_existing"
+                          and "v43-hist-repeat.example" in (ddB.get("historical_repeat_domains") or [])
+                          and (ddB.get("overlap_batches") or {}).get("v43-hist-repeat.example") == [bA]
+                          and ddB.get("raw_domains") == 2 and ddB.get("new_domains") == 1
+                          and ddB.get("delta_after_exclusion") == 1
+                          and (ddB.get("reasons") or {}).get("v43-hist-repeat.example") == "historical_repeat"
+                          and (evA.get("counts") or {}).get("N") == 2
+                          and (evB.get("counts") or {}).get("N") == 1,
+                          "A=%s B=%s" % (ddA, ddB))
+            finally:
+                con.close()
+
+    # ── C01：首页总控库存口径与 plan.py 完全一致 ──
+    print("\n[M30-C01] C01 首页库存传参修复")
+    with tempfile.TemporaryDirectory(prefix="wb_v43_c01_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            inv = dict(fx["fixture_inventory"]["pools"])
+            fake_pools = (120, 35, 35, 68, 22)
+            fake_quota = {"daily": 30, "instant": 5, "ok": True, "key_count": 3}
+            with patch.object(wbapp.plan_tool, "inventory_pools", return_value=inv), \
+                    patch.object(wbapp.plan_tool, "pool_counts", return_value=fake_pools), \
+                    patch.object(wbapp, "_get_quota", return_value=fake_quota):
+                with TestClient(wbapp.app) as client:
+                    r_ov = client.get("/api/overview")
+                    data = r_ov.json() if r_ov.status_code == 200 else {}
+                mode_name = (data.get("mode") or {}).get("name")
+                mode_cfg = (data.get("mode") or {}).get("cfg") or {}
+                sim = data.get("delivery_simulation") or {}
+                direct = wbapp.plan_tool.build_plan(
+                    mode_name, mode_cfg, fake_pools[0], fake_pools[1], fake_pools[2],
+                    fake_pools[3], fake_pools[4], fake_quota["daily"], fake_quota["instant"],
+                    fake_quota["ok"], fake_quota["key_count"], pools=inv,
+                    sim=dict(sim, is_estimate=False))
+            plan_txt = "|".join(data.get("plan") or [])
+            check("C01 overview 传完整 pools：非特效 2/特效 33/渠道 68/通配 45，满额 2 批，五批缺 3 家；旧字段兼容",
+                  r_ov.status_code == 200 and data.get("inventory") == inv
+                  and data.get("non_anim_terminal_stock") == 2
+                  and sim.get("full_days") == 2 and sim.get("non_anim_gap_5d") == 3
+                  and {"raw", "verify", "inv_terminal", "inv_channel", "catch_all_terminal"}
+                  <= set((data.get("pools") or {}).keys())
+                  and "非特效终端 2" in plan_txt and "特效终端 33" in plan_txt
+                  and "渠道 68" in plan_txt and "通配候补 45" in plan_txt
+                  and "满额可出 2 天" in plan_txt and "缺非特效终端 3 家" in plan_txt
+                  and data.get("plan") == direct,
+                  "sim=%s plan=%s" % (sim, plan_txt[:180]))
+
+    # ── A10–A12：winner selection 合成夹具 + 降级/告警/上限 ──
+    print("\n[M30-D] A10/A11/A12 需求优先选样")
+    with tempfile.TemporaryDirectory(prefix="wb_v43_win_", ignore_cleanup_errors=True) as tmp:
+        ws_fx = fx["winner_selection"]
+        md = Path(tmp) / "mini_a10.db"
+        cands = [{"id": c[0], "domain": c[1], "root_domain": c[1], "bucket": c[2], "score": c[3]}
+                 for c in ws_fx["candidates"]]
+        fbs = [{"id": f[0], "candidate_id": f[1], "opp_stage": f[2], "opp_need": f[3]}
+               for f in ws_fx["feedback"]]
+        _mini_db(md, cands, fbs)
+        got = {str(lim): [r["id"] for r in sdb43.read_winner_candidates(md, limit=lim)]
+               for lim in (1, 2, 5, 6)}
+        check("A10 合成夹具：6 高分终端 vs 3 有效商机，limit=1/2/5/6 顺序与基线一致，低分需求先入",
+              got == {k: v for k, v in ws_fx["expected"].items()}
+              and got["5"] == [203, 202, 201, 102, 101]
+              and got["6"] == [203, 202, 201, 102, 101, 104],
+              str(got))
+        prod_top6 = sdb43.read_winner_candidates(PROD_DB, limit=6)
+        prod_top5 = sdb43.read_winner_candidates(PROD_DB, limit=5)
+        prod_all = sdb43.read_winner_candidates(PROD_DB, limit=50)
+        prod_demand_all = [r for r in prod_all if r.get("sample_kind") == "demand"]
+        prod_ids6 = [r["id"] for r in prod_top6]
+        prod_ids5 = [r["id"] for r in prod_top5]
+        check("A10 封存快照只读核对：全部真实需求稳定进入影子 Top6 与雷达 Top5，分桶/阶段保留",
+              len(prod_demand_all) >= 3
+              and all(int(r["id"]) in prod_ids6 and int(r["id"]) in prod_ids5 for r in prod_demand_all)
+              and all(r.get("sample_kind") == "demand" and r.get("opp_stage") for r in prod_top6[:len(prod_demand_all)])
+              and any(r.get("bucket") == "channel_parked" for r in prod_demand_all)
+              and all(r.get("sample_kind") in ("demand", "profile") for r in prod_top6),
+              "demand=%s top6=%s" % (
+                  [(r["id"], r.get("bucket"), r.get("opp_stage")) for r in prod_demand_all],
+                  [(r["id"], r.get("sample_kind")) for r in prod_top6]))
+
+        # A11 variant_A11 + 边界（普通回执/空阶段/重复阶段/拒绝/禁区）
+        md2 = Path(tmp) / "mini_a11.db"
+        v = ws_fx["variant_A11"]
+        cands2 = list(cands) + [{"id": c[0], "domain": c[1], "root_domain": c[1], "bucket": c[2], "score": c[3]}
+                                for c in v["append_candidates"]]
+        fbs2 = list(fbs) + [{"id": f[0], "candidate_id": f[1], "opp_stage": f[2], "opp_need": f[3]}
+                            for f in v["append_feedback"]]
+        _mini_db(md2, cands2, fbs2)
+        got_v = [r["id"] for r in sdb43.read_winner_candidates(md2, limit=5)]
+        md3 = Path(tmp) / "mini_a11_edge.db"
+        cands3 = [
+            {"id": 301, "root_domain": "", "domain": "www.dup-edge.example", "bucket": "terminal", "score": 30},
+            {"id": 302, "root_domain": "", "domain": "dup-edge.example", "bucket": "terminal", "score": 29},
+            {"id": 303, "root_domain": "receipt-only.example", "domain": "receipt-only.example", "bucket": "terminal", "score": 28},
+            {"id": 304, "root_domain": "stage-repeat.example", "domain": "stage-repeat.example", "bucket": "terminal", "score": 1},
+            {"id": 305, "root_domain": "rejected-demand.example", "domain": "rejected-demand.example", "bucket": "terminal", "score": 40, "status": "rejected"},
+            {"id": 306, "root_domain": "banned-demand.example", "domain": "banned-demand.example", "bucket": "terminal", "score": 39, "location": "中国"},
+            {"id": 307, "root_domain": "profile-top.example", "domain": "profile-top.example", "bucket": "terminal", "score": 20},
+        ]
+        fbs3 = [
+            {"id": 41, "candidate_id": 301, "opp_stage": "要求试样", "opp_need": "早先"},
+            {"id": 42, "candidate_id": 302, "opp_stage": "关闭", "opp_need": ""},
+            {"id": 43, "candidate_id": 303, "opp_stage": "要求试样", "opp_need": "需求X"},
+            {"id": 44, "candidate_id": 303, "opp_stage": "", "opp_need": "", "result": "回复"},
+            {"id": 45, "candidate_id": 304, "opp_stage": "要求试样", "opp_need": "旧"},
+            {"id": 46, "candidate_id": 304, "opp_stage": "技术验证", "opp_need": "新"},
+            {"id": 47, "candidate_id": 305, "opp_stage": "要求试样", "opp_need": "拒绝"},
+            {"id": 48, "candidate_id": 306, "opp_stage": "要求试样", "opp_need": "禁区"},
+        ]
+        _mini_db(md3, cands3, fbs3)
+        rows3 = sdb43.read_winner_candidates(md3, limit=10)
+        ids3 = [r["id"] for r in rows3]
+        check("A11 同域先试样后关闭/暂缓不从画像回流；拒绝/禁区不入；空阶段不覆盖、重复阶段取最新",
+              got_v == v["expected_limit_5"]
+              and 301 not in ids3 and 302 not in ids3 and 305 not in ids3 and 306 not in ids3
+              and any(r["id"] == 303 and r.get("sample_kind") == "demand"
+                      and r.get("opp_stage") == "要求试样" for r in rows3)
+              and any(r["id"] == 304 and r.get("sample_kind") == "demand"
+                      and r.get("opp_stage") == "技术验证" for r in rows3)
+              and 307 in ids3,
+              "variant=%s edge=%s" % (got_v, [(r["id"], r.get("sample_kind"), r.get("opp_stage")) for r in rows3]))
+
+        # A12 降级/告警/无写主库/上限
+        md_nofb = Path(tmp) / "mini_nofb.db"
+        _mini_db(md_nofb, cands[:3], [], with_fb=False)
+        r_nofb = sdb43.read_winner_candidates(md_nofb, limit=5)
+        w_nofb = list(sdb43.LAST_WINNER_SELECTION_WARNINGS)
+        md_oldcols = Path(tmp) / "mini_oldcols.db"
+        _mini_db(md_oldcols, cands[:3], [{"id": 1, "candidate_id": 101, "result": "回复"}], opp_cols=False)
+        r_oldcols = sdb43.read_winner_candidates(md_oldcols, limit=5)
+        w_oldcols = list(sdb43.LAST_WINNER_SELECTION_WARNINGS)
+        md_empty = Path(tmp) / "mini_no_demand.db"
+        _mini_db(md_empty, cands[:3], [])
+        r_empty = sdb43.read_winner_candidates(md_empty, limit=5)
+        w_empty = list(sdb43.LAST_WINNER_SELECTION_WARNINGS)
+        missing_path = Path(tmp) / "does_not_exist.db"
+        miss_err = None
+        try:
+            sdb43.read_winner_candidates(missing_path, limit=5)
+        except (sqlite3.Error, OSError) as e:
+            miss_err = e
+        miss_warn = list(sdb43.LAST_WINNER_SELECTION_WARNINGS)
+        mw_missing = st43._main_winners(missing_path, limit=5)
+        mw_warn = list(st43.LAST_WINNER_WARNINGS)
+        md2_hash_before = hashlib.sha256(md2.read_bytes()).hexdigest()
+        sdb43.read_winner_candidates(md2, limit=6)
+        md2_hash_after = hashlib.sha256(md2.read_bytes()).hexdigest()
+        two_class = sdb43.read_winner_candidates(md, limit=2)
+        check("A12 缺 feedback/缺 M37 列降级画像并告警；无商机仅画像；读取失败告警不静默；主库零写；限流两类各保 1 席",
+              all(r.get("sample_kind") == "profile" for r in r_nofb)
+              and any("feedback" in x for x in w_nofb)
+              and all(r.get("sample_kind") == "profile" for r in r_oldcols)
+              and any("M37" in x for x in w_oldcols)
+              and all(r.get("sample_kind") == "profile" for r in r_empty)
+              and w_empty == []
+              and miss_err is not None and any("读取失败" in x for x in miss_warn)
+              and mw_missing == [] and any("异常" in x for x in mw_warn)
+              and md2_hash_before == md2_hash_after
+              and len(two_class) == 2 and len({r.get("bucket") for r in two_class}) == 2
+              and all(r.get("sample_kind") == "demand" for r in two_class)
+              and {r.get("bucket") for r in two_class} == {"terminal", "channel_parked"},
+              "nofb=%s oldcols=%s miss=%s misswarn=%s two=%s" % (
+                  w_nofb, w_oldcols, bool(miss_err), miss_warn, [(r["id"], r.get("bucket")) for r in two_class]))
+
+    # ── A13/A14：双 AI 链路透传、脱敏、不泄漏、同假设新提案 ──
+    print("\n[M30-E] A13/A14 AI 投影/脱敏/同假设新提案")
+    with tempfile.TemporaryDirectory(prefix="wb_v43_ai_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(wbapp.SHADOW_DB)
+            _init_shadow(shadow_path, dst, tools)
+            mcon = sqlite3.connect(str(dst)); mcon.row_factory = sqlite3.Row
+            mcon.execute("DELETE FROM feedback")
+            mcon.execute("DELETE FROM candidate_nodes")
+            mcon.execute("DELETE FROM candidates")
+
+            def _main_c(cid, root, bucket, score, f_what="机器人整机", status="delivered"):
+                mcon.execute(
+                    "INSERT INTO candidates(id,source,handle,name,company,domain,root_domain,bucket,status,"
+                    "delivered_on,fetched,score,f_what,f_hook,f_pain,location,emails,verified_email,"
+                    "verify_status,website,tree_node_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (cid, "fixture", "h-" + root, "Demand " + root, "Demand Co " + root,
+                     root, root, bucket, status, "2026-12-20", 1, score, f_what,
+                     "缺舵机", "交期", "美国", "", "", "", "https://" + root, "industry/animatronics"))
+
+            def _main_fb(fid, cid, stage, need, result="", note=""):
+                mcon.execute(
+                    "INSERT INTO feedback(id,candidate_id,company,email,result,note,opp_stage,opp_need,"
+                    "next_action,next_follow_on,loss_reason,logged_at,draft_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (fid, cid, "", "", result, note, stage, need, "", "", "", "2026-12-25 10:00:00", 0))
+
+            _main_c(9901, "demand-a.example", "terminal", 5)
+            _main_c(9902, "demand-b.example", "channel_parked", 4)
+            _main_c(9903, "demand-c.example", "terminal", 3)
+            _main_c(9904, "profile-a.example", "terminal", 9, f_what="高分画像")
+            _main_c(9905, "profile-b.example", "terminal", 8, f_what="高分画像")
+            _main_c(9906, "profile-c.example", "terminal", 7, f_what="高分画像")
+            bad_need = "需要循环寿命测试 alice@secret.example \x07\x00 50pcs"
+            _main_fb(9901, 9901, "要求试样", bad_need)
+            _main_fb(9902, 9902, "技术验证", "渠道样品评估 https://internal.example/plan")
+            _main_fb(9903, 9903, "要求试样", "尺寸适配 \x1b[31m 联系 alice@x.example")
+            mcon.commit()
+            mcon.close()
+            main_hash_before_ai = hashlib.sha256(dst.read_bytes()).hexdigest()
+
+            con = _scon(shadow_path)
+            try:
+                ctx = st43.prepare_propose(con, "fission", target_tree_node_id="industry/animatronics",
+                                           hypothesis="A13 需求优先验证", count=4, main_db_path=dst)
+                sys_p, usr_p = st43.build_prompt(ctx)
+                payload = json.loads(usr_p[usr_p.find("{"):])
+                refs = payload.get("reference_winners_main") or []
+                demand = [w for w in refs if w.get("sample_kind") == "demand"]
+                prof = [w for w in refs if w.get("sample_kind") == "profile"]
+                blob = json.dumps(refs, ensure_ascii=False)
+                check("A13 影子提案 build_prompt：Top6 含 3 真实需求，分桶/阶段/≤120 脱敏摘要齐全，画像独立标记",
+                      len(refs) <= 6 and len(demand) == 3 and len(prof) >= 1
+                      and [w.get("opp_stage") for w in demand][:3] == ["要求试样", "技术验证", "要求试样"]
+                      and any(w.get("bucket") == "channel_parked" for w in demand)
+                      and all(w.get("need_summary") and len(w["need_summary"]) <= 120 for w in demand)
+                      and all("@" not in w.get("need_summary", "") and "\x07" not in w.get("need_summary", "")
+                              and "\x1b" not in w.get("need_summary", "") for w in demand)
+                      and all(w.get("opp_stage") == "" and w.get("need_summary") == "" for w in prof)
+                      and "alice@secret.example" not in usr_p and "\\u0007" not in usr_p
+                      and any("sample_kind=demand" in r for r in (payload.get("mode_rules") or [])),
+                      "demand=%s prof=%d keys=%s" % (
+                          [(w.get("id"), w.get("bucket"), w.get("opp_stage")) for w in demand],
+                          len(prof), sorted(refs[0].keys()) if refs else []))
+
+                # 雷达：winner_review + _proposal_prompt
+                sig_id = con.execute(
+                    "INSERT INTO intel_signals(source_type,title,summary,url,country,suggested_trunk,"
+                    "suggested_node,raw_json,status,created_at) VALUES ('expo','A13 signal','summary',"
+                    "'https://sig.example/a13','德国','policy_expo','policy_expo', '{}','new',"
+                    "'2026-12-25T10:00:00')").lastrowid
+                con.commit()
+                prep = ir43._prepare_signal_proposal(con, sig_id, main_db=dst)
+                _sys_p, radar_user = ir43._proposal_prompt(prep)
+                start = radar_user.find("{\n")
+                end = radar_user.rfind("\n</untrusted_reference>")
+                radar_payload = json.loads(radar_user[start:end])
+                rw = radar_payload.get("reference_winners_old_tree") or []
+                rw_demand = [w for w in rw if w.get("sample_kind") == "demand"]
+                radar_blob = json.dumps(rw, ensure_ascii=False)
+                check("A13 雷达 _proposal_prompt：reference_winners_old_tree ≤5 条、单条 ≤12 键，字段经清洗仍保留",
+                      len(rw) <= 5 and all(len(w) <= 12 for w in rw)
+                      and len(rw_demand) == 3
+                      and all(k in rw_demand[0] for k in ("bucket", "sample_kind", "opp_stage", "need_summary"))
+                      and "alice@secret.example" not in radar_blob and "\\u0007" not in radar_blob,
+                      "n=%d keys=%s" % (len(rw), [len(w) for w in rw]))
+
+                sigs = ir43._collect_signals(dst, lambda q: [], [0], [])
+                wr = [s for s in sigs if s.get("source_type") == "winner_review"]
+                ok_wr = len(wr) <= 5
+                wr_blob = ""
+                for s in wr:
+                    rawj = s.get("raw_json") or "{}"
+                    wr_blob += str(s.get("summary") or "") + rawj
+                    try:
+                        raw_obj = json.loads(rawj)
+                        cand = raw_obj.get("candidate") or {}
+                        ok_wr = ok_wr and len(cand) <= 12 and "opp_stage" in cand and "sample_kind" in cand
+                    except (TypeError, ValueError):
+                        ok_wr = False
+                check("A13 雷达 winner_review：优先阶段+脱敏需求；raw 仅安全投影，无邮箱/控制字符泄漏",
+                      bool(wr) and ok_wr
+                      and any("要求试样" in (s.get("summary") or "") or "技术验证" in (s.get("summary") or "") for s in wr)
+                      and "alice@secret.example" not in wr_blob and "\\u0007" not in wr_blob
+                      and "\\u001b" not in wr_blob,
+                      "n=%d blob=%s" % (len(wr), wr_blob[:160]))
+
+                # A14：已有 proposed 不被改写；同假设新提案走需求优先；参考公司不算新命中
+                old_ctx = st43.prepare_propose(con, "fission", target_tree_node_id="industry/animatronics",
+                                               hypothesis="同一 A14 假设", count=2, main_db_path=dst)
+                old_saved = st43.shadow_save_proposed_batch(
+                    con, old_ctx, {"queries": ["a14 old query 1", "a14 old query 2"]},
+                    activity_path=out / "_shadow_a14.jsonl")
+                old_bid = int(old_saved["batch"]["id"])
+                old_batch_row = dict(con.execute("SELECT * FROM living_water_batches WHERE id=?", (old_bid,)).fetchone())
+                old_q_rows = [dict(r) for r in con.execute(
+                    "SELECT * FROM query_queue WHERE batch_id=? ORDER BY id", (old_bid,)).fetchall()]
+                calls = []
+
+                def fake_llm(system, user):
+                    calls.append(user)
+                    return {"queries": ["robotics dental simulator manufacturer",
+                                        "underwater ROV thruster OEM"]}
+
+                new_ctx = st43.prepare_propose(con, "fission", target_tree_node_id="industry/animatronics",
+                                               hypothesis="同一 A14 假设", count=2, main_db_path=dst)
+                new_gen = st43.generate_propose_queries(new_ctx, llm_fn=fake_llm)
+                new_saved = st43.shadow_save_proposed_batch(
+                    con, new_ctx, new_gen, activity_path=out / "_shadow_a14.jsonl")
+                old_batch_after = dict(con.execute("SELECT * FROM living_water_batches WHERE id=?", (old_bid,)).fetchone())
+                old_q_after = [dict(r) for r in con.execute(
+                    "SELECT * FROM query_queue WHERE batch_id=? ORDER BY id", (old_bid,)).fetchall()]
+                # 参考公司不算新发现：影子同域候选被 main_duplicate 排重，不给绿灯
+                b_ref = _add_batch(con, "LW-V43-REF", status="evaluated")
+                q_ref = _add_query(con, b_ref, "industry/animatronics", "v43 ref q", "done")
+                c_ref = _ins_shadow(con, "demand-a.example", emails="sales@demand-a.example")
+                _link(con, c_ref, q_ref)
+                con.commit()
+                ev_ref = st43.evaluate_batch(con, b_ref, write_event=False, main_db_path=dst)
+                main_hash_after_ai = hashlib.sha256(dst.read_bytes()).hexdigest()
+                # 主轨选样逻辑未改：不读取 opp_stage 选样
+                lw_src = inspect.getsource(lw._winner_candidates)
+                check("A14 同假设新提案：旧 proposed 词/批次不变，新提案使用需求优先参考，仅 1 次生成请求",
+                      old_batch_row == old_batch_after and old_q_rows == old_q_after
+                      and len(calls) == 1
+                      and any(w.get("sample_kind") == "demand" for w in new_ctx.get("main_winners") or [])
+                      and any("sample_kind=demand" in c for c in calls)
+                      and len(new_saved.get("queries") or []) == 2,
+                      "old_same=%s/%s calls=%d new=%s" % (
+                          old_batch_row == old_batch_after, old_q_rows == old_q_after, len(calls),
+                          [(q.get("query")) for q in new_saved.get("queries") or []]))
+                check("A14 参考公司不算新命中；主轨 _winner_candidates 未改、主库零写入",
+                      (ev_ref.get("counts") or {}).get("N") == 0
+                      and "demand-a.example" in ((ev_ref.get("domain_dedupe") or {}).get("main_duplicate_domains") or [])
+                      and ev_ref.get("verdict") == "insufficient"
+                      and "opp_stage" not in lw_src
+                      and main_hash_before_ai == main_hash_after_ai,
+                      "counts=%s dedupe=%s main_same=%s" % (
+                          ev_ref.get("counts"), ev_ref.get("domain_dedupe"), main_hash_before_ai == main_hash_after_ai))
+            finally:
+                con.close()
+
+    prod_after = {str(x): _fp(x) for x in prod_files if Path(x).is_file()}
+    check("M30 A01–A14/C01 全程生产 leads.db / 生产活动日志零改动（size/mtime/sha256）",
+          prod_before == prod_after,
+          "changed=%s" % [k for k in set(prod_before) | set(prod_after) if prod_before.get(k) != prod_after.get(k)])
+
 def main():
     print("=== 工作台 M0 + M1 回归测试（临时库） ===")
     for fn in (test_file_lock, test_wal_concurrency, test_backup_db, test_feedback_migration,
@@ -9265,7 +10185,7 @@ def main():
                test_shadow_autopilot_chain_and_prune,
                test_shadow_review_fixes_m29,
                test_overview_lazy_fold_report_quota,
-               test_static_page_and_api_alignment, test_launcher_m4):
+               test_v43_s1_acceptance, test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

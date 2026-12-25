@@ -8,6 +8,7 @@
   且 approved/running）上限 2。
 """
 import json
+import logging
 import re
 import sqlite3
 import sys
@@ -28,6 +29,8 @@ from workbench import activity as wb_activity  # noqa: E402
 from workbench import shadow_db as sdb  # noqa: E402
 
 SHADOW_ACTIVITY_FILE = ROOT / "02-线索" / "_shadow_activity.jsonl"
+logger = logging.getLogger(__name__)
+LAST_WINNER_WARNINGS = []
 MAX_BATCH_WORDS = 6
 MIN_BATCH_WORDS = 1
 MAX_ACTIVE_SANDBOX = 2
@@ -472,9 +475,14 @@ def _merge_queries(*lists):
 
 
 def _main_winners(main_db_path, limit=6):
+    """主库赢家参考投影（v4.3 S1-A）：需求优先 + 画像补足；不含邮箱/联系人/原信/内部计划。"""
+    LAST_WINNER_WARNINGS.clear()
     try:
         rows = sdb.read_winner_candidates(main_db_path or sdb.MAIN_DB, limit=limit)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        msg = "read_winner_candidates 异常（%s: %s）" % (type(e).__name__, e)
+        LAST_WINNER_WARNINGS.append(msg)
+        logger.warning("shadow winner selection: %s", msg)
         rows = []
     out = []
     for r in rows:
@@ -484,9 +492,31 @@ def _main_winners(main_db_path, limit=6):
             v = {"id": r.get("id"), "name": r.get("name") or r.get("company") or "",
                  "company": r.get("company") or "", "domain": r.get("domain") or "",
                  "root_domain": r.get("root_domain") or "", "location": r.get("location") or "",
-                 "f_what": r.get("f_what") or "", "suppliers": r.get("suppliers") or ""}
-        v["source"] = "main"
-        out.append(v)
+                 "f_what": r.get("f_what") or "", "suppliers": r.get("suppliers") or "",
+                 "bucket": r.get("bucket") or "", "priority": ""}
+        kind = str(r.get("sample_kind") or "profile").strip().lower()
+        if kind not in ("demand", "profile"):
+            kind = "profile"
+        proj = {
+            "id": v.get("id"),
+            "name": v.get("name") or v.get("company") or "",
+            "company": v.get("company") or "",
+            "domain": v.get("domain") or "",
+            "root_domain": v.get("root_domain") or "",
+            "location": v.get("location") or "",
+            "f_what": v.get("f_what") or "",
+            "suppliers": v.get("suppliers") or "",
+            "bucket": v.get("bucket") or "",
+            "priority": v.get("priority") or "",
+            "source": "main",
+            "sample_kind": kind,
+            "opp_stage": str(r.get("opp_stage") or "").strip()[:40] if kind == "demand" else "",
+            "need_summary": (sdb.sanitize_need_summary(r.get("need_summary"), 120)
+                             if kind == "demand" else ""),
+        }
+        out.append(proj)
+        if len(out) >= int(limit):
+            break
     return out
 
 
@@ -751,6 +781,8 @@ def prepare_propose(con, mode, target_tree_node_id=None, parent_tree_node_id=Non
         "winners": main_winners + shadow_winners,
         "main_winners": main_winners,
         "shadow_winners": shadow_winners,
+        "winner_selection_warnings": (list(sdb.LAST_WINNER_SELECTION_WARNINGS)
+                                      + list(LAST_WINNER_WARNINGS)),
         "feedback": feedback,
         "avoid": avoid,
         "existing_queries": existing,
@@ -787,6 +819,7 @@ def build_prompt(ctx):
         "reference_winners_main": ctx.get("main_winners") or [],
         "reference_winners_shadow": ctx.get("shadow_winners") or [],
         "real_feedback_main": ctx.get("feedback") or [],
+        "winner_selection_warnings": ctx.get("winner_selection_warnings") or [],
         "avoid_stopped_batches": avoid.get("stopped_batches") or [],
         "shadow_pruned_nodes_must_avoid": avoid.get("shadow_pruned_nodes") or [],
         "shadow_pruned_query_nodes": avoid.get("shadow_pruned_query_nodes") or [],
@@ -806,6 +839,7 @@ def build_prompt(ctx):
         "搜索终端整机厂：优先行业产品词 + 商业实体锚点（manufacturer / OEM / studio / Hersteller / fabricant）；"
         "不要强行用引号绑死 \"servo motor\" / \"actuator\" 等内部零件词。",
         "禁止重复或高度仿写 existing_queries_must_not_duplicate 与 lexical_avoid_queries_must_avoid（词路跑偏的失败词）；必须避开 pruned_niche/stopped/0 产出方向；pruned_query 仅词法避坑不封杀赛道，可换词路重试。",
+        "reference_winners_main 中 sample_kind=demand 是主库人工维护的真实需求/商机（带 opp_stage 与脱敏 need_summary），同类需求优先；sample_kind=profile 只是画像参考，不能作为购买证据；终端试验不得把 channel_parked 渠道样本计为终端客户，渠道批次不得把终端样本计为渠道。",
         "不碰飞特 FEETECH 欧洲存量经销商；不主动开发敏感军用无人机。",
     ]
     if mode == "fission":
@@ -874,9 +908,31 @@ def generate_propose_queries(ctx, llm_fn=None):
 
 
 # ─────────────────────────── 指标 / 评估（影子库内，不调 daily_card） ───────────────────────────
+_MULTI_SUFFIX = {"co.uk", "org.uk", "com.au", "net.au", "co.jp", "co.nz", "com.br",
+                 "com.cn", "com.hk", "com.tw", "co.kr", "co.in", "com.tr", "com.mx",
+                 "co.za", "com.sg"}
+
+
+def _canonical_domain(value):
+    s = str(value or "").strip().lower().strip(".")
+    if not s:
+        return ""
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    s = s.split("/", 1)[0].split(":", 1)[0].strip(".")
+    if s.startswith("www."):
+        s = s[4:]
+    parts = [p for p in s.split(".") if p]
+    if len(parts) > 2:
+        tail2 = ".".join(parts[-2:])
+        if tail2 in _MULTI_SUFFIX and len(parts) >= 3:
+            return ".".join(parts[-3:])
+        return ".".join(parts[-2:])
+    return ".".join(parts)
+
+
 def _domain_of(r):
-    d = str(r.get("root_domain") or r.get("domain") or "").strip().lower()
-    return d[4:] if d.startswith("www.") else d
+    return _canonical_domain(r.get("root_domain") or r.get("domain") or "")
 
 
 def _is_reply_result(result):
@@ -934,20 +990,199 @@ def _shadow_noise_reason(row):
     return ""
 
 
-def _candidate_metrics(con, cand_ids):
+EXPLORATION_RULE_VERSION = "exploration_v2"
+VERIFICATION_POLICY = "main_only"
+
+
+def _safe_nonneg_int(value):
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def normalize_bucket(bucket):
+    b = str(bucket or "terminal").strip().lower()
+    if b in ("channel", "channel_parked", "channel-parked"):
+        return "channel"
+    return "terminal"
+
+
+def evaluate_exploration_verdict(counts, phase="complete", bucket="terminal",
+                                 evidence_refs=None):
+    """探索判定 v2（绿/黄/红/白/蓝 = green/yellow/red/insufficient/incomplete）。
+
+    纯函数：先看数据完整性(phase)，再看业务结论。规则版本 exploration_v2；
+    不依赖 Reoon/verified_ok；red 只建议停词，不自动剪行业/国家/需求子树。
+    """
+    c = counts or {}
+    Q = _safe_nonneg_int(c.get("Q", c.get("q", 0)))
+    N = _safe_nonneg_int(c.get("N", c.get("n", 0)))
+    S = _safe_nonneg_int(c.get("S", c.get("s", 0)))
+    R = _safe_nonneg_int(c.get("R", c.get("r", 0)))
+    E = _safe_nonneg_int(c.get("E", c.get("e", 0)))
+    F = _safe_nonneg_int(c.get("F", c.get("f", 0)))
+    U = _safe_nonneg_int(c.get("U", c.get("u", 0)))
+    if U == 0 and N > S:
+        U = N - S
+    b = normalize_bucket(bucket)
+    ph = str(phase or "complete").strip().lower()
+    cov_sn = round(S / float(N), 4) if N else None
+    cov_er = round(E / float(R), 4) if R else None
+    cov_fr = round(F / float(R), 4) if R else None
+    cov_rs = round(R / float(S), 4) if S else None
+    rel_per_q = round(R / float(Q), 4) if Q else None
+    coverage = {
+        "S_over_N": cov_sn, "E_over_R": cov_er, "F_over_R": cov_fr,
+        "R_over_S": cov_rs, "relevant_per_query": rel_per_q,
+        "contact_evidence_union_known": False,
+    }
+    reasons = []
+    if ph in ("running", "collecting", "enriching", "pending", "in_progress"):
+        verdict = "running"
+        reasons = ["running_in_progress"]
+    elif ph in ("cancelled", "stopped"):
+        verdict = "incomplete"
+        reasons = ["manual_stopped", "incomplete_" + ph]
+    elif ph in ("provider_error", "budget_exhausted", "failed", "partial",
+                "incomplete", "timeout", "rate_limited"):
+        verdict = "incomplete"
+        reasons = ["incomplete_" + ph]
+    elif ph != "complete":
+        verdict = "incomplete"
+        reasons = ["incomplete_unknown_phase:" + ph]
+    else:
+        if R >= 2 and E >= 1:
+            verdict = "green"
+            reasons = ["green_r_ge_2_e_ge_1"]
+        elif R >= 1:
+            verdict = "yellow"
+            reasons = ["yellow_r_ge_1"]
+            if E == 0:
+                reasons.append("no_credible_email")
+            if F > 0 and E == 0:
+                reasons.append("form_only_contact")
+            if R == 1:
+                reasons.append("single_relevant_company")
+        elif Q >= 3 and S >= 12 and N > 0 and (S / float(N)) >= 0.8:
+            verdict = "red"
+            reasons = ["red_low_yield_words", "suggest_stop_words_only"]
+        else:
+            verdict = "insufficient"
+            reasons = ["insufficient_sample"]
+            if Q < 3:
+                reasons.append("q_lt_3")
+            if N == 0:
+                reasons.append("no_new_domains")
+            elif S < 12:
+                reasons.append("s_lt_12")
+            elif (S / float(N)) < 0.8:
+                reasons.append("coverage_lt_80")
+    return {
+        "rule_version": EXPLORATION_RULE_VERSION,
+        "verdict": verdict,
+        "phase": ph,
+        "bucket": b,
+        "reason_codes": reasons,
+        "counts": {"Q": Q, "N": N, "S": S, "R": R, "E": E, "F": F, "U": U},
+        "coverage": coverage,
+        "evidence_refs": list(evidence_refs or []),
+        "verification_policy": VERIFICATION_POLICY,
+        "verification_applicable": False,
+    }
+
+
+def _row_public_emails(row):
+    raw = " ".join(str(row.get(k) or "") for k in ("verified_email", "emails"))
+    out = []
+    for part in re.split(r"[\s,;<>]+", raw.strip().lower()):
+        em = part.strip("'\"()[]")
+        if em and "@" in em and "." in em.split("@")[-1] and em not in out:
+            out.append(em)
+    return out
+
+
+def _row_credible_email(row):
+    bad = {"invalid", "spamtrap", "inbox_full", "catch_all", "no_guess_hit",
+           "guessed", "pattern", "inferred", "bounced"}
+    if str(row.get("verify_status") or "").strip().lower() in bad:
+        return False
+    if str(row.get("email_status") or "").strip().lower() in ("guessed", "pattern", "inferred", "invalid"):
+        return False
+    return bool(_row_public_emails(row))
+
+
+def _row_has_form(row):
+    for k in ("has_form", "contact_form"):
+        v = row.get(k)
+        if v in (1, True, "1", "true", "True", "yes", "YES"):
+            return True
+    if str(row.get("contact_kind") or "").strip().lower() == "form":
+        return True
+    if str(row.get("form_url") or "").strip():
+        return True
+    if str(row.get("contact_url") or "").strip():
+        return True
+    txt = str(row.get("f_contact") or "").lower()
+    return any(k in txt for k in ("form", "表单", "contact form"))
+
+
+def _row_app_evidence(row):
+    return bool(_clean_text(row.get("f_what") or row.get("f_hook") or row.get("f_pain")
+                            or row.get("summary") or row.get("bio") or "", 240))
+
+
+def _row_relevant(row, noise=""):
+    st = str(row.get("status") or "").strip().lower()
+    if st in ("rejected", "parked_qdd"):
+        return False
+    b = str(row.get("bucket") or "").strip().lower()
+    if b not in ("terminal", "channel_parked", "channel"):
+        return False
+    if noise or _shadow_noise_reason(row):
+        return False
+    return _row_app_evidence(row)
+
+
+def _row_screened(row, noise=""):
+    try:
+        if int(row.get("fetched") or 0) == 1:
+            return True
+    except (TypeError, ValueError):
+        pass
+    if str(row.get("status") or "").strip().lower() in (
+            "rejected", "parked_qdd", "enriched", "delivered", "sent"):
+        return True
+    if noise or _row_app_evidence(row):
+        return True
+    return False
+
+
+def _candidate_metrics(con, cand_ids, exclude_domains=None):
     ids = sorted({int(x) for x in (cand_ids or []) if x is not None})
+    excluded = {_canonical_domain(x) for x in (exclude_domains or set()) if _canonical_domain(x)}
     base = {"new_domains": 0, "live_terminal": 0, "live_rate": 0.0, "with_email": 0,
             "verified_ok": 0, "drafted": 0, "replied": 0, "non_anim_live_terminal": 0,
-            "candidates": 0}
+            "candidates": 0, "screened_domains": 0, "uncertain_domains": 0,
+            "relevant_domains": 0, "relevant_terminal": 0, "relevant_channel": 0,
+            "email_evidence": 0, "form_evidence": 0,
+            "email_terminal": 0, "email_channel": 0, "form_terminal": 0, "form_channel": 0,
+            "evidence_refs": []}
     if not ids or "candidates" not in _tables(con):
         return base
     ph = ",".join("?" * len(ids))
     rows = _dict_rows(con, "SELECT * FROM candidates WHERE id IN (%s)" % ph, tuple(ids))
+    if excluded:
+        rows = [r for r in rows if _domain_of(r) not in excluded]
     domains, live_rows = set(), []
+    domain_rows, no_domain = {}, 0
     for r in rows:
         d = _domain_of(r)
         if d:
             domains.add(d)
+            domain_rows.setdefault(d, []).append(r)
+        else:
+            no_domain += 1
         st = str(r.get("status") or "")
         if (st not in ("rejected", "parked_qdd")
                 and str(r.get("bucket") or "").lower() == "terminal"
@@ -973,12 +1208,151 @@ def _candidate_metrics(con, cand_ids):
                              tuple(ids)):
             if _is_reply_result(fr.get("result")):
                 replied_ids.add(int(fr["candidate_id"]))
+
+    screened, relevant, email_set, form_set = set(), set(), set(), set()
+    rel_term, rel_chan, email_term, email_chan = set(), set(), set(), set()
+    form_term, form_chan = set(), set()
+    refs = []
+    for d, drows in domain_rows.items():
+        noises = {r.get("id"): _shadow_noise_reason(r) for r in drows}
+        if any(_row_screened(r, noises.get(r.get("id"), "")) for r in drows):
+            screened.add(d)
+        ref = None
+        for r in drows:
+            noise = noises.get(r.get("id"), "")
+            if not _row_relevant(r, noise):
+                continue
+            b = str(r.get("bucket") or "").lower()
+            target = "channel" if b in ("channel_parked", "channel") else "terminal"
+            relevant.add(d)
+            if target == "channel":
+                rel_chan.add(d)
+            else:
+                rel_term.add(d)
+            if _row_credible_email(r):
+                email_set.add(d)
+                if target == "channel":
+                    email_chan.add(d)
+                else:
+                    email_term.add(d)
+            if _row_has_form(r):
+                form_set.add(d)
+                if target == "channel":
+                    form_chan.add(d)
+                else:
+                    form_term.add(d)
+            if ref is None:
+                ref = {
+                    "domain": d, "candidate_id": r.get("id"), "bucket": r.get("bucket") or "",
+                    "f_what": _clean_text(r.get("f_what"), 120),
+                    "has_credible_email": _row_credible_email(r),
+                    "has_form": _row_has_form(r),
+                    "found_on": str(r.get("found_on") or r.get("enriched_on") or ""),
+                }
+        if ref:
+            refs.append(ref)
     nd, lt = len(domains), len(live_rows)
     return {"new_domains": nd, "live_terminal": lt,
             "live_rate": round(len(live_domains) / float(nd), 4) if nd else 0.0,
             "with_email": with_email, "verified_ok": verified_ok,
             "drafted": drafted, "replied": len(replied_ids),
-            "non_anim_live_terminal": lt, "candidates": len(rows)}
+            "non_anim_live_terminal": lt, "candidates": len(rows),
+            "screened_domains": len(screened),
+            "uncertain_domains": max(0, nd - len(screened)),
+            "relevant_domains": len(relevant),
+            "relevant_terminal": len(rel_term), "relevant_channel": len(rel_chan),
+            "email_evidence": len(email_set), "form_evidence": len(form_set),
+            "email_terminal": len(email_term), "email_channel": len(email_chan),
+            "form_terminal": len(form_term), "form_channel": len(form_chan),
+            "evidence_refs": refs[:50]}
+
+
+def _batch_dedupe_info(con, batch_id, cids, main_db_path=None):
+    """A09：主库已存在域 / 跨批历史重复域排重，返回可查原因；新域才计入 N。"""
+    ids = sorted({int(x) for x in (cids or []) if x is not None})
+    info = {"raw_domains": 0, "new_domains": 0, "main_duplicate_domains": [],
+            "historical_repeat_domains": [], "excluded_domains": [],
+            "overlap_batches": {}, "reasons": {}, "delta_after_exclusion": 0}
+    if not ids:
+        return info
+    tabs = _tables(con)
+    if "candidates" not in tabs:
+        return info
+    ph = ",".join("?" * len(ids))
+    rows = _dict_rows(con, "SELECT id, COALESCE(root_domain,'') AS rd, COALESCE(domain,'') AS d "
+                           "FROM candidates WHERE id IN (%s)" % ph, tuple(ids))
+    dom_by_cid, domains = {}, set()
+    for r in rows:
+        d = _canonical_domain(r.get("rd") or r.get("d") or "")
+        if d:
+            dom_by_cid[int(r["id"])] = d
+            domains.add(d)
+    main_dups = set()
+    try:
+        main_domains = sdb.read_known_root_domains(main_db_path or sdb.MAIN_DB)
+        main_canon = {_canonical_domain(x) for x in main_domains}
+        main_dups = {d for d in domains if d in main_canon}
+    except Exception:  # noqa: BLE001
+        main_dups = set()
+    hist = set()
+    overlap_batches = {}
+    if "candidate_nodes" in tabs and "query_queue" in tabs:
+        try:
+            links = _dict_rows(
+                con,
+                "SELECT cn.candidate_id, q.batch_id FROM candidate_nodes cn "
+                "JOIN query_queue q ON q.id = cn.query_id WHERE cn.candidate_id IN (%s)" % ph,
+                tuple(ids))
+            for lk in links:
+                cid = lk.get("candidate_id")
+                bid = lk.get("batch_id")
+                if cid is None or bid is None:
+                    continue
+                if int(bid) != int(batch_id):
+                    d = dom_by_cid.get(int(cid))
+                    if d:
+                        hist.add(d)
+                        overlap_batches.setdefault(d, set()).add(int(bid))
+        except (sqlite3.Error, TypeError, ValueError):
+            pass
+    excluded = main_dups | hist
+    new_domains = domains - excluded
+    reasons = {}
+    for d in sorted(excluded):
+        rs = []
+        if d in main_dups:
+            rs.append("main_existing")
+        if d in hist:
+            rs.append("historical_repeat")
+        reasons[d] = "+".join(rs)
+    info.update({
+        "raw_domains": len(domains), "new_domains": len(new_domains),
+        "main_duplicate_domains": sorted(main_dups),
+        "historical_repeat_domains": sorted(hist),
+        "excluded_domains": sorted(excluded),
+        "overlap_batches": {k: sorted(v) for k, v in sorted(overlap_batches.items())},
+        "reasons": reasons,
+        "delta_after_exclusion": len(domains) - len(new_domains),
+    })
+    return info
+
+
+def _counts_for_bucket(m, bucket, q_done=None):
+    m = m or {}
+    b = normalize_bucket(bucket)
+    N = int(m.get("new_domains") or 0)
+    S = int(m.get("screened_domains") or 0)
+    if b == "channel":
+        R = int(m.get("relevant_channel") or 0)
+        E = int(m.get("email_channel") or 0)
+        F = int(m.get("form_channel") or 0)
+    else:
+        R = int(m.get("relevant_terminal") or 0)
+        E = int(m.get("email_terminal") or 0)
+        F = int(m.get("form_terminal") or 0)
+    Q = int(m.get("queries_done") or 0) if q_done is None else int(q_done or 0)
+    return {"Q": Q, "N": N, "S": min(S, N) if N else S, "R": R, "E": E, "F": F,
+            "U": max(0, N - S)}
 
 
 def _batch_queries(con, batch_id):
@@ -989,7 +1363,28 @@ def _event_dicts(con, where="", args=(), limit=None):
     return lw._event_dicts(con, where=where, args=args, limit=limit)
 
 
-def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", activity_path=None):
+def _batch_eval_phase(batch_status, batch_queries):
+    st = str(batch_status or "").strip().lower()
+    if st in ("proposed", "approved", "running", "collecting", "enriching", "evaluating"):
+        return "running"
+    if st in ("stopped", "cancelled"):
+        return "cancelled"
+    if st in ("failed", "provider_error"):
+        return "provider_error"
+    if st == "evaluated":
+        qs = [str(q.get("status") or "").strip().lower() for q in (batch_queries or [])]
+        if not qs or all(x == "done" for x in qs):
+            return "complete"
+        if any(x in ("failed", "error", "provider_error") for x in qs):
+            return "provider_error"
+        if any(x in ("pending", "running") for x in qs):
+            return "incomplete"
+        return "incomplete"
+    return "incomplete"
+
+
+def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", activity_path=None,
+                   main_db_path=None):
     b = lw._get_batch(con, batch_id)
     qrows = b.get("queries") or []
     qids = [q["id"] for q in qrows]
@@ -1004,23 +1399,44 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
     all_cids = set()
     for s in cand_by_query.values():
         all_cids |= s
-    bm = _candidate_metrics(con, all_cids)
+    # A09：主库已存在域/跨批历史重复域单列，不计入本轮新发现 N（也不刷绿）
+    dedupe = _batch_dedupe_info(con, batch_id, all_cids, main_db_path=main_db_path)
+    excluded_domains = set(dedupe.get("excluded_domains") or [])
+    bucket = normalize_bucket(b.get("bucket_hint") or "terminal")
+    phase = _batch_eval_phase(b.get("status"), qrows)
+    bm = _candidate_metrics(con, all_cids, exclude_domains=excluded_domains)
     done_total = sum(1 for q in qrows if (q.get("status") or "") == "done")
     bm.update({"queries_total": len(qrows), "queries_done": done_total})
-    green_light = (int(bm.get("live_terminal") or 0) >= 2
-                   and int(bm.get("with_email") or 0) >= 1
-                   and int(bm.get("verified_ok") or 0) >= 1)
-    awaiting_verify = (not green_light and int(bm.get("live_terminal") or 0) >= 2
-                       and int(bm.get("with_email") or 0) >= 1)
+    b_counts = _counts_for_bucket(bm, bucket, q_done=done_total)
+    bv2 = evaluate_exploration_verdict(
+        b_counts, phase=phase, bucket=bucket, evidence_refs=bm.get("evidence_refs") or [])
+    green_light = bv2["verdict"] == "green"
+    # v4.3：新结果不再进入 awaiting_verify；旧 verified_ok 仅保留历史实测值
+    awaiting_verify = False
     bcodes = [c for c in lw._diagnostics(bm, done_total) if c != "healthy_ready_promote"]
     if green_light:
         bcodes.append("healthy_ready_promote")
     per_query = []
     for q in qrows:
-        qm = _candidate_metrics(con, cand_by_query.get(int(q["id"]), set()))
+        q_cids = cand_by_query.get(int(q["id"]), set())
+        qm = _candidate_metrics(con, q_cids, exclude_domains=excluded_domains)
         qdone = 1 if (q.get("status") or "") == "done" else 0
-        q_ready = (int(qm.get("live_terminal") or 0) >= 2 and int(qm.get("with_email") or 0) >= 1
-                   and int(qm.get("verified_ok") or 0) >= 1)
+        qm.update({"queries_total": 1, "queries_done": qdone})
+        qstatus = str(q.get("status") or "").strip().lower()
+        if qstatus in ("pending", "running"):
+            qphase = "running"
+        elif qstatus in ("failed", "error", "provider_error"):
+            qphase = "provider_error"
+        elif phase == "cancelled":
+            qphase = "cancelled"
+        elif qdone:
+            qphase = "complete"
+        else:
+            qphase = "incomplete"
+        q_counts = _counts_for_bucket(qm, bucket, q_done=qdone)
+        qv2 = evaluate_exploration_verdict(
+            q_counts, phase=qphase, bucket=bucket, evidence_refs=qm.get("evidence_refs") or [])
+        q_ready = qv2["verdict"] == "green"
         qcodes = [c for c in lw._diagnostics(qm, qdone) if c != "healthy_ready_promote"]
         if q_ready:
             qcodes.append("healthy_ready_promote")
@@ -1032,40 +1448,58 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
             "used_on": q.get("used_on") or "", "metrics": qm,
             "funnel": lw._funnel_view(qm, 1, qdone), "diagnostics": lw._diag_objs(qcodes),
             "diagnostic_codes": qcodes,
+            "rule_version": qv2["rule_version"], "verdict": qv2["verdict"],
+            "phase": qphase, "reason_codes": qv2["reason_codes"],
+            "counts": qv2["counts"], "coverage": qv2["coverage"],
+            "verification_policy": VERIFICATION_POLICY, "verification_applicable": False,
         })
     lone_star_buds = []
-    # 绿灯门槛（Phase 4.2）：live_terminal>=2 + with_email>=1 + verified_ok>=1 同时满足才亮绿灯；
-    # 有存活有邮箱但未过 Reoon 抽验 → awaiting_verify（待抽验态，不亮绿灯）。
-    overall_ok = bool(green_light)
-    if not overall_ok:
+    # 孤星芽保留（不依赖 verified_ok、不自动嫁接）：整批未绿时，单词有相关/邮箱证据即列出
+    if not green_light:
         for pq in per_query:
             qm = pq.get("metrics") or {}
+            qc = pq.get("counts") or {}
             hit_live = int(qm.get("live_terminal") or 0)
             hit_email = int(qm.get("with_email") or 0)
             hit_verified = int(qm.get("verified_ok") or 0)
-            if hit_live >= 1 or hit_email >= 1 or hit_verified >= 1:
+            if (int(qc.get("R") or 0) >= 1 or int(qc.get("E") or 0) >= 1
+                    or hit_live >= 1 or hit_email >= 1 or hit_verified >= 1):
                 cids = sorted(cand_by_query.get(int(pq["query_id"]), set()))
                 lone_star_buds.append({
                     "query_id": pq["query_id"], "query": pq.get("query") or "",
                     "tree_node_id": pq.get("tree_node_id") or "",
                     "candidates": len(cids), "candidate_ids": cids,
                     "live_terminal": hit_live, "with_email": hit_email, "verified_ok": hit_verified,
+                    "verdict": pq.get("verdict") or "",
                     "metrics": qm,
                 })
-    metrics = {k: bm[k] for k in ("queries_total", "queries_done", "new_domains", "live_terminal",
-                                  "live_rate", "with_email", "verified_ok", "drafted", "replied",
-                                  "non_anim_live_terminal", "candidates")}
+    metric_keys = ("queries_total", "queries_done", "new_domains", "live_terminal",
+                   "live_rate", "with_email", "verified_ok", "drafted", "replied",
+                   "non_anim_live_terminal", "candidates", "screened_domains",
+                   "uncertain_domains", "relevant_domains", "relevant_terminal",
+                   "relevant_channel", "email_evidence", "form_evidence",
+                   "email_terminal", "email_channel", "form_terminal", "form_channel")
+    metrics = {k: bm[k] for k in metric_keys}
     result = {
         "batch_id": int(batch_id), "code": b.get("code") or "", "status": b.get("status") or "",
         "mode": b.get("mode") or "", "target_tree_node_id": b.get("target_tree_node_id") or "",
+        "bucket": bucket, "phase": phase,
+        "rule_version": bv2["rule_version"], "verdict": bv2["verdict"],
+        "reason_codes": bv2["reason_codes"], "counts": bv2["counts"],
+        "coverage": bv2["coverage"], "evidence_refs": bv2["evidence_refs"],
+        "domain_dedupe": dedupe,
+        "verification_policy": VERIFICATION_POLICY, "verification_applicable": False,
         "metrics": metrics, "funnel": lw._funnel_view(bm, len(qrows), done_total),
         "diagnostic_codes": bcodes, "diagnostics": lw._diag_objs(bcodes),
         "green_light": bool(green_light),
-        "ready_state": ("healthy_ready_promote" if green_light
-                        else ("awaiting_verify" if awaiting_verify else "not_ready")),
-        "awaiting_verify": bool(awaiting_verify),
+        "ready_state": ("healthy_ready_promote" if green_light else "not_ready"),
+        "awaiting_verify": False,
         "promote_gate": {"green_light": bool(green_light),
-                         "live_terminal_min": 2, "with_email_min": 1, "verified_ok_min": 1,
+                         "live_terminal_min": 2, "with_email_min": 1,
+                         "verified_ok_min": 0, "verification_applicable": False,
+                         "verification_policy": VERIFICATION_POLICY,
+                         "rule_version": EXPLORATION_RULE_VERSION,
+                         "verdict": bv2["verdict"],
                          "live_terminal": int(bm.get("live_terminal") or 0),
                          "with_email": int(bm.get("with_email") or 0),
                          "verified_ok": int(bm.get("verified_ok") or 0)},
@@ -1076,16 +1510,24 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
         eid = lw._add_event(con, batch_id, b["target_tree_node_id"], "evaluate", None,
                             {"metrics": metrics, "diagnostic_codes": bcodes,
                              "green_light": bool(green_light), "ready_state": result["ready_state"],
+                             "rule_version": EXPLORATION_RULE_VERSION, "verdict": bv2["verdict"],
+                             "reason_codes": bv2["reason_codes"], "counts": bv2["counts"],
+                             "coverage": bv2["coverage"],
+                             "domain_dedupe": dedupe,
+                             "verification_policy": VERIFICATION_POLICY,
+                             "verification_applicable": False,
                              "lone_star_buds": [{"query_id": x["query_id"], "query": x["query"],
                                                  "candidates": x["candidates"]} for x in lone_star_buds],
                              "queries": [{"query_id": pq["query_id"], "status": pq["status"],
+                                          "verdict": pq.get("verdict"),
                                           "metrics": pq["metrics"]} for pq in per_query]},
                             note=note, actor=actor, created_at=now)
         con.execute("UPDATE living_water_batches SET evaluated_at=?, updated_at=? WHERE id=?",
                     (now, now, int(batch_id)))
         con.commit()
         _log_activity(activity_path, batch_id, "evaluated", b.get("code") or "",
-                      "评估 %s（diagnostics=%s）" % (b.get("code") or "", ",".join(bcodes) or "无"),
+                      "评估 %s（diagnostics=%s verdict=%s）" % (
+                          b.get("code") or "", ",".join(bcodes) or "无", bv2["verdict"]),
                       actor=actor)
         result["event_id"] = eid
         result["written"] = True
@@ -1400,9 +1842,9 @@ def list_batches(con, status=None, tree_node_id=None):
     return out
 
 
-def get_batch_detail(con, batch_id):
+def get_batch_detail(con, batch_id, main_db_path=None):
     b = lw._get_batch(con, batch_id)
-    ev = evaluate_batch(con, batch_id, write_event=False)
+    ev = evaluate_batch(con, batch_id, write_event=False, main_db_path=main_db_path)
     events = _event_dicts(con, "WHERE batch_id=?", (int(batch_id),))
     return {"batch": {k: b[k] for k in b if k != "queries"},
             "queries": ev["per_query"], "evaluation": ev, "events": events,
@@ -1441,19 +1883,24 @@ def _read_main_baseline(main_db_path):
 
 
 def _health_score(node, m, q_total):
+    """v4.3：新健康展示只用 R/S、E/R、S/N、每词新增相关主域；不奖励/惩罚 Reoon、草稿、回复。"""
     if _is_pruned(node.get("status")):
         return 0.0, 0.1
     if not q_total and not m.get("candidates"):
         return 0.0, float(node.get("weight") or 1.0)
-    live = int(m.get("live_terminal") or 0)
-    live_rate = float(m.get("live_rate") or 0.0)
-    email_rate = (float(m.get("with_email") or 0) / live) if live else 0.0
-    verify_rate = (float(m.get("verified_ok") or 0) / live) if live else 0.0
-    outcome_rate = (float((m.get("drafted") or 0) + (m.get("replied") or 0)) / live) if live else 0.0
-    score = 100.0 * (0.40 * min(1.0, max(0.0, live_rate))
-                     + 0.25 * min(1.0, max(0.0, email_rate))
-                     + 0.15 * min(1.0, max(0.0, verify_rate))
-                     + 0.20 * min(1.0, max(0.0, outcome_rate)))
+    screened = int(m.get("screened_domains") or 0)
+    new_domains = int(m.get("new_domains") or 0)
+    relevant = int(m.get("relevant_domains") or 0)
+    emails = int(m.get("email_evidence") or 0)
+    q_done = int(m.get("queries_done") or 0)
+    r_over_s = (float(relevant) / screened) if screened else 0.0
+    e_over_r = (float(emails) / relevant) if relevant else 0.0
+    s_over_n = (float(screened) / new_domains) if new_domains else 0.0
+    per_query = (float(relevant) / float(q_done * 2)) if q_done else 0.0
+    score = 100.0 * (0.40 * min(1.0, max(0.0, r_over_s))
+                     + 0.25 * min(1.0, max(0.0, e_over_r))
+                     + 0.20 * min(1.0, max(0.0, s_over_n))
+                     + 0.15 * min(1.0, max(0.0, per_query)))
     if node.get("status") == "stopped":
         score = min(score, 20.0)
     score = round(score, 1)
@@ -1475,7 +1922,10 @@ def _health_score(node, m, q_total):
 
 _FOREST_SUM_KEYS = ("queries_total", "queries_done", "new_domains", "live_terminal",
                     "with_email", "verified_ok", "drafted", "replied",
-                    "non_anim_live_terminal", "candidates")
+                    "non_anim_live_terminal", "candidates", "screened_domains",
+                    "uncertain_domains", "relevant_domains", "relevant_terminal",
+                    "relevant_channel", "email_evidence", "form_evidence",
+                    "email_terminal", "email_channel", "form_terminal", "form_channel")
 
 
 def _empty_agg():
@@ -1555,6 +2005,17 @@ def build_forest(shadow_con, main_db_path=None):
         m.update({"queries_total": q_total, "queries_done": q_done, "pending_queries": q_pending})
         health, sug = _health_score(n, m, q_total)
         nb = [b for b in batches if nid in (b.get("target_tree_node_id"), b.get("parent_tree_node_id"))]
+        if q_pending > 0 or any(str(b.get("status") or "") in ("approved", "running") for b in nb):
+            node_phase = "running"
+        elif q_total and q_done == q_total:
+            node_phase = "complete"
+        elif q_total == 0:
+            node_phase = "complete"
+        else:
+            node_phase = "incomplete"
+        nv2 = evaluate_exploration_verdict(
+            _counts_for_bucket(m, "terminal", q_done=q_done), phase=node_phase,
+            bucket="terminal", evidence_refs=m.get("evidence_refs") or [])
         v = dict(n)
         v.update({
             "node_id": nid,
@@ -1570,6 +2031,10 @@ def build_forest(shadow_con, main_db_path=None):
             "weight_suggestion": sug,
             "weight_delta": round(sug - float(v.get("weight") or 1.0), 2),
             "main_baseline": baseline.get(nid) or {"total": 0, "delivered": 0, "sent": 0, "replied": 0},
+            "rule_version": nv2["rule_version"], "verdict": nv2["verdict"],
+            "phase": node_phase, "reason_codes": nv2["reason_codes"],
+            "counts": nv2["counts"], "coverage": nv2["coverage"],
+            "verification_policy": VERIFICATION_POLICY, "verification_applicable": False,
         })
         views[nid] = v
 

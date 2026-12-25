@@ -166,20 +166,12 @@ def reoon_balance(balance_fn=None):
 
 
 def verify_surplus_gate(now=None, balance_fn=None):
-    """四重硬闸里的前两项：时段门禁 + 日额底仓熔断。"""
-    tg = time_window_gate(now)
-    if not tg["allowed"]:
-        return {"ok": True, **tg, "skipped": True, "can_run": False,
-                "reason": "outside_window", "daily_total": None, "reserve_daily": RESERVE_DAILY}
-    bal = reoon_balance(balance_fn=balance_fn)
-    daily_total = int(bal.get("daily_total") or 0)
-    if daily_total <= RESERVE_DAILY:
-        return {"ok": True, "allowed": False, "can_run": False, "skipped": True,
-                "reason": "daily_budget_low", "now": tg["now"], "window": tg["window"],
-                "daily_total": daily_total, "reserve_daily": RESERVE_DAILY, "reoon": bal}
-    return {"ok": True, "allowed": True, "can_run": True, "skipped": False, "reason": "",
-            "now": tg["now"], "window": tg["window"], "daily_total": daily_total,
-            "reserve_daily": RESERVE_DAILY, "reoon": bal}
+    """v4.3 去 Reoon：影子抽验门禁永久关闭（不查余额、不调用任何外部函数）。"""
+    _ = (now, balance_fn)
+    return {"ok": True, "allowed": False, "in_window": False, "can_run": False,
+            "skipped": True, "reason": "policy_disabled",
+            "verification_policy": "main_only", "reoon_applicable": False,
+            "daily_total": None, "reserve_daily": None, "window": "disabled"}
 
 
 # ─────────────────────────── shadow_jobs 队列 ───────────────────────────
@@ -295,11 +287,7 @@ def _radar_weekdays():
 
 
 def maybe_enqueue_scheduled_jobs(now=None, con=None, db_path=None, main_db_path=None):
-    """定时入队（窗口补跑，防单线程 enrich_candidates 错过整天定时，同日幂等）。
-
-    - verify_surplus：15:30–23:00 内且当日尚未入队即补跑一次；
-    - radar_scan：10:30 之后且当日尚未入队即补跑一次（默认每日；可用 env 配置工作日）。
-    """
+    """定时入队（窗口补跑，同日幂等）。v4.3 起影子不再自动入队 verify_surplus，仅保留雷达巡检。"""
     t = _parse_now(now)
     date_str = t.date().isoformat()
     tt = t.time()
@@ -310,10 +298,6 @@ def maybe_enqueue_scheduled_jobs(now=None, con=None, db_path=None, main_db_path=
         con = _shadow_conn(sp)
     enqueued = []
     try:
-        if VERIFY_SCHEDULE_START <= tt <= VERIFY_SCHEDULE_END:
-            if not _has_job_for_date(con, "verify_surplus", date_str):
-                job = enqueue_job(con, "verify_surplus", {"date": date_str, "scheduled": True})
-                enqueued.append({"job_type": "verify_surplus", "job_id": job["id"], "date": date_str})
         if t.weekday() in _radar_weekdays() and tt >= RADAR_SCHEDULE_START:
             if not _has_job_for_date(con, "radar_scan", date_str):
                 job = enqueue_job(con, "radar_scan", {"date": date_str, "scheduled": True})
@@ -544,7 +528,8 @@ def run_batch_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_
             _now_iso(), backfill.get("attempted"), backfill.get("updated"), backfill.get("skipped")))
         try:
             evaluation = st.evaluate_batch(con, batch_id, write_event=True, actor="worker",
-                                           note="run_batch", activity_path=ap)
+                                           note="run_batch", activity_path=ap,
+                                           main_db_path=mp)
             logs.append("[%s] evaluate batch=%s diagnostics=%s lone_star_buds=%s" % (
                 _now_iso(), batch_id, ",".join(evaluation.get("diagnostic_codes") or []) or "无",
                 len(evaluation.get("lone_star_buds") or [])))
@@ -572,37 +557,11 @@ def run_batch_job(con, payload, runner=None, llm_fn=None, db_path=None, main_db_
 
 def verify_surplus_job(con, payload, runner=None, balance_fn=None, now=None,
                        db_path=None, main_db_path=None, activity_path=None):
-    sp, mp, ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path, activity_path=activity_path)
-    effective_now = payload.get("now") if isinstance(payload, dict) and payload.get("now") else now
-    gate = verify_surplus_gate(now=effective_now, balance_fn=balance_fn)
-    logs = ["[%s] verify_surplus gate allowed=%s skipped=%s reason=%s daily_total=%s" % (
-        _now_iso(), gate.get("allowed"), gate.get("skipped"), gate.get("reason"), gate.get("daily_total"))]
-    if not gate.get("allowed"):
-        logs.append("[%s] skipped verify_surplus (%s)" % (_now_iso(), gate.get("reason")))
-        return {"result": {"ok": True, "skipped": True, "reason": gate.get("reason"),
-                           "gate": gate, "refreshed": []},
-                "log_text": "\n".join(logs)}
-    py = sys.executable or "python"
-    cmd = [py, str(ROOT / "tools" / "verify_api.py"), "--db", str(sp),
-           "--phase", "a", "--daily-only", "--reserve-daily", str(RESERVE_DAILY),
-           "--budget", str(VERIFY_BUDGET)]
-    logs.append("[%s] step verify_surplus: %s" % (_now_iso(), " ".join(cmd)))
-    r = _run_step(cmd, runner=runner)
-    logs.append("[%s] verify_surplus rc=%s elapsed=%dms" % (_now_iso(), r["rc"], r["elapsed_ms"]))
-    if r["stderr"]:
-        logs.append("  stderr: " + r["stderr"].strip()[:1500])
-    if r["stdout"]:
-        logs.append("  stdout: " + r["stdout"].strip()[-1500:])
-    refreshed = []
-    if r["rc"] == 0:
-        refreshed = _refresh_batch_funnels(con, activity_path=ap)
-        for x in refreshed:
-            logs.append("[%s] refreshed batch=%s lone_star_buds=%s" % (
-                _now_iso(), x.get("batch_id"), x.get("lone_star_buds")))
-    ok = r["rc"] == 0
-    logs.append("[%s] %s verify_surplus" % (_now_iso(), "done" if ok else "failed"))
-    return {"result": {"ok": ok, "skipped": False, "gate": gate, "rc": r["rc"],
-                       "elapsed_ms": r["elapsed_ms"], "refreshed": refreshed},
+    """v4.3 去 Reoon 兼容处理器：旧 queued 抽验一律 skipped(policy_disabled)，零外部调用。"""
+    _ = (con, payload, runner, balance_fn, now, db_path, main_db_path, activity_path)
+    logs = ["[%s] verify_surplus skipped: reason=policy_disabled (shadow Reoon disabled; main_only)" % _now_iso()]
+    return {"result": {"ok": True, "skipped": True, "reason": "policy_disabled",
+                       "verification_policy": "main_only", "refreshed": []},
             "log_text": "\n".join(logs)}
 
 
@@ -658,16 +617,20 @@ def run_job(con, job, runner=None, llm_fn=None, balance_fn=None, now=None,
         result = out.get("result") or {}
         log_text = out.get("log_text") or ""
         ok = bool(result.get("ok", True))
-        status = "done" if ok else "failed"
-        if result.get("skipped"):
-            summary = "skipped: %s" % result.get("reason")
-        elif ok:
-            summary = "ok"
+        if result.get("skipped") and result.get("reason") == "policy_disabled":
+            status = "skipped"
+            summary = "skipped: policy_disabled"
         else:
-            summary = "failed: %s" % (result.get("failed_step") or result.get("error") or "unknown")
+            status = "done" if ok else "failed"
+            if result.get("skipped"):
+                summary = "skipped: %s" % result.get("reason")
+            elif ok:
+                summary = "ok"
+            else:
+                summary = "failed: %s" % (result.get("failed_step") or result.get("error") or "unknown")
         _job_update(con, job_id, status=status, finished_at=_now_iso(), log_text=log_text,
                     result=result)
-        _audit(ap, job_id, "job_done" if ok else "job_failed",
+        _audit(ap, job_id, "job_skipped" if status == "skipped" else ("job_done" if ok else "job_failed"),
                "%s %s" % (job_type, summary))
         return {"ok": ok, "status": status, "job_id": job_id, "result": result, "summary": summary}
     except Exception as e:  # noqa: BLE001
@@ -758,7 +721,7 @@ def _autopilot_job_payload(extra=None, force=False, budget_override=None):
     return out
 
 
-def _autopilot_prune_zero_live(con, settings, activity_path, actions):
+def _autopilot_prune_zero_live(con, settings, activity_path, actions, main_db_path=None):
     if not settings.get("auto_prune_zero_live", True):
         return
     for bid in _autopilot_all_batch_ids(con):
@@ -766,13 +729,31 @@ def _autopilot_prune_zero_live(con, settings, activity_path, actions):
         if not row or str(row["status"] or "") != "evaluated":
             continue
         try:
-            ev = st.evaluate_batch(con, bid, write_event=False)
+            ev = st.evaluate_batch(con, bid, write_event=False, main_db_path=main_db_path)
         except Exception as e:  # noqa: BLE001
             actions.append({"action": "prune_skipped", "batch_id": bid,
                             "error": "%s: %s" % (type(e).__name__, e)})
             continue
         m = ev.get("metrics") or {}
         qdone, lt = int(m.get("queries_done") or 0), int(m.get("live_terminal") or 0)
+        # v4.3 护栏：仅 exploration_v2 完整终态 + 终端桶 + 明确 red（低产出）才允许止损；
+        # 超时/限流/预算耗尽/人工停止/无关联候选/渠道批次一律不进入自动剪枝。
+        if ev.get("rule_version") != st.EXPLORATION_RULE_VERSION:
+            actions.append({"action": "prune_skipped", "batch_id": bid,
+                            "reason": "rule_version_not_exploration_v2"})
+            continue
+        if ev.get("phase") != "complete":
+            actions.append({"action": "prune_skipped", "batch_id": bid,
+                            "reason": "phase_%s" % ev.get("phase")})
+            continue
+        if ev.get("bucket") != "terminal" or ev.get("verdict") != "red":
+            actions.append({"action": "prune_skipped", "batch_id": bid,
+                            "reason": "verdict_%s_bucket_%s" % (ev.get("verdict"), ev.get("bucket"))})
+            continue
+        counts = ev.get("counts") or {}
+        if int(counts.get("R") or 0) != 0:
+            actions.append({"action": "prune_skipped", "batch_id": bid, "reason": "related_gt_0"})
+            continue
         if qdone < 3 or lt != 0:
             continue
         qrows = st._batch_queries(con, bid)
@@ -813,38 +794,9 @@ def _autopilot_has_verify_job(con, batch_id):
 
 
 def _autopilot_verify_after_batch(con, now, balance_fn, activity_path, force, budget_override, actions):
-    for bid in _autopilot_all_batch_ids(con):
-        row = con.execute("SELECT * FROM living_water_batches WHERE id=?", (bid,)).fetchone()
-        if not row or str(row["status"] or "") != "evaluated":
-            continue
-        if _autopilot_has_verify_job(con, bid):
-            continue
-        try:
-            ev = st.evaluate_batch(con, bid, write_event=False)
-        except Exception as e:  # noqa: BLE001
-            actions.append({"action": "verify_skipped_evaluate", "batch_id": bid,
-                            "error": "%s: %s" % (type(e).__name__, e)})
-            continue
-        m = ev.get("metrics") or {}
-        if int(m.get("live_terminal") or 0) <= 0 or int(m.get("with_email") or 0) <= 0:
-            continue
-        gate = verify_surplus_gate(now=now, balance_fn=balance_fn)
-        if not gate.get("allowed"):
-            actions.append({"action": "verify_skipped_gate", "batch_id": bid,
-                            "reason": gate.get("reason") or "gate"})
-            return
-        try:
-            job = enqueue_job(con, "verify_surplus", _autopilot_job_payload(
-                {"auto_verify_batch_id": bid, "reason": "autopilot_after_run_batch"},
-                force=force, budget_override=budget_override))
-        except Exception as e:  # noqa: BLE001
-            actions.append({"action": "verify_enqueue_failed", "batch_id": bid,
-                            "error": "%s: %s" % (type(e).__name__, e)})
-            continue
-        _audit(activity_path, job["id"], "autopilot_verify_queued",
-               "batch=%s job=%s" % (bid, job["id"]), actor=AUTOPILOT_ACTOR)
-        actions.append({"action": "verify_queued", "batch_id": bid, "job_id": job["id"]})
-        return  # verify_surplus 为全局抽验一次；本 tick 只入队一次
+    """v4.3 去 Reoon：兼容桩，永不入队抽验、永不查余额。"""
+    _ = (con, now, balance_fn, activity_path, force, budget_override, actions)
+    return
 
 
 def _autopilot_approve_proposed(con, max_batches, max_queries, usage, now_iso, activity_path,
@@ -972,13 +924,10 @@ def autopilot_tick(con, now=None, force=False, budget_override=None,
     actions = result["actions"]
     result.update({"max_batches": max_b, "max_queries": max_q})
     try:
-        _autopilot_prune_zero_live(con, settings, ap, actions)
+        _autopilot_prune_zero_live(con, settings, ap, actions, main_db_path=main_db_path)
     except Exception as e:  # noqa: BLE001
         actions.append({"action": "prune_error", "error": "%s: %s" % (type(e).__name__, e)})
-    try:
-        _autopilot_verify_after_batch(con, tnow, balance_fn, ap, force, budget_override, actions)
-    except Exception as e:  # noqa: BLE001
-        actions.append({"action": "verify_error", "error": "%s: %s" % (type(e).__name__, e)})
+    # v4.3 去 Reoon：autopilot_tick 不再调用 _autopilot_verify_after_batch / 查 Reoon 余额
     usage = _autopilot_usage(con, date_str)
     _autopilot_approve_proposed(con, max_b, max_q, usage, now_iso, ap,
                                 force, budget_override, actions)
@@ -1185,24 +1134,21 @@ def worker_status(db_path=None):
 
 
 def status_payload(db_path=None, main_db_path=None, balance_fn=None, now=None):
-    """GET /api/shadow/status 数据：worker 运行态 + 队列数 + 今日 Reoon 3 key 日额/底仓线。"""
+    """GET /api/shadow/status：Worker 运行态 + 队列数；v4.3 起不查 Reoon 余额（余额 null/不适用）。"""
+    _ = (balance_fn, now)
     sp, mp, _ap, _lp = _paths(db_path=db_path, main_db_path=main_db_path)
     ws = worker_status(sp)
-    try:
-        bal = reoon_balance(balance_fn=balance_fn)
-    except Exception as e:  # noqa: BLE001
-        bal = {"keys": [], "key_count": 0, "daily_total": 0, "instant_total": 0,
-               "reserve_daily": RESERVE_DAILY, "floor": RESERVE_DAILY,
-               "ok": False, "error": "%s: %s" % (type(e).__name__, e)}
-    tg = time_window_gate(now)
-    can_run = bool(tg.get("allowed")) and int(bal.get("daily_total") or 0) > RESERVE_DAILY
     return {
         "ok": True, "generated_at": _now_iso(), "worker": ws,
         "queue": ws.get("queue") or {}, "jobs": ws.get("jobs") or ws.get("queue") or {},
-        "reoon": bal, "reserve_daily": RESERVE_DAILY,
-        "daily_total": int(bal.get("daily_total") or 0),
-        "verify_surplus_window": tg,
-        "verify_surplus_can_run": can_run,
+        "reoon": None, "reserve_daily": None, "daily_total": None,
+        "verification_policy": "main_only", "reoon_applicable": False,
+        "verify_surplus_disabled": True,
+        "verify_surplus_error_code": "SHADOW_VERIFY_DISABLED",
+        "verify_surplus_window": {"allowed": False, "in_window": False,
+                                  "reason": "policy_disabled", "window": "disabled",
+                                  "now": _now_iso()},
+        "verify_surplus_can_run": False,
         "worker_running": ws.get("running"), "worker_enabled": ws.get("enabled"),
         "queue_queued": (ws.get("queue") or {}).get("queued", 0),
         "queue_running": (ws.get("queue") or {}).get("running", 0),

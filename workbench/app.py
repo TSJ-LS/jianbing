@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Body, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
@@ -579,7 +579,18 @@ def api_overview(refresh: int = 0):
     try:
         mode_name, mode_cfg = _load_mode_pair()
         pools = plan_tool.pool_counts(con)
-        non_anim_terminal_stock = _non_anim_terminal_stock(con)
+        inventory_error = ""
+        inventory = None
+        delivery_sim = None
+        try:
+            inventory = plan_tool.inventory_pools(con)
+            delivery_sim = daily_card.simulate_delivery_days(
+                inventory, mode_cfg.get("card", {}), 5)
+        except Exception as e:  # noqa: BLE001
+            # 库存必须与命令行同口径；读取失败显示未知，不能回退为“全部非特效”
+            inventory_error = "%s: %s" % (type(e).__name__, e)
+        non_anim_terminal_stock = (int(inventory.get("terminal_non_anim") or 0)
+                                   if inventory is not None else None)
         t2_eligible, t2_upcoming = _touch2_overview_counts(con)
         replies_pending_count = _replies_pending_count(con)
         drafts_pending_review_count = _drafts_pending_review_count(con)
@@ -587,12 +598,22 @@ def api_overview(refresh: int = 0):
         con.close()
     raw, verify_n, inv_t, inv_c, ca_term = pools
     quota = _get_quota(force=bool(refresh))
-    plan_lines = plan_tool.build_plan(mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
-                                      quota["daily"], quota["instant"], quota["ok"], quota["key_count"])
+    if inventory is not None and isinstance(delivery_sim, dict):
+        sim_arg = dict(delivery_sim)
+        sim_arg["is_estimate"] = False
+        plan_lines = plan_tool.build_plan(
+            mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
+            quota["daily"], quota["instant"], quota["ok"], quota["key_count"],
+            pools=inventory, sim=sim_arg)
+    else:
+        plan_lines = ["库存读取失败：%s（不按“全部非特效”口径回退）" % (inventory_error or "unknown")]
     return {
         "mode": {"name": mode_name, "cfg": mode_cfg},
         "pools": {"raw": raw, "verify": verify_n, "inv_terminal": inv_t,
                   "inv_channel": inv_c, "catch_all_terminal": ca_term},
+        "inventory": inventory,
+        "delivery_simulation": delivery_sim,
+        "inventory_error": inventory_error,
         "quota": quota,
         "plan": plan_lines,
         "balance": {"days": _read_balance(7), "source": Path(BALANCE_CSV).name},
@@ -3836,7 +3857,7 @@ def api_shadow_batch_detail(batch_id: int):
     con = _shadow_conn()
     try:
         try:
-            return shadow_trees.get_batch_detail(con, batch_id)
+            return shadow_trees.get_batch_detail(con, batch_id, main_db_path=DB)
         except shadow_trees.ShadowTreeError as e:
             raise _shadow_http_err(e)
         except living_water.LivingWaterError as e:
@@ -4221,20 +4242,13 @@ def api_shadow_job_detail(job_id: int):
 
 @app.post("/api/shadow/verify-surplus")
 def api_shadow_verify_surplus(payload: dict = Body(default={})):
-    payload = _shadow_payload_dict(payload)
-    _ensure_shadow_db()
-    con = _shadow_conn()
-    try:
-        job_payload = {"manual": True}
-        if payload.get("now"):
-            job_payload["now"] = str(payload.get("now"))
-        try:
-            job = shadow_worker.enqueue_job(con, "verify_surplus", job_payload)
-        except shadow_worker.WorkerError as e:
-            raise _shadow_http_err(e)
-    finally:
-        con.close()
-    return {"ok": True, "queued": True, "job": job, "job_id": job.get("id")}
+    """v4.3 去 Reoon：影子抽验入口永久停用，保留兼容路由返回 409 + 稳定错误码。"""
+    _ = payload
+    return JSONResponse(
+        status_code=409,
+        content={"ok": False, "error": "SHADOW_VERIFY_DISABLED",
+                 "code": "SHADOW_VERIFY_DISABLED",
+                 "detail": "影子 Reoon 抽验已停用（SHADOW_VERIFY_DISABLED）；地址验证统一由主轨执行"})
 
 
 @app.get("/api/shadow/status")
@@ -4313,6 +4327,7 @@ def api_shadow_autopilot_run(payload: dict = Body(default={})):
 @app.get("/api/shadow/cards")
 def api_shadow_cards(tree_node_id: Optional[str] = None, verified_only: Optional[str] = None,
                      promoted: str = "all", bucket: Optional[str] = None,
+                     contact_kind: Optional[str] = None,
                      limit: int = Query(100)):
     _ensure_shadow_db()
     con = _shadow_conn()
@@ -4321,7 +4336,7 @@ def api_shadow_cards(tree_node_id: Optional[str] = None, verified_only: Optional
             items = shadow_cards.list_shadow_cards(
                 con, main_db_path=DB, tree_node_id=tree_node_id,
                 verified_only=_shadow_bool(verified_only), promoted=promoted,
-                bucket=bucket, limit=limit)
+                bucket=bucket, contact_kind=contact_kind, limit=limit)
         except shadow_cards.CardError as e:
             raise HTTPException(e.status_code, detail=str(e))
     finally:

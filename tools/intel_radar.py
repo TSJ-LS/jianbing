@@ -169,6 +169,31 @@ def _mk_signal(source_type, title, summary="", url="", country="", suggested_tru
     }
 
 
+def _radar_winner_projection(row):
+    """雷达专用赢家投影（硬 ≤12 键，顺序保证 _sanitize_for_llm 不截关键字段）。"""
+    r = row or {}
+    kind = str(r.get("sample_kind") or "profile").strip().lower()
+    if kind not in ("demand", "profile"):
+        kind = "profile"
+    need = ""
+    if kind == "demand":
+        need = sdb.sanitize_need_summary(r.get("need_summary") or r.get("opp_need") or "", 120)
+    return {
+        "id": r.get("id"),
+        "name": _clean(r.get("name") or r.get("company") or "", 160),
+        "root_domain": _clean(r.get("root_domain") or r.get("domain") or "", 160),
+        "location": _clean(r.get("location") or "", 80),
+        "bucket": _clean(r.get("bucket") or "", 40),
+        "f_what": _clean(r.get("f_what") or "", 240),
+        "suppliers": _clean(r.get("suppliers") or "", 120),
+        "sample_kind": kind,
+        "opp_stage": _clean(r.get("opp_stage") or "", 40).strip() if kind == "demand" else "",
+        "need_summary": need,
+        "source": _clean(r.get("source") or "main", 40),
+        "priority": _clean(r.get("priority") or "", 20),
+    }
+
+
 def _collect_signals(main_db, tavily_fn, calls, warnings, fallback_calls=None):
     """汇聚 4 路信号，返回 signal dict 列表（未去重）；只读异常/Tavily 失败写 warnings。"""
     out = []
@@ -240,28 +265,38 @@ def _collect_signals(main_db, tavily_fn, calls, warnings, fallback_calls=None):
         if cid is not None:
             fb_by_cid.setdefault(int(cid), []).append(f)
     for r in winners or []:
-        name = r.get("company") or r.get("name") or r.get("domain") or ("candidate-%s" % r.get("id"))
-        fb = fb_by_cid.get(int(r["id"]), []) if r.get("id") is not None else []
-        fb_txt = "; ".join("%s:%s" % (_clean(x.get("result"), 60), _clean(x.get("note"), 120))
-                           for x in fb[:3])
-        summary = "旧树赢家复盘：f_what=%s | f_pain=%s | suppliers=%s | feedback=%s" % (
-            _clean(r.get("f_what"), 240), _clean(r.get("f_pain"), 240),
-            _clean(r.get("suppliers"), 160), fb_txt)
-        dom = _clean(r.get("root_domain") or r.get("domain"), 160)
+        proj = _radar_winner_projection(r)
+        name = proj.get("name") or proj.get("root_domain") or ("candidate-%s" % proj.get("id"))
+        if proj.get("sample_kind") == "demand":
+            summary = ("旧树真实需求复盘：stage=%s | need=%s | bucket=%s | f_what=%s | suppliers=%s" % (
+                proj.get("opp_stage") or "—", proj.get("need_summary") or "—",
+                proj.get("bucket") or "—", proj.get("f_what") or "—",
+                proj.get("suppliers") or "—"))
+        else:
+            fb = fb_by_cid.get(int(r["id"]), []) if r.get("id") is not None else []
+            fb_txt = "; ".join("%s:%s" % (_clean(x.get("result"), 60), _clean(x.get("note"), 120))
+                               for x in fb[:3])
+            summary = "旧树赢家画像复盘：f_what=%s | f_pain=%s | suppliers=%s | feedback=%s" % (
+                _clean(r.get("f_what"), 240), _clean(r.get("f_pain"), 240),
+                _clean(r.get("suppliers"), 160), fb_txt)
+        summary = _sanitize_for_llm(summary, 900)
+        dom = proj.get("root_domain") or ""
         url = ("https://" + dom) if dom else ""
         tid = _clean(r.get("tree_node_id"), 120)
         out.append(_mk_signal(
             "winner_review", "旧树赢家复盘：%s" % name, summary=summary, url=url,
-            country=_clean(r.get("location"), 80),
+            country=proj.get("location") or "",
             suggested_trunk=tid.split("/", 1)[0] if "/" in tid else "",
             suggested_node=tid,
-            raw={"lane": "winner", "candidate": r, "feedback": fb}))
+            raw={"lane": "winner", "candidate": proj}))
     if not winners and feedback:
+        safe_fb = [{"candidate_id": x.get("candidate_id"), "result": _clean(x.get("result"), 60),
+                    "note": _clean(x.get("note"), 120)} for x in feedback[:20]]
         out.append(_mk_signal(
             "winner_review", "旧树反馈复盘（%d 条）" % len(feedback),
             summary="; ".join("%s:%s" % (_clean(x.get("result"), 60), _clean(x.get("note"), 120))
                               for x in feedback[:5]),
-            raw={"lane": "winner", "feedback": feedback[:20]}))
+            raw={"lane": "winner", "feedback": safe_fb}))
     return out
 
 
@@ -399,7 +434,7 @@ def _prepare_signal_proposal(shadow_con, signal_id, main_db=MAIN_DB):
         "signal": signal, "raw": raw, "link": str(signal.get("url") or ""),
         "suggested_mode": hint, "target_status": target_status,
         "main_db": str(main_db),
-        "winners": st._main_winners(main_db, limit=5),
+        "winners": [_radar_winner_projection(x) for x in st._main_winners(main_db, limit=5)][:5],
         "feedback": st._main_feedback(main_db),
         "avoid": avoid, "existing_queries": existing,
         "templates": st.NEW_TREE_TEMPLATES,
@@ -457,7 +492,8 @@ def _proposal_prompt(prep):
         "untrusted_signal_reference": safe_signal,
         "suggested_mode": prep.get("suggested_mode"),
         "target_status": prep.get("target_status"),
-        "reference_winners_old_tree": _sanitize_for_llm(prep.get("winners") or [], max_len=700),
+        "reference_winners_old_tree": _sanitize_for_llm(
+            [_radar_winner_projection(x) for x in (prep.get("winners") or [])][:5], max_len=700),
         "real_feedback_old_tree": _sanitize_for_llm(prep.get("feedback") or [], max_len=700),
         "avoid_stopped_batches": _sanitize_for_llm((prep.get("avoid") or {}).get("stopped_batches") or [], max_len=700),
         "pruned_niche_nodes_must_avoid": _sanitize_for_llm((prep.get("avoid") or {}).get("shadow_pruned_nodes") or [], max_len=700),

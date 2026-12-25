@@ -36,19 +36,20 @@ SHADOW_ACTIVITY_FILE = ROOT / "02-线索" / "_shadow_activity.jsonl"
 VALID_VERIFY_STATUSES = ("safe", "valid", "role_account")
 VERIFIED_RANK = {"safe": 0, "valid": 0, "role_account": 1}
 PROMOTED_FILTERS = ("all", "unpromoted", "promoted")
+CONTACT_KINDS = ("any", "email", "form", "none")
 
 # 白名单：只复制正式客户卡/后续排卡需要的分析字段；id/source/handle/status/
 # delivered_on/sent_on/note 由晋升引擎固定写入，绝不照抄影子侧状态。
+# v4.3：正式验证成功标识/时间不再复制；地址合并进 emails 后由主轨重新验活。
 PROMOTE_FIELDS = (
     "name", "repo", "domain", "website", "company", "location", "gh_email", "bio", "stars",
     "title", "summary", "servo_hits", "suppliers", "emails", "score", "enriched_on",
     "f_what", "f_pain", "f_supplier", "f_hook", "f_caution", "f_contact", "f_contact_title",
-    "verify_status", "verified_email", "verify_note", "verified_on", "email_status",
-    "email_type", "contact_url", "email_format", "tree_node_id", "bucket", "f_timing",
-    "hunter_email", "hunter_position", "hunter_conf", "hunter_on", "hunter_verify",
+    "email_status", "email_type", "contact_url", "email_format", "tree_node_id", "bucket",
+    "f_timing", "hunter_email", "hunter_position", "hunter_conf", "hunter_on",
     "hunter_total", "hunter_personal", "hunter_generic", "hunter_counted_on",
     "hunter_name", "prio_override", "parent_co", "parent_evidence", "ownership_checked_on",
-    "hunter_email2", "hunter_name2", "hunter_position2", "hunter_verify2",
+    "hunter_email2", "hunter_name2", "hunter_position2",
     "company_size", "employees_count", "founded_year", "industry_tags", "info_checked_on",
     "email_context", "inferred_dm", "found_on",
 )
@@ -215,11 +216,18 @@ def _parse_public_emails(value):
 
 
 def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verified_only=False,
-                      promoted="all", bucket=None, limit=100):
-    """只读列出影子候选模拟卡（不做任何写入；主库只读比对 already_in_main）。"""
+                      promoted="all", bucket=None, limit=100, contact_kind=None):
+    """只读列出影子候选模拟卡（不做任何写入；主库只读比对 already_in_main）。
+
+    v4.3：verified_only 保留历史含义；新增 contact_kind=email/form/none/any（按联系路径）。
+    排序不再依赖 Reoon 验活状态。
+    """
     promoted = str(promoted or "all").strip().lower()
     if promoted not in PROMOTED_FILTERS:
         raise CardError("promoted 只允许 all / unpromoted / promoted", 400, "bad_promoted_filter")
+    ckind_filter = str(contact_kind or "any").strip().lower()
+    if ckind_filter not in CONTACT_KINDS:
+        raise CardError("contact_kind 只允许 any / email / form / none", 400, "bad_contact_kind")
     lim = max(1, min(int(limit or 100), 500))
     tabs = _tables(shadow_con)
     if "candidates" not in tabs:
@@ -253,14 +261,28 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
         where.append("EXISTS (SELECT 1 FROM shadow_promotions sp WHERE sp.shadow_candidate_id=candidates.id)")
     elif promoted == "unpromoted" and has_promos:
         where.append("NOT EXISTS (SELECT 1 FROM shadow_promotions sp WHERE sp.shadow_candidate_id=candidates.id)")
-    order = (" ORDER BY CASE WHEN LOWER(COALESCE(verify_status,'')) IN (%s) THEN 0 ELSE 1 END, "
-             "COALESCE(score,0) DESC, id DESC LIMIT ?" % ",".join("?" for _ in VALID_VERIFY_STATUSES))
-    # 多取一些再在 Python 层过滤影子噪音，避免同行/门户占满 limit 后默认卡池为空
-    fetch_lim = min(max(lim * 3, lim + 50), 1000)
+    order = (" ORDER BY COALESCE(score,0) DESC, id DESC LIMIT ?")
+    # 多取一些再在 Python 层过滤影子噪音与 contact_kind，避免同行/门户占满 limit
+    fetch_lim = min(max(lim * 4, lim + 80), 1500)
     rows = [dict(r) for r in shadow_con.execute(
         "SELECT * FROM candidates WHERE " + " AND ".join(where) + order,
-        tuple(args) + tuple(VALID_VERIFY_STATUSES) + (fetch_lim,)).fetchall()]
+        tuple(args) + (fetch_lim,)).fetchall()]
     rows = [r for r in rows if not shadow_trees._shadow_noise_reason(r)]
+    if ckind_filter != "any":
+        def _filter_ck(r):
+            em = _parse_public_emails(r.get("emails"))
+            ve = str(r.get("verified_email") or "").strip().lower()
+            if ve and ve not in em:
+                em.insert(0, ve)
+            has_em = bool(em)
+            has_fm = shadow_trees._row_has_form(r)
+            ck = "email" if has_em else ("form" if has_fm else "none")
+            if ckind_filter == "email":
+                return has_em
+            if ckind_filter == "form":
+                return has_fm
+            return ck == "none"
+        rows = [r for r in rows if _filter_ck(r)]
     if not rows:
         return []
     ids = [int(r.get("id") or 0) for r in rows]
@@ -312,6 +334,18 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
         verified_email = str(row.get("verified_email") or "").strip()
         if verified_email and verified_email.lower() not in emails:
             emails.insert(0, verified_email.lower())
+        has_form = shadow_trees._row_has_form(row)
+        has_credible_email = shadow_trees._row_credible_email(row)
+        contact_kind = "email" if emails else ("form" if has_form else "none")
+        try:
+            _card_v2 = shadow_trees.evaluate_exploration_verdict(
+                {"Q": 1, "N": 1, "S": 1,
+                 "R": 1 if shadow_trees._row_relevant(row) else 0,
+                 "E": 1 if has_credible_email else 0, "F": 1 if has_form else 0, "U": 0},
+                phase="complete",
+                bucket=("channel" if str(row.get("bucket") or "").lower() == "channel_parked" else "terminal"))
+        except Exception:  # noqa: BLE001
+            _card_v2 = {"verdict": "insufficient", "rule_version": "exploration_v2"}
         d = {
             "id": cid,
             "shadow_candidate_id": cid,
@@ -353,6 +387,15 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
             "verified_email": verified_email,
             "verify_note": str(row.get("verify_note") or ""),
             "verified_on": str(row.get("verified_on") or ""),
+            "contact_kind": contact_kind,
+            "contact_kinds": (["email"] if emails else []) + (["form"] if has_form else []),
+            "has_credible_email": bool(has_credible_email),
+            "has_form": bool(has_form),
+            "requires_main_verify": bool(emails),
+            "verification_policy": "main_only",
+            "verification_applicable": False,
+            "rule_version": shadow_trees.EXPLORATION_RULE_VERSION,
+            "verdict": _card_v2.get("verdict") or "insufficient",
             "email_status": str(row.get("email_status") or ""),
             "email_type": str(row.get("email_type") or ""),
             "email_format": str(row.get("email_format") or ""),
@@ -375,7 +418,8 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
         }
         out.append(d)
 
-    out.sort(key=lambda x: (VERIFIED_RANK.get(str(x.get("verify_status") or "").lower(), 2),
+    _order = {"email": 0, "form": 1, "none": 2}
+    out.sort(key=lambda x: (_order.get(str(x.get("contact_kind") or "none"), 2),
                             -int(x.get("score") or 0), -int(x.get("id") or 0)))
     return out[:lim]
 
@@ -487,6 +531,15 @@ def promote_shadow_card_to_main(shadow_cid, main_db_path=MAIN_DB, shadow_db_path
     main_id = None
     promo_id = None
     now = _now()
+    card_emails = []
+    for _ek in ("emails", "verified_email", "hunter_email", "hunter_email2"):
+        for _em in _parse_public_emails(card.get(_ek)):
+            if _em and _em not in card_emails:
+                card_emails.append(_em)
+    card_has_form = bool(shadow_trees._row_has_form(card))
+    card_form_only = bool(not card_emails and card_has_form)
+    if card_form_only:
+        promo_note = _clean((promo_note + " form_only=1").strip(), 500)
     lock_path = Path(str(main_path) + ".shadow_promote.lock")
     with wdb.file_lock(lock_path, timeout=15.0):
         mcon = wdb.get_conn(main_path)
@@ -515,6 +568,14 @@ def promote_shadow_card_to_main(shadow_cid, main_db_path=MAIN_DB, shadow_db_path
             payload["delivered_on"] = None
             payload["sent_on"] = None
             payload["note"] = promo_note
+            # v4.3 晋升边界：仅复制来源证据与候选地址；清空正式验证成功标识/时间，由主轨验活。
+            payload["emails"] = ", ".join(card_emails)
+            for _vk in ("verified_email", "verify_status", "verify_note", "verified_on",
+                        "email_status", "hunter_verify", "hunter_verify2"):
+                if _vk in main_cols:
+                    payload[_vk] = ""
+            if card_form_only:
+                payload["emails"] = ""
             if "found_on" in main_cols and not payload.get("found_on"):
                 payload["found_on"] = date.today().isoformat()
             if "enriched_on" in main_cols and not payload.get("enriched_on"):
@@ -601,10 +662,16 @@ def promote_shadow_card_to_main(shadow_cid, main_db_path=MAIN_DB, shadow_db_path
     except Exception:  # 审计失败不静默：主库/追踪已落，返回明确 warning 由调用方透出
         return {"ok": True, "shadow_candidate_id": cid, "main_candidate_id": main_id,
                 "root_domain": root, "tree_node_id": node_for_note, "promoted_at": now,
-                "promotion_id": promo_id, "warning": "审计日志写入失败"}
+                "promotion_id": promo_id, "verification_policy": "main_only",
+                "verification_reset": True, "requires_main_verify": bool(card_emails),
+                "contact_kind": ("email" if card_emails else ("form" if card_has_form else "none")),
+                "form_only": card_form_only, "warning": "审计日志写入失败"}
     return {"ok": True, "shadow_candidate_id": cid, "main_candidate_id": main_id,
             "root_domain": root, "tree_node_id": node_for_note, "promoted_at": now,
-            "promotion_id": promo_id}
+            "promotion_id": promo_id, "verification_policy": "main_only",
+            "verification_reset": True, "requires_main_verify": bool(card_emails),
+            "contact_kind": ("email" if card_emails else ("form" if card_has_form else "none")),
+            "form_only": card_form_only}
 
 
 def read_shadow_activity(activity_path=SHADOW_ACTIVITY_FILE, limit=50):

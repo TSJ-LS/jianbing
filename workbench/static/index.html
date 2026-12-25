@@ -1373,7 +1373,7 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
       <button class="flowstat" data-quota="batches" type="button" title="点击打开运行设置"><span class="stat-copy"><span>今日批次（自动）</span><b id="shadow-quota-batches">—</b><small>已跑 / 日上限</small></span><span class="stat-arrow">›</span></button>
       <button class="flowstat" data-quota="queries" type="button" title="点击打开运行设置"><span class="stat-copy"><span>查询额度</span><b id="shadow-quota-queries">—</b><small>已跑 / 日上限</small></span><span class="stat-arrow">›</span></button>
       <button class="flowstat" data-quota="sandbox" type="button" title="点击打开运行设置"><span class="stat-copy"><span>活跃沙盒</span><b id="shadow-quota-sandbox">—</b><small>运行中 / 上限</small></span><span class="stat-arrow">›</span></button>
-      <button class="flowstat" data-quota="verify" type="button" title="点击打开运行设置"><span class="stat-copy"><span>验证日额</span><b id="shadow-quota-verify">—</b><small>Reoon 3 Key · 底仓线</small></span><span class="stat-arrow">›</span></button>
+      <button class="flowstat" data-quota="verify" type="button" title="点击打开运行设置"><span class="stat-copy"><span>探索判定</span><b id="shadow-quota-verify">—</b><small>exploration_v2 · 主轨验活</small></span><span class="stat-arrow">›</span></button>
     </div>
 
     <section class="panel graphbox" id="shadow-forest-card">
@@ -1466,7 +1466,7 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
           <button class="btn sm" id="shadow-btn-reload-cards">刷新卡池</button>
         </div>
         <div class="row mb8">
-          <label class="field-inline"><input type="checkbox" id="shadow-filter-verified"> verified_only（仅抽验有效）</label>
+          <label class="field-inline"><input type="checkbox" id="shadow-filter-verified"> verified_only（历史口径：仅已验有效）</label>
           <select class="input" id="shadow-filter-promoted" style="width:160px">
             <option value="all">all（全部）</option><option value="unpromoted">unpromoted（仅未晋升）</option><option value="promoted">promoted（仅已晋升）</option>
           </select>
@@ -1844,21 +1844,20 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
   </div>
 </aside>
 
-<!-- 影子运行设置抽屉（运行设置 / Worker / 队列 / Reoon / 告警 移出主流程，由「运行设置」按钮打开） -->
+<!-- 影子运行设置抽屉（运行设置 / Worker / 队列 / 探索判定 / 告警 移出主流程，由「运行设置」按钮打开） -->
 <aside class="drawer" id="shadow-run-drawer" aria-hidden="true">
   <div class="drawer-head">
     <div>
       <h2>影子运行设置</h2>
-      <div class="muted">Worker / 队列 / Reoon 日额 / 抽验窗口 · Autopilot · 只读展开不触发写入</div>
+      <div class="muted">Worker / 队列 / 探索判定 · Autopilot · 只读展开不触发写入</div>
     </div>
     <button class="btn ghost sm side-close" data-close-side="1">关闭</button>
   </div>
   <div class="drawer-body">
     <div class="card shadow-run-card" id="shadow-run-card">
       <div class="card-title">
-        <span>运行设置 <span class="sub">实时状态栏 · Worker / 队列 / Reoon 日额 / 抽验窗口 · Autopilot · 影响后续任务</span></span>
+        <span>运行设置 <span class="sub">实时状态栏 · Worker / 队列 / 探索判定 · Autopilot · 影响后续任务</span></span>
         <span class="row">
-          <button class="btn sm" id="shadow-btn-verify">手动余量抽验</button>
           <button class="btn sm primary" id="shadow-btn-refresh">刷新</button>
         </span>
       </div>
@@ -5185,12 +5184,21 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     terminal: '终端客户桶', channel: '渠道桶', hard_reject: '硬拒绝', channel_parked: '渠道池', unknown: '待定',
     safe: '安全可用', valid: '有效', role_account: '角色邮箱', catch_all: '全收',
     invalid: '无效', spamtrap: '垃圾陷阱', inbox_full: '邮箱已满', no_guess_hit: '未猜中',
-    run_batch: '跑批次', verify_surplus: '余量抽验', radar_scan: '雷达巡检',
+    run_batch: '跑批次', verify_surplus: '余量抽验（已停用）', radar_scan: '雷达巡检',
     stock_out: '竞品断货', policy: '政策供应链', expo: '行业展会', winner_review: '赢家复盘',
-    outside_window: '非抽验时段', daily_budget_low: '日额不足底仓线',
-    healthy_ready_promote: '达标可转正', awaiting_verify: '待抽验', not_ready: '未达标',
-    queries: '查询词', stage_propose: '提议', stage_approve: '批准'
+    outside_window: '非抽验时段', daily_budget_low: '日额不足底仓线', policy_disabled: '策略停用（影子不验活）',
+    healthy_ready_promote: '达标可转正', awaiting_verify: '待抽验（历史口径）', not_ready: '未达标',
+    queries: '查询词', stage_propose: '提议', stage_approve: '批准',
+    skipped: '已跳过', email: '邮箱', form: '表单', none: '无联系路径', any: '全部'
   };
+  const SHADOW_VERDICT_ZH = {
+    green: '绿 · 探索达标', yellow: '黄 · 有信号', red: '红 · 低产出（仅建议停词）',
+    insufficient: '白 · 样本不足', incomplete: '蓝 · 未完成', running: '进行中'
+  };
+  function shadowVerdictZh(v) {
+    const code = String(v || '');
+    return SHADOW_VERDICT_ZH[code] ? (code + '（' + SHADOW_VERDICT_ZH[code] + '）') : (code || '—');
+  }
   const SHADOW_ACTION_ZH = {
     card_promoted: '模拟卡晋升主库', proposed: '生成提案', job_started: '任务开始',
     job_done: '任务完成', job_failed: '任务失败', job_queued: '任务入队',
@@ -5270,32 +5278,24 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     if (!status) { wrap.innerHTML = '<div class="empty">暂无状态数据</div>'; return; }
     const worker = status.worker || {};
     const q = status.queue || worker.queue || {};
-    const reoon = status.reoon || {};
-    const keys = reoon.keys || [];
-    const win = status.verify_surplus_window || {};
     const workerState = worker.running ? '运行中' : (worker.enabled ? '已启用 / 待轮询' : '未启用');
-    const reoonText = '日额合计 ' + num(reoon.daily_total) + ' 条 · 底仓线 ' + num(status.reserve_daily) +
-      ' 条 · ' + (num(reoon.daily_total) > num(status.reserve_daily) ? '可用' : '熔断');
-    const keysHtml = keys.length ? '<div class="sub">' + keys.map(k =>
-      'K' + esc(k.key_idx) + '（Key ' + esc(k.key_idx) + '） ' + (k.ok === false ? '错误' : esc(k.daily_remaining == null ? '—' : k.daily_remaining))).join(' · ') + '</div>' : '';
-    const winText = (win.allowed ? '允许' : ('禁止' + (win.reason ? ' · ' + shadowZh(win.reason) : ''))) + ' · ' + esc(win.window || '15:00-23:30') +
-      ' · 当前 ' + esc((win.now || '').replace('T', ' ').slice(0, 16));
+    const policy = status.verification_policy || 'main_only';
     wrap.innerHTML =
       '<div class="shadow-stat"><div class="lbl">Worker 运行态</div><div class="val">' + esc(workerState) + '</div>' +
         '<div class="sub">busy（忙碌）=' + esc(worker.busy ? '是' : '否') + ' · pid（进程号） ' + esc(worker.pid == null ? '—' : worker.pid) + '</div></div>' +
       '<div class="shadow-stat"><div class="lbl">排队 / 运行中</div><div class="val">' + esc(num(q.queued)) + ' / ' + esc(num(q.running)) + '</div>' +
         '<div class="sub">' + esc(shadowZh('queued')) + ' ' + esc(num(q.queued)) + ' · ' + esc(shadowZh('running')) + ' ' + esc(num(q.running)) +
         ' · ' + esc(shadowZh('done')) + ' ' + esc(num(q.done)) + ' · ' + esc(shadowZh('failed')) + ' ' + esc(num(q.failed)) + '</div></div>' +
-      '<div class="shadow-stat"><div class="lbl">Reoon 今日日额（3 把 Key · daily_remaining（日剩余））</div><div class="val">' + esc(reoonText) + '</div>' + keysHtml + '</div>' +
-      '<div class="shadow-stat"><div class="lbl">余量抽验窗口 15:00–23:30</div><div class="val">' + esc(winText) + '</div>' +
-        '<div class="sub">可执行：' + esc(status.verify_surplus_can_run ? '是' : '否') + ' · 手动抽验亦受门禁约束</div></div>';
+      '<div class="shadow-stat"><div class="lbl">探索判定（verdict）</div><div class="val">exploration_v2 · ' + esc(policy) + '</div>' +
+        '<div class="sub">先判客户再判联系路径；影子不查 Reoon 余额（reoon_applicable=' + esc(status.reoon_applicable === false ? 'false' : '—') + '）</div></div>' +
+      '<div class="shadow-stat"><div class="lbl">联系路径与验活</div><div class="val">email / form / none</div>' +
+        '<div class="sub">' + esc(shadowZh('policy_disabled')) + ' · 地址统一由主轨正常验活；旧抽验入口 409</div></div>';
 
     const warnings = [];
     (jobs || []).forEach(j => {
       const w = (j.result || {}).warnings;
       if (Array.isArray(w)) w.forEach(x => { const s = String(x || '').trim(); if (s && warnings.indexOf(s) < 0) warnings.push(s); });
     });
-    if (reoon.error) warnings.push('Reoon 余额读取异常：' + reoon.error);
     warnWrap.innerHTML = warnings.length
       ? '<div class="shadow-warn"><b>降级告警（Phase 3 warnings）</b>：' + warnings.map(x => esc(x)).join('；') + '</div>'
       : '';
@@ -5344,9 +5344,7 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     set('#shadow-quota-queries', num(u.queries) + ' / ' + num(u.max_queries));
     set('#shadow-quota-sandbox', num(ap.active_sandbox) + ' / ' + num(ap.max_active_sandbox));
     const st = status || {};
-    const reoon = st.reoon || {};
-    set('#shadow-quota-verify', num(reoon.daily_total) + ' / 底仓 ' + num(st.reserve_daily) +
-      (reoon.ok === false ? '（异常）' : (num(reoon.daily_total) > num(st.reserve_daily) ? '' : '（熔断）')));
+    set('#shadow-quota-verify', (st.verification_policy || 'main_only') + ' · 不查 Reoon');
     renderShadowFlowStatus();
   }
 
@@ -5431,9 +5429,8 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     const running = !!(worker.running);
     const enabled = running || !!(s.autopilot_enabled) || !!(worker.enabled);
     const label = running ? '运行中' : (enabled ? '待机' : '已暂停');
-    const reoonBad = !!(st.reoon && st.reoon.ok === false);
     el.classList.toggle('paused', !running);
-    el.innerHTML = '<i class="dot"></i>活水' + label + ' · ' + (reoonBad ? '日额异常' : '影子库');
+    el.innerHTML = '<i class="dot"></i>活水' + label + ' · 影子库 · 主轨验活';
   }
 
   function toggleShadowLayer() {
@@ -6041,18 +6038,21 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
       ? '<button class="btn sm" disabled>' + (c.promoted ? '已晋升' : '已在主库') + '</button>'
       : '<button class="btn sm primary" data-shadow-action="promote-card" data-cid="' + esc(c.id) +
         '" data-company="' + esc(title) + '" data-domain="' + esc(c.root_domain || '') + '">晋升入主库</button>';
-    const verifyText = c.verify_status ? shadowZh(c.verify_status) : '未验';
-    const verifyClass = ['safe', 'valid', 'role_account'].includes(String(c.verify_status || '')) ? 'ok' : 'muted';
+    const verifyText = c.verify_status ? ('历史验活：' + shadowZh(c.verify_status)) : '历史验活：未验（主轨验活）';
+    const ck = String(c.contact_kind || (c.has_credible_email ? 'email' : (c.has_form ? 'form' : 'none')));
+    const ckLabel = ck === 'email' ? 'email（邮箱）' : (ck === 'form' ? 'form（官网表单）' : 'none（暂无联系路径）');
     return '<div class="shadow-card ' + (disabled ? 'disabled' : '') + '" data-card-id="' + esc(c.id) + '">' +
       '<div class="shadow-card-title">' + badge + '<b>' + esc(title) + '</b>' +
         '<span class="mono muted">' + esc(c.root_domain || c.domain || '') + '</span>' +
-        '<span class="badge ' + verifyClass + '">' + esc(verifyText) + '</span>' +
+        '<span class="badge info">' + esc(ckLabel) + '</span>' +
+        '<span class="badge ' + (String(c.verdict || '') === 'green' ? 'ok' : 'muted') + '">' + esc(shadowVerdictZh(c.verdict || '')) + '</span>' +
+        '<span class="badge muted">' + esc(verifyText) + '</span>' +
         (c.bucket ? '<span class="badge muted">' + esc(shadowZh(c.bucket)) + '</span>' : '') +
         '<span class="badge info">score（评分）' + esc(num(c.score)) + '</span>' + btn + '</div>' +
       '<div class="shadow-card-grid">' +
         '<div><b>country（国家）：</b>' + esc(c.country || c.location || '—') + '</div>' +
         '<div><b>tree_label（树节点）：</b>' + esc((c.tree_label || '—') + ' · ' + (c.trunk_label || '—') + ' · ' + (c.tree_node_id || '未分节点')) + '</div>' +
-        '<div><b>verify_status（验活状态）：</b>' + esc(verifyText) + ' · verified_email（验活邮箱） ' + esc(c.verified_email || '—') + '</div>' +
+        '<div><b>联系路径（contact_kind）：</b>' + esc(ckLabel) + ' · 需主轨验活：' + (c.requires_main_verify ? '是' : '否') + ' · 已验地址：' + esc(c.verified_email || '—') + '</div>' +
         '<div><b>already_in_main（已在主库）：</b>' + (c.already_in_main ? ('是' + (c.main_candidate_id ? '（#' + esc(c.main_candidate_id) + '）' : '')) : '否') +
           ' · promoted（已晋升）：' + (c.promoted ? ('是 · ' + esc(c.promoted_at || '')) : '否') + '</div>' +
       '</div>' + warn +
@@ -6087,12 +6087,33 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     wrap.innerHTML = list.map(shadowCardHtml).join('');
   }
 
+  function ensureShadowContactKindFilter() {
+    // v4.3：动态创建 contact_kind 筛选，保持 UI v1.2 55 静态控件基线不变
+    if (document.getElementById('shadow-filter-contact-kind')) return;
+    const anchor = document.getElementById('shadow-filter-promoted');
+    if (!anchor || !anchor.parentNode) return;
+    const sel = document.createElement('select');
+    sel.className = 'input';
+    sel.id = 'shadow-filter-contact-kind';
+    sel.style.width = '190px';
+    [['any', 'contact_kind（联系路径：全部）'], ['email', 'email（有公开邮箱证据）'],
+     ['form', 'form（仅官网表单）'], ['none', 'none（暂无联系路径）']].forEach(pair => {
+      const opt = document.createElement('option');
+      opt.value = pair[0];
+      opt.textContent = pair[1];
+      sel.appendChild(opt);
+    });
+    anchor.parentNode.insertBefore(sel, anchor);
+  }
+
   async function loadShadowCards() {
+    ensureShadowContactKindFilter();
     const p = new URLSearchParams();
     p.set('promoted', ($('#shadow-filter-promoted') && $('#shadow-filter-promoted').value) || 'all');
     p.set('limit', '100');
     if ($('#shadow-filter-tree') && $('#shadow-filter-tree').value) p.set('tree_node_id', $('#shadow-filter-tree').value);
     if ($('#shadow-filter-verified') && $('#shadow-filter-verified').checked) p.set('verified_only', 'true');
+    if ($('#shadow-filter-contact-kind') && $('#shadow-filter-contact-kind').value) p.set('contact_kind', $('#shadow-filter-contact-kind').value);
     if ($('#shadow-filter-bucket') && $('#shadow-filter-bucket').value.trim()) p.set('bucket', $('#shadow-filter-bucket').value.trim());
     const data = await api('/api/shadow/cards?' + p.toString());
     const items = (data && data.items) || [];
@@ -7060,7 +7081,7 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     bindShadowBtn('#shadow-btn-autopilot-run', async () => {
       const ok = await confirmDialog({
         title: '立即巡检并自动种树',
-        html: '将入队一次性小预算 Autopilot 链：radar_scan（DeepSeek 搜索兜底）→ 自动起草/审批 1 批（≤4 词）→ run_batch → 窗口内自动抽验 / 0 存活自动止损。<b>不修改 Autopilot 长期开关、不写主库</b>。',
+        html: '将入队一次性小预算 Autopilot 链：radar_scan（DeepSeek 搜索兜底）→ 自动起草/审批 1 批（≤4 词）→ run_batch → 仅按 exploration_v2 探索判定决定是否止损（影子不调用 Reoon 验活）。<b>不修改 Autopilot 长期开关；不自动晋升主库</b>',
         confirmText: '确认执行', danger: true
       });
       if (!ok) return;
@@ -7069,13 +7090,6 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
         toast('已入队一次性 Autopilot 链 job #' + ((res && res.job_id) || '?'));
         await loadShadowStatus();
       } catch (e) { showErrorModal('触发 Autopilot 失败', e); }
-    });
-    bindShadowBtn('#shadow-btn-verify', async () => {
-      try {
-        const res = await api('/api/shadow/verify-surplus', { method: 'POST', body: {} });
-        toast('已入队手动余量抽验 job #' + ((res && res.job_id) || '?') + '（受 15:00–23:30 与日额 >10 门禁约束）');
-        await loadShadowStatus();
-      } catch (e) { showErrorModal('入队抽验失败', e); }
     });
     bindShadowBtn('#shadow-btn-radar-scan', async () => {
       try {
@@ -7116,7 +7130,9 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
         btn.textContent = '发起提议（DeepSeek 受控生成）';
       }
     });
-    const filterEls = ['#shadow-filter-verified', '#shadow-filter-promoted', '#shadow-filter-tree'];
+    ensureShadowContactKindFilter();
+    const filterEls = ['#shadow-filter-verified', '#shadow-filter-contact-kind',
+                       '#shadow-filter-promoted', '#shadow-filter-tree'];
     filterEls.forEach(sel => { const el = $(sel); if (el) el.addEventListener('change', () => loadShadowCards().catch(e => showErrorModal('加载模拟卡失败', e))); });
     const bucketEl = $('#shadow-filter-bucket');
     if (bucketEl) bucketEl.addEventListener('change', () => loadShadowCards().catch(e => showErrorModal('加载模拟卡失败', e)));
