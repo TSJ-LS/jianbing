@@ -889,13 +889,18 @@ SHADOW_PEER_PATTERNS = (
     "lewansoul", "hiwonder", "feetech", "dspower", "fashionstar", "yfrobot", "sinoedtech",
 )
 SHADOW_NOISE_DOMAIN_PATTERNS = (
-    "thelewansoul", "yfrobot", "sinoedtech", "robotspoint", "humanoidmaxalliance", "ces2026",
+    "robotspoint", "humanoidmaxalliance", "ces2026",
     "linkedin.com", "indeed.com", "glassdoor.com", "crunchbase.com",
 )
-_PORTAL_RE = re.compile(
+# 门户/新闻/招聘/财经类词根：域名按词边界全量扫；自由文本只扫标题且保留内容站点类词，
+# 避免公司名/标题里含 jobs / financial（如 Steve Jobs Robotics、ABC Financial）被误杀。
+_PORTAL_DOMAIN_RE = re.compile(
     r"(?<![a-z])(?:news|jobs?|careers?|recruit(?:ment|ing)?|hiring|salary|finance|financial|"
     r"directory|portal|linkedin|indeed|glassdoor|crunchbase|wikipedia|reddit)(?![a-z])"
     r"|新闻|招聘|求职|财经|目录|门户", re.I)
+_PORTAL_TITLE_RE = re.compile(
+    r"(?<![a-z])(?:news|directory|portal|linkedin|indeed|glassdoor|crunchbase|wikipedia|reddit)(?![a-z])"
+    r"|新闻|目录|门户", re.I)
 
 
 def _shadow_noise_reason(row):
@@ -910,14 +915,16 @@ def _shadow_noise_reason(row):
     dom = dom[4:] if dom.startswith("www.") else dom
     text = " ".join(str(r.get(k) or "") for k in (
         "root_domain", "domain", "website", "handle", "name", "company", "title")).lower()
+    title = str(r.get("title") or "").lower()
     for pat in SHADOW_PEER_PATTERNS:
         if pat in text:
             return "peer_or_factory:%s" % pat
     for pat in SHADOW_NOISE_DOMAIN_PATTERNS:
         if pat in dom or pat in text:
             return "noise_domain:%s" % pat
-    if _PORTAL_RE.search(text):
-        return "portal_or_news:%s" % _PORTAL_RE.search(text).group(0)
+    m = _PORTAL_DOMAIN_RE.search(dom) or _PORTAL_TITLE_RE.search(title)
+    if m:
+        return "portal_or_news:%s" % m.group(0)
     raw_title = str(r.get("title") or r.get("name") or r.get("company") or "").strip()
     has_title = bool(raw_title) and raw_title.lower() not in (dom, "unknown", "untitled", "n/a", "-")
     has_body = any(_clean_text(r.get(k), 200) for k in ("f_what", "f_hook", "f_pain", "bio", "summary"))

@@ -149,15 +149,15 @@ def _forbidden_reason(card):
         tld = "." + root.rsplit(".", 1)[-1] if "." in root else ""
         if tld in (".cn", ".ru", ".ir", ".kp"):
             return "命中禁区地区域名后缀：%s" % tld
-    noise = shadow_trees._shadow_noise_reason(card)
-    if noise:
-        return "影子噪音过滤（同行/门户/空壳）：%s" % noise
     text = "\n".join(str(card.get(k) or "") for k in (
         "f_what", "f_hook", "f_pain", "f_caution", "f_supplier", "f_timing",
         "company", "name", "note", "summary", "bio", "title"))
     red = _feetech_redline(text)
     if red:
         return red
+    noise = shadow_trees._shadow_noise_reason(card)
+    if noise:
+        return "影子噪音过滤（同行/门户/空壳）：%s" % noise
     return ""
 
 

@@ -821,7 +821,9 @@ def _autopilot_verify_after_batch(con, now, balance_fn, activity_path, force, bu
             continue
         try:
             ev = st.evaluate_batch(con, bid, write_event=False)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            actions.append({"action": "verify_skipped_evaluate", "batch_id": bid,
+                            "error": "%s: %s" % (type(e).__name__, e)})
             continue
         m = ev.get("metrics") or {}
         if int(m.get("live_terminal") or 0) <= 0 or int(m.get("with_email") or 0) <= 0:
@@ -895,7 +897,9 @@ def _autopilot_approve_proposed(con, max_batches, max_queries, usage, now_iso, a
 
 
 def _autopilot_safe_slug(value, fallback):
-    s = "".join(c if (c.isalnum() or c in "-_") else "-" for c in str(value or "").lower())
+    # 下游 _validate_slug 只接受 ASCII [a-z0-9_-]；中文等非 ASCII 一律替换为 '-'
+    s = "".join(c if ((c.isascii() and c.isalnum()) or c in "-_") else "-"
+                for c in str(value or "").lower())
     s = s.strip("-_")
     return (s or fallback)[:56]
 

@@ -5799,7 +5799,8 @@ def test_shadow_phase3_tree_radar_worker():
                               "g10=%s g16=%s glow=%s" % (g10.get("reason"), g16.get("allowed"), glow.get("reason")))
 
                         cmds.clear()
-                        job_v = sw.enqueue_job(con, "verify_surplus", {"now": "2026-12-23T16:00:00"})
+                        job_v = sw.enqueue_job(con, "verify_surplus",
+                                               {"now": "2026-12-23T16:00:00", "date": "2026-12-23"})
                         res_v = sw.run_once(db_path=shadow_path, main_db_path=dst,
                                             activity_path=shadow_activity,
                                             lock_path=Path(tmp) / ".shadow_worker.lock",
@@ -5819,7 +5820,8 @@ def test_shadow_phase3_tree_radar_worker():
                               "cmd=%s" % " ".join(verify_cmd))
 
                         cmds.clear()
-                        sw.enqueue_job(con, "verify_surplus", {"now": "2026-12-23T10:00:00"})
+                        sw.enqueue_job(con, "verify_surplus",
+                                       {"now": "2026-12-23T10:00:00", "date": "2026-12-23"})
                         res_v10 = sw.run_once(db_path=shadow_path, main_db_path=dst,
                                               activity_path=shadow_activity,
                                               lock_path=Path(tmp) / ".shadow_worker.lock",
@@ -7109,6 +7111,140 @@ def test_shadow_autopilot_chain_and_prune():
                   "%s→%s" % (main_fp_before[:12], main_fp_after[:12]))
 
 
+def test_shadow_review_fixes_m29():
+    print("\n[M29] 代码审查 11 条修复回归：slug ASCII/门户不误杀/设置校验/红线优先/UI 状态")
+    from datetime import datetime as _dt
+    from workbench import shadow_db as sdb
+    from workbench import shadow_trees as st
+    from workbench import shadow_cards as sc
+    from workbench import shadow_worker as sw
+
+    # P1-1 中文 slug 兜底（下游 _validate_slug 只接受 ASCII）
+    cn = sw._autopilot_safe_slug("欧洲展会", "auto-7")
+    mix = sw._autopilot_safe_slug("欧洲-Expo_2026", "fallback")
+    check("M29 中文 slug 自动降级 ASCII：中文标题不会触发 bad_slug",
+          cn == "auto-7" and mix == "expo_2026" and st._validate_slug(mix) == "expo_2026"
+          and st._validate_slug(cn) == "auto-7",
+          "cn=%r mix=%r" % (cn, mix))
+
+    # P1-2 门户过滤只按域名/标题内容站词根，不误杀含 jobs/financial 的公司名或标题
+    s_jobs = st._shadow_noise_reason({
+        "name": "Steve Jobs Robotics", "title": "Steve Jobs Robotics",
+        "root_domain": "stevejobsrobotics.com"})
+    s_fin = st._shadow_noise_reason({
+        "name": "ABC Financial", "company": "ABC Financial", "title": "ABC Financial",
+        "root_domain": "abcfinancial.com"})
+    s_dir = st._shadow_noise_reason({
+        "name": "Automation-list",
+        "title": "Industrial Automation Vendors Directory | Automation-List",
+        "root_domain": "automation-list.com"})
+    s_news = st._shadow_noise_reason({
+        "name": "Robottoday", "title": "Global AI &amp; Robotics News - RobotToday",
+        "root_domain": "robottoday.com"})
+    s_dom = st._shadow_noise_reason({"name": "x", "root_domain": "robotics-jobs.com"})
+    check("M29 门户过滤不误杀公司名/标题含 jobs/financial，真门户仍被拦",
+          s_jobs == "" and s_fin == ""
+          and s_dir.lower() == "portal_or_news:directory"
+          and s_news.lower() == "portal_or_news:news"
+          and s_dom.lower() == "portal_or_news:jobs",
+          "jobs=%r fin=%r dir=%s news=%s dom=%s" % (s_jobs, s_fin, s_dir, s_news, s_dom))
+
+    # P2-5 / P2-6 同块清理：冗余噪音域移除 + 门户正则单次绑定
+    tree_src = (ROOT / "workbench" / "shadow_trees.py").read_text(encoding="utf-8")
+    check("M29 噪音域名单去掉 peer 已覆盖的 3 项，无重复 regex search",
+          not any(x in st.SHADOW_NOISE_DOMAIN_PATTERNS for x in ("thelewansoul", "yfrobot", "sinoedtech"))
+          and "_PORTAL_RE.search(text)" not in tree_src
+          and "_PORTAL_DOMAIN_RE.search(dom) or _PORTAL_TITLE_RE.search(title)" in tree_src,
+          "noise_domains=%s" % (st.SHADOW_NOISE_DOMAIN_PATTERNS,))
+
+    # P2-2 / P2-3 / P2-4 设置入参：拒绝非整数 float / None / 布尔
+    bad_cases = [("bool", 0.5), ("bool", 1.5), ("bool", None), ("bool", []),
+                 ("int", 2.7), ("int", True), ("int", "true")]
+    bad_ok = []
+    for kind, val in bad_cases:
+        try:
+            got = sdb._setting_value_to_db(kind, val)
+            bad_ok.append("%s(%r) accepted=%r" % (kind, val, got))
+        except ValueError:
+            pass
+    valid_cases = [("bool", True, "true"), ("bool", 0, "false"), ("bool", 1, "true"),
+                   ("bool", 1.0, "true"), ("bool", "off", "false"),
+                   ("int", 2, "2"), ("int", 2.0, "2")]
+    valid_bad = [x for x in valid_cases if sdb._setting_value_to_db(x[0], x[1]) != x[2]]
+    check("M29 shadow_settings 拒绝 None/非整数 float/布尔整型，合法值保持不变",
+          not bad_ok and not valid_bad,
+          "bad=%s valid_bad=%s" % (bad_ok, valid_bad))
+
+    # P2-7 FEETECH 红线优先于同行噪音原因；纯噪音仍回噪音原因
+    red_card = {"name": "FEETECH Europe Dealer", "company": "FEETECH",
+                "root_domain": "feetech-dealer.example",
+                "f_what": "FEETECH 欧洲经销商", "f_hook": "缺舵机", "f_pain": "交期"}
+    noise_card = {"name": "Robot Point", "root_domain": "robotspoint.com",
+                  "f_what": "做机器人", "f_hook": "缺舵机", "f_pain": "交期"}
+    red_r = sc._forbidden_reason(red_card)
+    noise_r = sc._forbidden_reason(noise_card)
+    check("M29 FEETECH 红线优先于噪音过滤原因，普通噪音仍回噪音原因",
+          "红线" in red_r and "噪音过滤" not in red_r
+          and "噪音过滤" in noise_r and "robotspoint" in noise_r,
+          "red=%s noise=%s" % (red_r[:80], noise_r[:80]))
+
+    # P2-1 evaluate_batch 异常记录 action，不再静默
+    with tempfile.TemporaryDirectory(prefix="wb_m29_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            shadow_path = Path(tmp) / "shadow_m29.db"
+            act = out / "_shadow_activity_m29.jsonl"
+            sdb.init_shadow_db(db_path=shadow_path, main_db_path=dst,
+                               sources_path=tools / "sources.json")
+            con = sqlite3.connect(str(shadow_path))
+            con.row_factory = sqlite3.Row
+            now = "2026-12-25T09:00:00"
+            bid = con.execute(
+                "INSERT INTO living_water_batches(code,trigger_type,mode,target_tree_node_id,"
+                "parent_tree_node_id,bucket_hint,seed_candidate_ids,hypothesis,status,decision_note,"
+                "created_at,updated_at) VALUES ('LW-M29-EV','manual_new_branch','new_branch',"
+                "'industry/m29','industry','terminal','[]','m29','evaluated','',?,?)",
+                (now, now)).lastrowid
+            con.execute("INSERT INTO living_water_events(batch_id,tree_node_id,stage,actor,created_at) "
+                        "VALUES (?,?, 'approve', 'autopilot', ?)", (bid, "industry/m29", now))
+            con.commit()
+            actions = []
+            with patch.object(st, "evaluate_batch", side_effect=RuntimeError("boom")):
+                sw._autopilot_verify_after_batch(
+                    con, _dt(2026, 12, 25, 16, 0), lambda k: (20, 0), act, False, None, actions)
+            con.close()
+            hit = [a for a in actions if a.get("action") == "verify_skipped_evaluate"]
+            check("M29 evaluate_batch 异常不再静默：记录 verify_skipped_evaluate",
+                  bool(hit) and hit[0].get("batch_id") == bid
+                  and "RuntimeError" in str(hit[0].get("error") or ""),
+                  str(actions))
+
+    # P1-3 / P2-9 前端：Autopilot 拉取失败保留状态 + job_queued 重复键移除
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    fn_m = re.search(r"function renderShadowAutopilot\(ap\) \{.*?\n  \}", html, re.S)
+    fn_src = fn_m.group(0) if fn_m else ""
+    guard_ok = ("if (!ap) return;" in fn_src and "const data = ap || {};" not in fn_src)
+    node_ok = False
+    node = shutil.which("node")
+    if guard_ok and node:
+        js = ("const el={checked:true}; const quota={textContent:'keep'};\n"
+              "function $(s){return s==='#shadow-autopilot-toggle'?el:quota;}\n"
+              + fn_src +
+              "\nrenderShadowAutopilot(null);\n"
+              "if(el.checked!==true||quota.textContent!=='keep') throw new Error('changed');\n"
+              "console.log('OK');\n")
+        with tempfile.TemporaryDirectory(prefix="wb_m29_ui_") as uitmp:
+            jsp = Path(uitmp) / "ui_check.js"
+            jsp.write_text(js, encoding="utf-8")
+            pr = subprocess.run([node, str(jsp)], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+        node_ok = pr.returncode == 0 and "OK" in (pr.stdout or "")
+    check("M29 Autopilot 拉取失败不翻回关闭：render(null) 保留开关与配额",
+          guard_ok and (node_ok if node else True),
+          "guard=%s node=%s" % (guard_ok, node_ok))
+    check("M29 SHADOW_ACTION_ZH 不再重复定义 job_queued",
+          html.count("job_queued:") == 1, "count=%d" % html.count("job_queued:"))
+
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -7280,6 +7416,7 @@ def main():
                test_shadow_autopilot_settings_and_schedule,
                test_shadow_quality_gates,
                test_shadow_autopilot_chain_and_prune,
+               test_shadow_review_fixes_m29,
                test_overview_lazy_fold_report_quota,
                test_static_page_and_api_alignment, test_launcher_m4):
         try:

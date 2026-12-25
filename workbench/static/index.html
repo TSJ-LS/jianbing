@@ -3338,7 +3338,7 @@ select.input { padding-right: 6px; }
     stopped: '止损', approved: '批准批次', promoted: '转正入谱', evaluated: '刷新评估',
     query_edited: '修改查询词', query_deleted: '删除查询词', grafted: '孤星芽嫁接',
     wake: '唤醒休眠枝', prune: '剪枝', radar_scan: '雷达巡检', verify: '余量抽验',
-    job_queued: '任务入队', autopilot_verify_queued: '自动入队余量抽验',
+    autopilot_verify_queued: '自动入队余量抽验',
     autopilot_run_batch_queued: '自动入队跑批次', autopilot_propose_failed: '自动起草提案失败',
     autopilot_error: 'Autopilot 异常'
   };
@@ -3462,7 +3462,8 @@ select.input { padding-right: 6px; }
     const el = $('#shadow-autopilot-toggle');
     const quota = $('#shadow-autopilot-quota');
     if (!el) return;
-    const data = ap || {};
+    if (!ap) return; // 拉取失败保留上一次状态，避免误翻回关闭
+    const data = ap;
     const s = data.settings || {};
     const u = data.usage || {};
     el.checked = !!s.autopilot_enabled;

@@ -225,10 +225,16 @@ def _setting_value_to_db(kind, value):
     if kind == "bool":
         if isinstance(value, bool):
             b = value
-        elif isinstance(value, (int, float)) and int(value) in (0, 1):
+        elif isinstance(value, int) and value in (0, 1):
+            b = bool(value)
+        elif isinstance(value, float):
+            if value not in (0.0, 1.0):
+                raise ValueError("布尔设置只接受 true / false")
             b = bool(int(value))
         else:
-            s = str(value or "").strip().lower()
+            if value is None:
+                raise ValueError("布尔设置只接受 true / false")
+            s = str(value).strip().lower()
             if s in ("1", "true", "yes", "on"):
                 b = True
             elif s in ("0", "false", "no", "off", ""):
@@ -236,12 +242,14 @@ def _setting_value_to_db(kind, value):
             else:
                 raise ValueError("布尔设置只接受 true / false")
         return "true" if b else "false"
+    if isinstance(value, bool):
+        raise ValueError("整型设置不能是布尔值")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError("整型设置必须是整数")
     try:
         n = int(value)
     except (TypeError, ValueError):
         raise ValueError("整型设置必须是数字")
-    if isinstance(value, bool) or str(value).strip().lower() in ("true", "false"):
-        raise ValueError("整型设置不能是布尔值")
     return str(n)
 
 
