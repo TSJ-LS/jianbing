@@ -4627,8 +4627,8 @@ def test_v32_frontend_static():
                                   "addEventListener('mousedown'", "data-node-id", "node-q-del")))
     check("总控: 4 张可点击行动卡 + 二级切换（今日行动与动态 | 额度与 3 日报告）",
           all(x in html for x in ('id="overview-actions"', 'data-go="drafts-first"', 'data-go="drafts-t2"',
-                                  'data-go="feedback"', 'data-go="leads-terminal"', '待审首封', '待跟进 Touch 2',
-                                  '待确认回信', '非鬼屋终端现货', 'id="overview-subtabs"',
+                                  'data-go="feedback"', 'data-go="leads-terminal"', '待审首封', '二次跟进',
+                                  '待确认回信', '非特效终端', 'd.non_anim_terminal_stock', 'id="overview-subtabs"',
                                   'data-osub="today"', 'data-osub="quota"', 'id="ov-pane-today"', 'id="ov-pane-quota"')))
     check("总控: 动态筛选新增 followup「二次跟进」胶囊 + 事件标签 + 分组",
           'data-afilter="followup"' in html and "二次跟进" in html
@@ -4662,11 +4662,20 @@ def test_v12_phase2_frontend_static():
     check("线索: 搜索常驻 + 筛选按需折叠 + 抽屉分组（dsec）",
           all(x in html for x in ('id="lead-filter-summary"', 'class="lead-filters-fold"',
                                   'id="lead-filters"', 'class="dsec"', 'class="dsec-title"')))
-    check("审稿: 右侧分区 CustomerContext/ResearchFacts/ProductMatch/DraftEditor/ReviewChecks/ReviewActions",
-          all(x in html for x in ('客户上下文', '背调事实（ResearchFacts）', '产品匹配（ProductMatch）',
-                                  'DraftEditor · ', 'ReviewChecks · ', 'ReviewActions · ')))
+    check("审稿: 客户上下文、背调、产品匹配、正文编辑、校验详情和保存覆推均可达",
+          all(x in html for x in ('客户上下文', '客户背调', '产品匹配', 'id="draft-context"',
+                                  'id="draft-editor-card"', 'id="ed-subject"', 'id="ed-body"',
+                                  'id="qa-status"', 'id="btn-see-checks"', 'id="btn-save-draft"',
+                                  'id="btn-repush"', 'id="draft-rewrite-options"', 'id="btn-ai"')))
+    check("报告: 商机按后端公司统计，不能把全部已联系客户当成商机",
+          "fb.opp_stats?.companies_with_stage" in html and "fb.opp_stats?.demand_companies" in html
+          and "oppTotal = cust.length" not in html)
     check("回信: 商机口径与回信公司级分开 + 商机阶段分布带",
           all(x in html for x in ('id="fb-opp-stats"', '已记录商机', '当前需求阶段', 'fb-stage-chips')))
+    check("已联系客户: 进展摘要可展开独立编辑，保留反馈与五项商机字段",
+          all(x in html for x in ('<details class="opprow"', 'class="opp-preview"', 'fbOppEditHtml(c)',
+                                  'fb-opp-stage', 'fb-opp-need', 'fb-opp-next', 'fb-opp-date', 'fb-opp-loss',
+                                  "fbSaveOpp(osb.getAttribute('data-cid'), 'list')", "saveFeedback(sb.getAttribute('data-cid'))")))
     check("回信: body_main 展示 / body_quoted 折叠 + 四组队列文案（稍后跟进/系统通知）",
           all(x in html for x in ('m.body_main', 'm.body_quoted', '稍后跟进', '系统通知（工单/OOO/退信）')))
 
@@ -7612,8 +7621,9 @@ def test_shadow_phase4_cards_and_promote():
                           str(act_list[0])[:200] if act_list else None))
 
             html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
-            need = ("影子实验室（Shadow）", "影子试跑态 · 独立库 shadow_leads.db · 仅验证不出卡 · 主轨零影响",
-                    "实时状态栏", "动态森林与活水控制台", "外部情报雷达", "虚拟模拟卡池",
+            need = ("影子实验室", "独立试验 · 不出卡、不发信，人工晋升后进入主轨",
+                    "实时状态栏", "影子获客树", "shadow-flow-sources", "shadow-node-inspector",
+                    "shadow-layer-seg", "shadow-flow-status", "外部情报雷达", "虚拟模拟卡池",
                     "探索判定", "shadow-filter-contact-kind", "contact_kind", "立即巡检雷达",
                     "基于此情报生成种树提案", "晋升入主库",
                     "noopener noreferrer", "/api/shadow/cards", "/api/shadow/activity",
@@ -10342,7 +10352,7 @@ def test_static_page_and_api_alignment():
     check("index.html: Apple 浅色设计 token + 旧版回退 token + 品牌内联 SVG",
           "--bg-sidebar: #EDF1F7" in html and "--accent: #0667DC" in html
           and "--bg-sidebar: #0F172A" in html and "--accent: #2563EB" in html
-          and 'fill="#1E293B"' in html and "--font-mono" in html)
+          and '<span class="emblem" aria-hidden="true"><svg' in html and "--font-mono" in html)
     check("index.html: v1.2 侧栏分组 / 旧版回退入口 / 新页面容器与装载函数",
           all(x in html for x in ("工作空间", "分析与探索", "nav-group-bottom",
                                   'id="view-reports"', 'id="view-settings"',
