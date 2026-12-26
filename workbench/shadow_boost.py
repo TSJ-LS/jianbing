@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from pathlib import Path
 
 from workbench import shadow_db as sdb
 from workbench import shadow_trees as st
+from workbench import shadow_websearch as sww
 
 SHANGHAI = timezone(timedelta(hours=8))
 ROOT = Path(__file__).resolve().parent.parent
@@ -995,6 +997,88 @@ def _run_hits(con, run_id):
         return []
 
 
+_FORM_URL_RE = re.compile(r"(contact|kontakt|contacto|impressum|imprint|联系|get-in-touch|reach-us|support-contact)", re.I)
+_BAD_FORM_URL_RE = re.compile(r"(\.pdf$|\.jpe?g$|\.png$|\.webp$|/blog|/news|/article|/press/|/post/|/docs/|/video/|indexlist|/company/|/firm/|/corp/)", re.I)
+
+
+def _evidence_has_form(cand, stage):
+    """只有已抽样且真完成 enrich/deep_probe 的行，才承认真实联系表单/表单 URL。"""
+    if str(stage or "") != "sampled" or not cand:
+        return False
+    try:
+        if int(cand.get("fetched") or 0) != 1:
+            return False
+    except (TypeError, ValueError):
+        return False
+    note = str(cand.get("note") or "")
+    enrich_marker = (bool(str(cand.get("enriched_on") or "").strip())
+                     or "deep_probe" in note.lower()
+                     or any(str(cand.get(k) or "").strip() for k in ("f_what", "f_hook", "f_pain")))
+    if not enrich_marker:
+        return False
+    for k in ("has_form", "contact_form"):
+        v = cand.get(k)
+        if v in (1, True, "1", "true", "True", "yes", "YES"):
+            return True
+    if str(cand.get("contact_kind") or "").strip().lower() == "form":
+        return True
+    for k in ("form_url", "contact_url"):
+        u = str(cand.get(k) or "").strip()
+        if u and _FORM_URL_RE.search(u) and not _BAD_FORM_URL_RE.search(u):
+            return True
+    return False
+
+
+def _clean_reject_note(note):
+    parts = []
+    for p in str(note or "").split("|"):
+        x = p.strip()
+        if not x:
+            continue
+        if x.lower().startswith("deep_probe"):
+            continue
+        if x not in parts:
+            parts.append(x)
+    return "；".join(parts)
+
+
+def _evidence_reject_reason(cand, h, stage):
+    r = str((h or {}).get("reason") or "").strip()
+    if r:
+        return r
+    if not cand:
+        return "candidate_missing"
+    status = str(cand.get("status") or "").strip().lower()
+    bucket = str(cand.get("bucket") or "").strip().lower()
+    note = _clean_reject_note(cand.get("note"))
+    if status == "rejected" or bucket == "hard_reject":
+        return note or ("hard_reject" if bucket == "hard_reject" else "rejected")
+    if str(stage or "") != "sampled":
+        try:
+            fetched = int(cand.get("fetched") or 0) == 1
+        except (TypeError, ValueError):
+            fetched = False
+        if fetched:
+            return "discovered_not_sampled: 首轮抽样限额（每词≤2/整批≤8）"
+        return "not_sampled: 首轮抽样限额（每词≤2/整批≤8）"
+    try:
+        fetched = int(cand.get("fetched") or 0) == 1
+    except (TypeError, ValueError):
+        fetched = False
+    if not fetched:
+        return "enrich_not_completed: 未抓站/未 enrich"
+    if bucket not in ("terminal", "channel", "channel_parked"):
+        if note:
+            return "bucket_not_target:%s（%s）" % (bucket or "unknown", note)
+        return "bucket_not_target:%s" % (bucket or "unknown")
+    if not st._row_relevant(cand):
+        noise = st._shadow_noise_reason(cand)
+        if noise:
+            return "noise_filtered:%s" % noise
+        return "not_relevant: 缺少应用/需求证据"
+    return ""
+
+
 def progress_for_run(con, run_id):
     r = _run_row(con, run_id) or {}
     if not r:
@@ -1027,10 +1111,16 @@ def progress_for_run(con, run_id):
             done_q = 0
     hits = _run_hits(con, run_id)
     domains = []
+    hit_stage = {}
     for h in hits:
         rd = str(h.get("root_domain") or "").strip().lower()
         if rd and rd not in domains:
             domains.append(rd)
+        if rd:
+            if int(h.get("sample_rank") or 0) > 0 or str(h.get("stage") or "") == "sampled":
+                hit_stage[rd] = "sampled"
+            else:
+                hit_stage.setdefault(rd, "discovered")
     # 读取候选事实（只读影子库）
     cand_by_domain = {}
     if domains:
@@ -1057,7 +1147,7 @@ def progress_for_run(con, run_id):
             relevant += 1
         if st._row_credible_email(cd):
             public_emails += 1
-        if st._row_has_form(cd):
+        if _evidence_has_form(cd, hit_stage.get(rd)):
             forms += 1
     return {
         "queries_total": len(query_ids),
@@ -1138,19 +1228,24 @@ def _detail_evidence(con, run_id, batch_id):
             except sqlite3.Error:
                 cand = None
         ev = _read_json_map(h.get("evidence_json"))
+        stage = h.get("stage") or "discovered"
         out.append({
             "root_domain": h.get("root_domain"),
             "query_id": int(h.get("query_id") or 0),
             "candidate_id": cid,
             "attribution": h.get("attribution") or "primary",
             "sample_rank": int(h.get("sample_rank") or 0),
-            "stage": h.get("stage") or "discovered",
+            "stage": stage,
             "reason": h.get("reason") or "",
+            "reject_reason": _evidence_reject_reason(cand, h, stage),
             "evidence": ev,
             "company": (cand or {}).get("company") or (cand or {}).get("name") or "",
+            "candidate_status": (cand or {}).get("status") or "",
+            "bucket": (cand or {}).get("bucket") or "",
+            "location": (cand or {}).get("location") or "",
             "relevant": bool(cand and st._row_relevant(cand)),
             "has_public_email": bool(cand and st._row_credible_email(cand)),
-            "has_form": bool(cand and st._row_has_form(cand)),
+            "has_form": _evidence_has_form(cand, stage),
             "updated_at": h.get("updated_at"),
         })
     return out
@@ -1807,24 +1902,37 @@ def _record_hits(con, run_id, batch_id, ctl, manifest_queries, pre_max, main_kno
     qids = [int(q["id"]) for q in qrows]
     if not qids:
         return {"sampled_ids": [], "sampled_domains": [], "discovered_count": 0,
-                "done_counts": {}, "new_hits": 0}
+                "done_counts": {}, "new_hits": 0,
+                "filtered": {"cn_tld": 0, "domestic_b2b": 0, "chinese_signal": 0,
+                             "invalid_host": 0, "total": 0}}
     ph = ",".join("?" * len(qids))
     rows = con.execute(
         "SELECT DISTINCT c.id AS cid, COALESCE(c.root_domain,'') AS rd, "
-        "COALESCE(c.domain,'') AS dom, cn.query_id AS qid "
+        "COALESCE(c.domain,'') AS dom, COALESCE(c.title,'') AS title, "
+        "COALESCE(c.name,'') AS name, COALESCE(c.company,'') AS company, "
+        "cn.query_id AS qid "
         "FROM candidate_nodes cn JOIN candidates c ON c.id=cn.candidate_id "
         "WHERE cn.query_id IN (%s) AND c.id > ? ORDER BY cn.query_id, c.id" % ph,
         tuple(qids + [int(pre_max or 0)])).fetchall()
     by_q = {qid: [] for qid in qids}
+    filtered_counts = {"cn_tld": 0, "domestic_b2b": 0, "chinese_signal": 0, "invalid_host": 0, "total": 0}
     for row in rows:
-        rd = str(row["rd"] or "").strip().lower() or st._canonical_domain(row["dom"] or "")
+        rd = sww.canonical_root_domain(row["rd"] or row["dom"] or "")
         if not rd:
             continue
         if rd in main_known:
             continue
+        freason = sww.classify_overseas_domain(
+            row["dom"] or row["rd"] or "",
+            title=row["title"] or row["name"] or row["company"] or "",
+            description="", site_name="")
+        if freason:
+            filtered_counts[freason] = int(filtered_counts.get(freason) or 0) + 1
+            filtered_counts["total"] = int(filtered_counts.get("total") or 0) + 1
+            continue
         qid = int(row["qid"])
         if qid in by_q:
-            if rd not in by_q[qid]:
+            if rd not in [x[1] for x in by_q[qid]]:
                 by_q[qid].append((int(row["cid"]), rd))
     sampled_ids = []
     sampled_domains = []
@@ -1844,7 +1952,8 @@ def _record_hits(con, run_id, batch_id, ctl, manifest_queries, pre_max, main_kno
             else:
                 attribution = "primary"
                 seen_primary.add(rd)
-            is_sampled = (q_count < per_q_limit and len(sampled_ids) < global_sample_cap)
+            is_sampled = (q_count < per_q_limit and len(sampled_ids) < global_sample_cap
+                          and rd not in sampled_domains)
             sample_rank = 0
             stage = "discovered"
             if is_sampled:
@@ -1888,7 +1997,8 @@ def _record_hits(con, run_id, batch_id, ctl, manifest_queries, pre_max, main_kno
     con.commit()
     return {"sampled_ids": sampled_ids, "sampled_domains": sampled_domains,
             "discovered_count": len({x[1] for x in discovered}),
-            "done_counts": done_counts, "new_hits": len(discovered)}
+            "done_counts": done_counts, "new_hits": len(discovered),
+            "filtered": filtered_counts}
 
 
 def _do_harvest(con, run, ctl, manifest_queries, cursor, now, runner=None,
@@ -1978,7 +2088,8 @@ def _do_harvest(con, run, ctl, manifest_queries, cursor, now, runner=None,
         return {"ok": True, "cursor": new_cursor,
                 "summary": {"step": "harvest", "queries": len(qids),
                             "new_domains": rec["discovered_count"],
-                            "sampled": len(rec["sampled_ids"])}}
+                            "sampled": len(rec["sampled_ids"]),
+                            "filtered": rec.get("filtered") or {}}}
     finally:
         if usage_path:
             try:

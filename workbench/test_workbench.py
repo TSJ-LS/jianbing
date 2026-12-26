@@ -10106,6 +10106,230 @@ def test_v43_2b_boost():
                   and "threading.Thread(" not in (ROOT / "workbench" / "shadow_boost.py").read_text(encoding="utf-8"))
 
 
+def test_v43_s4_trial_fixes():
+    print("\n[M32] V4.3 S4 试跑暴露问题收口：国内源硬过滤/证据统计/未全量不误红/历史会话证据入口")
+    import hashlib
+    from workbench import shadow_db as sdb
+    from workbench import shadow_boost as sbb
+    from workbench import shadow_websearch as sws
+    from workbench import shadow_trees as stb
+
+    with tempfile.TemporaryDirectory(prefix="wb_s4fix_", ignore_cleanup_errors=True) as tmp_s:
+        tmp = Path(tmp_s)
+        with api_env(tmp) as (dst, out, tools, envfile):
+            dst = Path(dst)
+            act = out / "_shadow_activity.jsonl"
+            lock_path = tmp / ".s4fix.lock"
+
+            def new_sp(name):
+                sp = tmp / ("s4_%s.db" % name)
+                sdb.init_shadow_db(db_path=sp, main_db_path=dst, sources_path=tools / "sources.json")
+                c = sqlite3.connect(str(sp)); c.row_factory = sqlite3.Row
+                try:
+                    sdb.set_boost_switches(c, {"shadow_boost_enabled": True, "shadow_compare_enabled": False})
+                    nid = c.execute("SELECT id FROM tree_nodes WHERE status='active' ORDER BY id LIMIT 1").fetchone()[0]
+                finally:
+                    c.close()
+                return sp, nid
+
+            def add_batch(sp, nid, code, queries, approval="pending_approval", status="proposed"):
+                c = sqlite3.connect(str(sp)); c.row_factory = sqlite3.Row
+                try:
+                    bid = c.execute(
+                        "INSERT INTO living_water_batches(code,trigger_type,mode,target_tree_node_id,parent_tree_node_id,"
+                        "bucket_hint,seed_candidate_ids,hypothesis,status,decision_note,created_at,updated_at) "
+                        "VALUES (?, 'manual_new_branch', 'fission', ?, 'industry', 'terminal', '[]', 's4fix', ?, '', "
+                        "'2026-12-26T00:00:00', '2026-12-26T00:00:00')", (code, nid, status)).lastrowid
+                    qids = []
+                    for q in queries:
+                        qids.append(c.execute(
+                            "INSERT INTO query_queue(tree_node_id,bucket_hint,query,status,batch_id,origin,approval_status) "
+                            "VALUES (?,?,?,'pending',?,'s4fix',?)", (nid, "terminal", q, bid, approval)).lastrowid)
+                    c.commit()
+                    return int(bid), [int(x) for x in qids]
+                finally:
+                    c.close()
+
+            def rows(sp, sql, args=()):
+                c = sqlite3.connect(str(sp)); c.row_factory = sqlite3.Row
+                try:
+                    return [dict(r) for r in c.execute(sql, args).fetchall()]
+                finally:
+                    c.close()
+
+            # 1) websearch 硬过滤与主域归一：不占抽样/不去重重复
+            sp, nid = new_sp("filter")
+            bid, qids = add_batch(sp, nid, "LW-S4-FILTER", ["overseas mech sfx official"], approval="approved")
+            results = [
+                {"url": "https://acme-robotics.com/contact", "title": "Acme Robotics - Industrial Servo Manufacturer",
+                 "description": "Official US manufacturer of motion systems"},
+                {"url": "https://www.acme-robotics.com/about", "title": "Acme Robotics", "description": "About"},
+                {"url": "https://m.robotarm.com/home", "title": "Robot Arm Inc", "description": "Official automation integrator"},
+                {"url": "https://www.robotarm.com/contact", "title": "Robot Arm", "description": "Contact"},
+                {"url": "https://www.overseas-maker.de/contact", "title": "Overseas Maker GmbH",
+                 "description": "German manufacturer of animatronic systems"},
+                {"url": "https://www.changjiawang.cn/x", "title": "厂家网", "description": "工厂货源"},
+                {"url": "https://www.qcc.com/firm/x", "title": "QCC Company Search", "description": "Business database"},
+                {"url": "https://www.qizhidao.com/x", "title": "Qizhidao", "description": "Company database"},
+                {"url": "https://www.zhongshang114.com/x", "title": "Zhongshang", "description": "B2B"},
+                {"url": "https://m.b2b168.com/x", "title": "B2B168", "description": "directory"},
+                {"url": "https://www.some-china-site.com/x", "title": "中国制造商黄页", "description": "china directory"},
+                {"url": "https://m.zggongdeng.com/x", "title": "自贡灯饰", "description": "chinese lantern"},
+                {"url": "https://www.d619208.cn.b2b168.com/x", "title": "B2B168 sub", "description": "supplier"},
+            ]
+            res = sws.run_websearch_batch(sp, exclude_db=str(dst), batch_id=bid, strict_scope=True,
+                                          search_fn=lambda q, n: results, delay=0, log_fn=lambda *_: None)
+            cands = rows(sp, "SELECT domain, root_domain FROM candidates ORDER BY id")
+            check("S4-1 .cn/B2B/中文信号前置硬过滤 + m/www/B2B 主域归一，不占首轮抽样名额",
+                  res.get("ok") is True and res.get("new_domains") == 3
+                  and res.get("filtered", {}).get("total") == 8
+                  and res.get("filtered", {}).get("cn_tld") == 1
+                  and res.get("filtered", {}).get("domestic_b2b") == 5
+                  and res.get("filtered", {}).get("chinese_signal") == 2
+                  and {r["domain"] for r in cands} == {"acme-robotics.com", "robotarm.com", "overseas-maker.de"}
+                  and len(cands) == 3
+                  and sws.canonical_root_domain("m.zggongdeng.com") == "zggongdeng.com"
+                  and sws.canonical_root_domain("d619208.cn.b2b168.com") == "b2b168.com",
+                  "new=%s filtered=%s cands=%s" % (res.get("new_domains"), res.get("filtered"), cands))
+
+            # 1b) 坏主域不占 boost _record_hits 抽样名额
+            spq, nidq = new_sp("quota")
+            bidq, qq = add_batch(spq, nidq, "LW-S4-QUOTA", ["quota q"])
+            nowq = datetime(2026, 12, 26, 16, 40, 0)
+            cq = sqlite3.connect(str(spq)); cq.row_factory = sqlite3.Row
+            try:
+                pvq = sbb.preview_boost(cq, {"profile": "trial", "batch_ids": [bidq]}, now=nowq,
+                                        shadow_path=spq, main_db_path=dst, worker_ok=True)
+                stq = sbb.start_boost(cq, {"profile": "trial", "batch_ids": [bidq],
+                                           "manifest_version": pvq["manifest_version"],
+                                           "request_id": "s4-quota", "confirm": True},
+                                      now=nowq, shadow_path=spq, main_db_path=dst, worker_ok=True,
+                                      activity_path=act)
+                for dom, root in (("bad.cn", "bad.cn"), ("www.qcc.com", "qcc.com"),
+                                  ("good1.example", "good1.example"), ("good2.example", "good2.example"),
+                                  ("good3.example", "good3.example")):
+                    cid = cq.execute(
+                        "INSERT INTO candidates(source,handle,name,company,domain,root_domain,location,status,"
+                        "fetched,score,website,bucket,tree_node_id) VALUES ('websearch',?,?,?,?,?,'美国','new',0,0,?,"
+                        "'unknown',?)", ("h-" + dom, "Co " + dom, "Co", dom, root, "https://" + dom, nidq)).lastrowid
+                    cq.execute("INSERT INTO candidate_nodes(candidate_id,tree_node_id,query_id) VALUES (?,?,?)",
+                               (cid, nidq, qq[0]))
+                cq.commit()
+                ctlq = dict(cq.execute("SELECT * FROM shadow_batch_control WHERE batch_id=?", (bidq,)).fetchone())
+                manifestq = json.loads(ctlq.get("query_manifest_json") or "[]")
+                recq = sbb._record_hits(cq, stq["run_id"], bidq, ctlq, manifestq, 0, set(), nowq)
+                hitsq = rows(spq, "SELECT root_domain, sample_rank, stage FROM shadow_boost_hits WHERE run_id=? ORDER BY id",
+                             (stq["run_id"],))
+            finally:
+                cq.close()
+            hit_domains = {h["root_domain"] for h in hitsq}
+            check("S4-1b boost _record_hits 前置硬过滤：.cn/qcc 不入 hits，不占首轮 sampling 名额",
+                  "bad.cn" not in hit_domains and "qcc.com" not in hit_domains
+                  and hit_domains == {"good1.example", "good2.example", "good3.example"}
+                  and sum(1 for h in hitsq if int(h["sample_rank"] or 0) > 0) == 2
+                  and recq.get("filtered", {}).get("total") == 2,
+                  "domains=%s ranks=%s filtered=%s" % (hit_domains, hitsq, recq.get("filtered")))
+
+            # 2/3/4) 评估不误红 + evidence 字段 + discovered has_form=false + completed 证据接口
+            spe, nide = new_sp("evidence")
+            bide, qe = add_batch(spe, nide, "LW-S4-EVID", ["e q1", "e q2", "e q3", "e q4"])
+            ce = sqlite3.connect(str(spe)); ce.row_factory = sqlite3.Row
+            try:
+                ce.execute("UPDATE living_water_batches SET status='evaluated' WHERE id=?", (bide,))
+                ce.execute("UPDATE query_queue SET status='done', used_on='2026-12-26' WHERE batch_id=?", (bide,))
+                cids = []
+                for i in range(1, 13):
+                    dom = "evdom%02d.example" % i
+                    if i == 1:
+                        cid = ce.execute(
+                            "INSERT INTO candidates(source,handle,name,company,domain,root_domain,location,status,fetched,"
+                            "score,website,bucket,tree_node_id,f_what,note,enriched_on,contact_url) "
+                            "VALUES ('websearch',?,?,?,?,?,'中国','rejected',1,3,?,'hard_reject',?,NULL,?,"
+                            "'2026-12-25','https://evdom01.example/contact')",
+                            ("h-" + dom, "Co " + dom, "Co", dom, dom, "https://" + dom, nide,
+                             " | 分流:硬拦截国（中国） | deep_probe 2026-12-26")).lastrowid
+                    elif i == 2:
+                        cid = ce.execute(
+                            "INSERT INTO candidates(source,handle,name,company,domain,root_domain,location,status,fetched,"
+                            "score,website,bucket,tree_node_id,f_what,note,enriched_on,contact_url) "
+                            "VALUES ('websearch',?,?,?,?,?,'美国','enriched',1,3,?,'unknown',?,NULL,?,"
+                            "'2026-12-25','https://evdom02.example/contact')",
+                            ("h-" + dom, "Co " + dom, "Co", dom, dom, "https://" + dom, nide,
+                             "deep_probe 2026-12-26")).lastrowid
+                    else:
+                        cid = ce.execute(
+                            "INSERT INTO candidates(source,handle,name,company,domain,root_domain,location,status,fetched,"
+                            "score,website,bucket,tree_node_id,contact_url) "
+                            "VALUES ('websearch',?,?,?,?,?,'美国','new',0,0,?,'unknown',?,?)",
+                            ("h-" + dom, "Co " + dom, "Co", dom, dom, "https://" + dom, nide,
+                             "https://%s/contact" % dom)).lastrowid
+                    cids.append(int(cid))
+                    ce.execute("INSERT INTO candidate_nodes(candidate_id,tree_node_id,query_id) VALUES (?,?,?)",
+                               (cid, nide, qe[(i - 1) % len(qe)]))
+                ce.execute(
+                    "INSERT INTO shadow_boost_runs(request_id,request_fingerprint,business_date,profile,state,"
+                    "deadline_at,config_json,created_at,finished_at,version) VALUES "
+                    "('s4-evid','fp-evid','2026-12-26','trial','completed','2026-12-26T17:00:00',?,"
+                    "'2026-12-26T16:00:00','2026-12-26T16:10:00',1)",
+                    (json.dumps({"batch_ids": [bide], "query_count": 4}, ensure_ascii=False),))
+                rid = int(ce.execute("SELECT id FROM shadow_boost_runs WHERE request_id='s4-evid'").fetchone()[0])
+                ce.execute(
+                    "INSERT INTO shadow_boost_hits(run_id,batch_id,query_id,candidate_id,root_domain,attribution,"
+                    "sample_rank,stage,evidence_json,reason,updated_at) VALUES "
+                    "(?,?,?,?,?,'primary',1,'sampled','{}','','2026-12-26T16:01:00')",
+                    (rid, bide, qe[0], cids[0], "evdom01.example"))
+                ce.execute(
+                    "INSERT INTO shadow_boost_hits(run_id,batch_id,query_id,candidate_id,root_domain,attribution,"
+                    "sample_rank,stage,evidence_json,reason,updated_at) VALUES "
+                    "(?,?,?,?,?,'primary',0,'discovered','{}','','2026-12-26T16:01:00')",
+                    (rid, bide, qe[2], cids[2], "evdom03.example"))
+                ce.commit()
+                evres = stb.evaluate_batch(ce, bide, write_event=False, main_db_path=dst)
+            finally:
+                ce.close()
+            check("S4-2/3 仅完成 enrich+classify 样本计入 screened；样本不足落 white 不误亮 red",
+                  evres.get("verdict") == "insufficient"
+                  and evres.get("metrics", {}).get("screened_domains") == 2
+                  and evres.get("metrics", {}).get("new_domains") == 12
+                  and "insufficient_screened" in (evres.get("diagnostic_codes") or [])
+                  and "too_broad_zero_live" not in (evres.get("diagnostic_codes") or [])
+                  and "stop_recommended" not in (evres.get("diagnostic_codes") or []),
+                  "verdict=%s screened=%s diag=%s" % (evres.get("verdict"),
+                                                      evres.get("metrics", {}).get("screened_domains"),
+                                                      evres.get("diagnostic_codes")))
+            with patch.dict(os.environ, {"JIANBING_SHADOW_WORKER": "0", "JIANBING_REPLY_AUTO_SYNC": "0"}), \
+                    patch.object(wbapp, "SHADOW_DB", spe), patch.object(wbapp, "DB", dst), \
+                    TestClient(wbapp.app) as client:
+                rev = client.get("/api/shadow/boost/runs/%s" % rid)
+            evj = rev.json() if rev.status_code == 200 else {}
+            evs = {int(x.get("candidate_id")): x for x in evj.get("evidence") or []}
+            e1 = evs.get(cids[0], {})
+            e3 = evs.get(cids[2], {})
+            check("S4-2/4 discovered 行 has_form=false；completed 证据接口含具体拒因与基础画像",
+                  rev.status_code == 200
+                  and e1.get("candidate_status") == "rejected" and e1.get("bucket") == "hard_reject"
+                  and e1.get("location") == "中国" and "分流:硬拦截国（中国）" in (e1.get("reject_reason") or "")
+                  and e1.get("has_form") is True
+                  and e3.get("stage") == "discovered" and e3.get("has_form") is False
+                  and bool(e3.get("reject_reason")),
+                  "status=%s e1=%s e3=%s" % (rev.status_code, e1, e3))
+
+            # 5) 前端历史加速会话入口 + 证据弹窗字段 + 55 静态控件
+            html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+            class _SC2(HTMLParser):
+                def __init__(self):
+                    super().__init__(); self.n = 0
+                def handle_starttag(self, tag, attrs):
+                    if tag in ("input", "select", "textarea"):
+                        self.n += 1
+            sc2 = _SC2(); sc2.feed(html)
+            check("S4-3 前端：最近加速会话摘要条（completed/partial/cancelled/failed）可直接查看证据 + 拒因字段",
+                  all(x in html for x in ("shadow-boost-history", "最近加速会话", "data-boost-evidence",
+                                          "具体拒因", "reject_reason", "candidate_status", "步骤计数",
+                                          "已完成", "部分完成", "已停止", "失败"))
+                  and sc2.n == 55,
+                  "static=%s" % sc2.n)
+
 def test_static_page_and_api_alignment():
     print("\n[M3/M4] 单页前端冒烟：GET / 200 · HTML 闭合 · JS 语法 · API 对齐")
     html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
@@ -11606,7 +11830,7 @@ def main():
                test_shadow_autopilot_chain_and_prune,
                test_shadow_review_fixes_m29,
                test_overview_lazy_fold_report_quota,
-               test_v43_s1_acceptance, test_v43_2a_h1_task_center, test_v43_2b_boost, test_static_page_and_api_alignment, test_launcher_m4):
+               test_v43_s1_acceptance, test_v43_2a_h1_task_center, test_v43_2b_boost, test_v43_s4_trial_fixes, test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

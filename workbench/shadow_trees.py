@@ -1112,17 +1112,29 @@ def _row_credible_email(row):
     return bool(_row_public_emails(row))
 
 
+_FORM_URL_RE = re.compile(r"(contact|kontakt|contacto|impressum|imprint|inquiry|enquiry|quote|rfq|form|联系|留言|get-in-touch|reach-us)", re.I)
+_BAD_FORM_URL_RE = re.compile(r"(\.pdf$|\.jpe?g$|\.png$|\.webp$|/blog|/news|/article|/press/|/post/|/docs/|/video/|indexlist|/company/|/firm/|/corp/)", re.I)
+
+
 def _row_has_form(row):
+    """只有已 enrich（fetched=1）且检测到真实联系表单/表单 URL 才算 form。"""
+    if not row:
+        return False
+    try:
+        if int(row.get("fetched") or 0) != 1:
+            return False
+    except (TypeError, ValueError):
+        return False
     for k in ("has_form", "contact_form"):
         v = row.get(k)
         if v in (1, True, "1", "true", "True", "yes", "YES"):
             return True
     if str(row.get("contact_kind") or "").strip().lower() == "form":
         return True
-    if str(row.get("form_url") or "").strip():
-        return True
-    if str(row.get("contact_url") or "").strip():
-        return True
+    for k in ("form_url", "contact_url"):
+        u = str(row.get(k) or "").strip()
+        if u and _FORM_URL_RE.search(u) and not _BAD_FORM_URL_RE.search(u):
+            return True
     txt = str(row.get("f_contact") or "").lower()
     return any(k in txt for k in ("form", "表单", "contact form"))
 
@@ -1145,17 +1157,19 @@ def _row_relevant(row, noise=""):
 
 
 def _row_screened(row, noise=""):
+    """仅真正完成 enrich（fetched=1）且 classify 产出桶位/备注/背调的样本计入 screened。"""
     try:
-        if int(row.get("fetched") or 0) == 1:
-            return True
+        if int(row.get("fetched") or 0) != 1:
+            return False
     except (TypeError, ValueError):
-        pass
-    if str(row.get("status") or "").strip().lower() in (
-            "rejected", "parked_qdd", "enriched", "delivered", "sent"):
+        return False
+    bucket = str(row.get("bucket") or "").strip().lower()
+    if bucket in ("terminal", "channel", "channel_parked", "hard_reject"):
         return True
-    if noise or _row_app_evidence(row):
+    note = str(row.get("note") or "").lower()
+    if "deep_probe" in note or "分流:" in note:
         return True
-    return False
+    return _row_app_evidence(row)
 
 
 def _candidate_metrics(con, cand_ids, exclude_domains=None):
@@ -1381,6 +1395,25 @@ def _batch_eval_phase(batch_status, batch_queries):
     return "incomplete"
 
 
+EXTRA_DIAGNOSTIC_LABELS = {
+    "insufficient_screened": ("有效取证不足 · 仅少量样本完成 enrich+classify", "warn",
+                              "先补有效海外样本，勿直接按红牌止损"),
+}
+
+
+def _diag_objs_safe(codes):
+    out = []
+    for c in codes or []:
+        if c in lw.DIAGNOSTIC_LABELS:
+            out.extend(lw._diag_objs([c]))
+        elif c in EXTRA_DIAGNOSTIC_LABELS:
+            lab, lvl, advice = EXTRA_DIAGNOSTIC_LABELS[c]
+            out.append({"code": c, "label": lab, "level": lvl, "advice": advice})
+        else:
+            out.append({"code": c, "label": c, "level": "warn", "advice": ""})
+    return out
+
+
 def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", activity_path=None,
                    main_db_path=None):
     b = lw._get_batch(con, batch_id)
@@ -1414,6 +1447,14 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
     bcodes = [c for c in lw._diagnostics(bm, done_total) if c != "healthy_ready_promote"]
     if green_light:
         bcodes.append("healthy_ready_promote")
+    _N = int(bm.get("new_domains") or 0)
+    _S = int(bm.get("screened_domains") or 0)
+    if bv2.get("verdict") == "insufficient" or (
+            not green_light and int(bv2.get("counts", {}).get("R") or 0) == 0
+            and (_S < 12 or (_N > 0 and (_S / float(_N)) < 0.8))):
+        bcodes = [c for c in bcodes if c not in ("too_broad_zero_live", "stop_recommended")]
+        if "insufficient_screened" not in bcodes:
+            bcodes.append("insufficient_screened")
     per_query = []
     for q in qrows:
         q_cids = cand_by_query.get(int(q["id"]), set())
@@ -1488,7 +1529,7 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
         "domain_dedupe": dedupe,
         "verification_policy": VERIFICATION_POLICY, "verification_applicable": False,
         "metrics": metrics, "funnel": lw._funnel_view(bm, len(qrows), done_total),
-        "diagnostic_codes": bcodes, "diagnostics": lw._diag_objs(bcodes),
+        "diagnostic_codes": bcodes, "diagnostics": _diag_objs_safe(bcodes),
         "green_light": bool(green_light),
         "ready_state": ("healthy_ready_promote" if green_light else "not_ready"),
         "awaiting_verify": False,

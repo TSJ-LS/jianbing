@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 import threading
@@ -56,6 +57,87 @@ def validate_db_paths(db_path, exclude_db=None):
                 raise WebSearchError("same_db_path")
         except OSError:
             pass
+
+
+DOMESTIC_B2B_BASES = (
+    "b2b168.com", "qcc.com", "qizhidao.com", "zhongshang114.com", "changjiawang.cn",
+    "tianyancha.com", "qicha360.com", "jdzj.com", "trustexporter.com", "1688.com",
+    "alibaba.com", "made-in-china.com", "globalsources.com", "tradekey.com", "hc360.com",
+    "makepolo.com", "qq.com", "weixin.qq.com", "sina.com.cn", "sohu.com", "163.com",
+    "zhihu.com", "baidu.com", "taobao.com", "tmall.com", "jd.com", "douyin.com",
+    "xiaohongshu.com", "bilibili.com", "csdn.net", "cnblogs.com", "juejin.cn",
+    "zol.com.cn", "pconline.com.cn", "chinaz.com", "51job.com", "liepin.com", "58.com",
+    "ganji.com",
+)
+DOMESTIC_SIGNAL_KEYWORDS = (
+    "ICP备", "ICP证", "备案号", "营业执照", "微信公众号", "微信小程序", "阿里巴巴", "慧聪",
+    "中国制造网", "黄页", "企业库", "企业名录", "厂家网", "顺企网", "搜了网", "一呼百应",
+    "马可波罗", "世界工厂", "中国供应商", "中华网", "域名交易", "站长之家", "中关村在线",
+    "太平洋电脑", "太平洋汽车", "新浪", "搜狐", "网易", "腾讯", "百度", "知乎", "微博",
+    "抖音", "小红书", "哔哩哔哩", "CSDN", "博客园", "掘金", "开源中国", "什么值得买",
+    "大众点评", "企查查", "天眼查", "爱企查", "启信宝", "招商加盟", "工厂货源",
+)
+OVERSEAS_SEARCH_PROMPT = (
+    "Only return official websites of real manufacturers/integrators in overseas target markets "
+    "(North America, Europe, Japan, Australia, etc.). Exclude Chinese domestic manufacturers, "
+    "Chinese trade-show/expo sites and B2B/yellow-pages directories. "
+    "仅返回海外目标市场（北美/欧洲/日澳等）真实制造商/集成商独立官网；排除中国本土厂商、展会站及 B2B 黄页/企业库。"
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_STRIP_HOST_PREFIXES = ("www.", "m.", "wap.", "mobile.", "touch.", "h5.")
+
+
+def _strip_host(host):
+    d = str(host or "").strip().lower().rstrip(".")
+    d = d.split("://")[-1].split("/")[0].split("?")[0].split("#")[0]
+    if ":" in d and d.count(":") == 1:
+        d = d.split(":", 1)[0]
+    changed = True
+    while changed and d.count(".") >= 2:
+        changed = False
+        for pre in _STRIP_HOST_PREFIXES:
+            if d.startswith(pre):
+                d = d[len(pre):]
+                changed = True
+                break
+    return d
+
+
+def canonical_root_domain(host_or_url):
+    """A 线主域归一：剥离 m./www. 与 b2b168/qcc 等二级 B2B 前缀，再走 B 线 root_domain。"""
+    d = _strip_host(host_or_url)
+    if not d:
+        return ""
+    for base in DOMESTIC_B2B_BASES:
+        if d == base or d.endswith("." + base):
+            return base
+    ht = _load_harvest()
+    return str(ht.root_domain(d) or d).strip().lower().rstrip(".")
+
+
+def classify_overseas_domain(host, title="", description="", site_name=""):
+    """海外真实官网硬过滤；返回原因码（cn_tld/domestic_b2b/chinese_signal）或 None。"""
+    d = _strip_host(host)
+    if not d or "." not in d:
+        return "invalid_host"
+    if d == "cn" or d.endswith(".cn"):
+        return "cn_tld"
+    for base in DOMESTIC_B2B_BASES:
+        if d == base or d.endswith("." + base):
+            return "domestic_b2b"
+    tt = str(title or "")
+    ss = str(site_name or "")
+    dd = str(description or "")
+    text = " ".join((tt, ss, dd))
+    low = text.lower()
+    for kw in DOMESTIC_SIGNAL_KEYWORDS:
+        if kw.lower() in low:
+            return "chinese_signal"
+    if len(_CJK_RE.findall(tt)) >= 2 or len(_CJK_RE.findall(ss)) >= 2:
+        return "chinese_signal"
+    if len(_CJK_RE.findall(dd)) >= 8:
+        return "chinese_signal"
+    return None
 
 
 def _parse_query_ids(value):
@@ -108,8 +190,9 @@ def _deepseek_search(query, limit=15, on_request=None):
     except (TypeError, ValueError):
         count = 15
     count = max(1, min(50, count))
+    prompted_query = str(query).strip() + "\n\n" + OVERSEAS_SEARCH_PROMPT
     body = json.dumps({
-        "query": str(query),
+        "query": prompted_query,
         "count": count,
         "need_content": False,
     }, ensure_ascii=False).encode("utf-8")
@@ -219,6 +302,7 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
         "ok": True, "batch_id": batch_id, "queries": 0, "processed": 0,
         "failed": 0, "new_domains": 0, "cross": 0, "errors": [],
         "empty_scope": False, "refused": False, "usage": {"total": 0, "by_kind": {}},
+        "filtered": {"cn_tld": 0, "domestic_b2b": 0, "chinese_signal": 0, "invalid_host": 0, "total": 0},
     }
     usage = summary["usage"]
     usage_lock = threading.Lock()
@@ -292,14 +376,14 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
         root2id = {}
         for cid, rd, dom in con.execute(
                 "SELECT id, COALESCE(root_domain,''), COALESCE(domain,'') FROM candidates"):
-            r = str(rd or "").strip().lower() or ht.root_domain(dom)
+            r = canonical_root_domain(rd or dom)
             if r:
                 known.add(r)
                 root2id.setdefault(r, cid)
         try:
             for (d,) in con.execute("SELECT LOWER(COALESCE(domain,'')) FROM leads"):
                 if d:
-                    known.add(ht.root_domain(d))
+                    known.add(canonical_root_domain(d))
         except sqlite3.OperationalError:
             pass
         if exclude_db:
@@ -338,21 +422,34 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
                 continue
 
             found = {}
-            hit = blk = kn = 0
+            hit = blk = kn = filt = 0
+            q_filtered = {}
             for r in results:
                 if not isinstance(r, dict):
                     continue
                 url = str(r.get("url") or "").strip()
                 if not url:
                     continue
-                d = ht.dom_of(url)
+                d = _strip_host(ht.dom_of(url))
                 if not d:
                     continue
                 hit += 1
                 if blocked(d):
                     blk += 1
                     continue
-                rd = ht.root_domain(d)
+                title = str(r.get("title") or "")
+                desc = str(r.get("description") or r.get("snippet") or "")
+                site_name = str(r.get("site_name") or "")
+                freason = classify_overseas_domain(d, title=title, description=desc, site_name=site_name)
+                if freason:
+                    filt += 1
+                    q_filtered[freason] = q_filtered.get(freason, 0) + 1
+                    continue
+                rd = canonical_root_domain(d)
+                if not rd:
+                    filt += 1
+                    q_filtered["invalid_host"] = q_filtered.get("invalid_host", 0) + 1
+                    continue
                 if rd in known:
                     kn += 1
                     cid = root2id.get(rd)
@@ -363,24 +460,28 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
                             (cid, t["tree_node_id"], t["id"], today_s))
                         summary["cross"] += 1
                     continue
-                rec = found.setdefault(d, {"urls": [], "title": ""})
+                rec = found.setdefault(rd, {"urls": [], "title": "", "host": d})
                 rec["urls"].append(url)
                 if not rec["title"]:
-                    rec["title"] = str(r.get("title") or "")[:70]
+                    rec["title"] = title[:70]
+            for k, v in q_filtered.items():
+                summary["filtered"][k] = int(summary["filtered"].get(k) or 0) + int(v)
+                summary["filtered"]["total"] = int(summary["filtered"].get("total") or 0) + int(v)
 
             if not dry_run:
-                for d, v in found.items():
+                for rd, v in found.items():
+                    host = v.get("host") or rd
                     cur = con.execute(
                         """INSERT OR IGNORE INTO candidates
                            (source,handle,repo,name,domain,website,company,location,gh_email,
                             bio,stars,status,found_on,fetched,emails,servo_hits,
                             contact_url,tree_node_id,bucket,root_domain)
                            VALUES ('websearch',?,'',?,?,?,'','','',?,0,'new',?,0,'',0,?,?, 'unknown',?)""",
-                        (d, ht.clean_brand_name(d, ht.root_domain(d)), d, "https://" + d,
+                        (host, ht.clean_brand_name(host, rd), host, "https://" + host,
                          "queue:%s" % t["tree_node_id"], today_s, v["urls"][0],
-                         t["tree_node_id"], ht.root_domain(d)))
+                         t["tree_node_id"], rd))
                     if cur.rowcount and cur.lastrowid:
-                        root2id[ht.root_domain(d)] = cur.lastrowid
+                        root2id[rd] = cur.lastrowid
                         con.execute(
                             "INSERT OR IGNORE INTO candidate_nodes "
                             "(candidate_id, tree_node_id, query_id, hit_on) VALUES (?,?,?,?)",
@@ -390,7 +491,7 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
                         "UPDATE query_queue SET status='done', used_on=?, found_cnt=? WHERE id=?",
                         (today_s, len(found), t["id"]))
                 con.commit()
-                known |= {ht.root_domain(d) for d in found}
+                known |= set(found.keys())
 
             summary["processed"] += 1
             summary["new_domains"] += len(found)
@@ -399,8 +500,8 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
                 meta_s = " served_by=%s" % (meta.get("served_by") or "-")
                 if meta.get("rescued_from"):
                     meta_s += " rescued_from=%s" % meta.get("rescued_from")
-            log_fn("  %s命中%d 拦%d 旧%d → 新域名%d%s   q#%s %s" % (
-                tag, hit, blk, kn, len(found), meta_s, t["id"], str(t["query"])[:42]))
+            log_fn("  %s命中%d 拦%d 滤%d 旧%d → 新域名%d%s   q#%s %s" % (
+                tag, hit, blk, filt, kn, len(found), meta_s, t["id"], str(t["query"])[:42]))
             if delay:
                 time.sleep(float(delay))
     finally:
@@ -410,9 +511,9 @@ def run_websearch_batch(db_path, exclude_db=None, batch_id=None, search_fn=None,
     if summary["failed"]:
         summary["ok"] = False
         summary["error"] = "websearch_failed_queries"
-    log_fn("websearch fallback 合计：processed=%s/%s failed=%s 新域名=%s 跨树补标=%s" % (
+    log_fn("websearch fallback 合计：processed=%s/%s failed=%s 新域名=%s 硬过滤=%s 跨树补标=%s" % (
         summary["processed"], summary["queries"], summary["failed"],
-        summary["new_domains"], summary["cross"]))
+        summary["new_domains"], summary["filtered"].get("total", 0), summary["cross"]))
     return summary
 
 

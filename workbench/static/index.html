@@ -539,6 +539,13 @@ select.input { padding-right: 6px; }
 .boost-drawer-step:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
 .boost-batch-btn { display: block; width: 100%; text-align: left; border: 1px solid var(--border-default); border-radius: 10px; background: var(--bg-surface); padding: 9px 11px; margin-bottom: 8px; cursor: pointer; }
 .boost-batch-btn.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.boost-history { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-default); }
+.boost-history-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.boost-history-list { display: flex; flex-direction: column; gap: 6px; }
+.boost-history-row { display: block; width: 100%; text-align: left; border: 1px solid var(--border-default); border-radius: 9px; background: var(--bg-surface); padding: 7px 10px; cursor: pointer; font-size: 12px; }
+.boost-history-row:hover { border-color: var(--accent); }
+.boost-history-row .bh-main { font-weight: 650; color: var(--text-primary); }
+.boost-history-row .bh-sub { color: var(--text-muted); font-size: 11px; margin-top: 2px; }
 @media (max-width: 760px) {
   .boost-progress-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .boost-usage-cols { grid-template-columns: 1fr; }
@@ -5296,6 +5303,7 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     stock_out: '竞品断货', policy: '政策供应链', expo: '行业展会', winner_review: '赢家复盘',
     outside_window: '非抽验时段', daily_budget_low: '日额不足底仓线', policy_disabled: '策略停用（影子不验活）',
     healthy_ready_promote: '达标可转正', awaiting_verify: '待抽验（历史口径）', not_ready: '未达标',
+    insufficient_screened: '有效取证不足（样本不足）',
     queries: '查询词', stage_propose: '提议', stage_approve: '批准',
     skipped: '已跳过', email: '邮箱', form: '表单', none: '无联系路径', any: '全部'
   };
@@ -6275,7 +6283,30 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     const items = d.items || [];
     let cur = d.active || null;
     if (!cur) cur = items.find(x => ['queued', 'running', 'waiting', 'stopping', 'interrupted'].includes(String(x.state || ''))) || null;
-    if (!cur) { box.classList.add('hidden'); body.innerHTML = ''; return; }
+    const histStates = ['completed', 'partial', 'cancelled', 'failed'];
+    const hist = items.filter(x => histStates.includes(String(x.state || ''))).slice(0, 5);
+    let histHtml = '';
+    if (hist.length) {
+      histHtml = '<div class="boost-history" id="shadow-boost-history">' +
+        '<div class="boost-history-head"><strong>最近加速会话</strong><span class="muted">点任意一场查看证据</span></div>' +
+        '<div class="boost-history-list">' + hist.map(x => {
+          const pp = x.progress || {};
+          const zh = BOOST_STATE_ZH[x.state] || x.state || '未知';
+          const cls = x.state === 'failed' ? 'err' : (x.state === 'completed' ? 'ok' : (['cancelled', 'partial'].includes(String(x.state)) ? 'warn' : 'info'));
+          return '<button class="boost-history-row" type="button" data-boost-evidence="' + esc(x.run_id) + '" title="点击查看证据">' +
+            '<div class="bh-main">会话 #' + esc(x.run_id) + ' · 批次 #' + esc((x.batch_ids || [])[0] || '—') + ' · ' + esc(zh) +
+              ' <span class="muted">' + esc(taskFmtTime(x.finished_at)) + '</span></div>' +
+            '<div class="bh-sub">已判定 ' + num(pp.decided) + '/' + num(pp.queries_total) + ' · 新主域 ' + num(pp.new_domains) +
+              ' · 相关 ' + num(pp.relevant) + ' · 公开邮箱 ' + num(pp.public_emails) + ' · 表单 ' + num(pp.forms) + '</div>' +
+            '</button>';
+        }).join('') + '</div></div>';
+    }
+    if (!cur && !hist.length) { box.classList.add('hidden'); body.innerHTML = ''; return; }
+    box.classList.remove('hidden');
+    if (!cur) {
+      body.innerHTML = '<div class="muted">当前无进行中的加速会话</div>' + histHtml;
+      return;
+    }
     const p = cur.progress || {};
     const daily = d.daily || {};
     const limits = d.limits || {};
@@ -6309,7 +6340,8 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
         '<div class="boost-progress-cell"><div class="lbl">公开邮箱</div><div class="val">' + num(p.public_emails) + '</div></div>' +
         '<div class="boost-progress-cell"><div class="lbl">表单</div><div class="val">' + num(p.forms) + '</div></div>' +
       '</div>' +
-      '<div class="muted" style="margin-top:8px">阶段：' + esc((cur.control && cur.control.step) || '—') + ' · 样本 ' + num(p.sampled) + '/' + num(p.new_domains) + ' · 证据缺口与阻塞原因见「查看证据」；停止只影响当前会话</div>';
+      '<div class="muted" style="margin-top:8px">阶段：' + esc((cur.control && cur.control.step) || '—') + ' · 样本 ' + num(p.sampled) + '/' + num(p.new_domains) + ' · 证据缺口与阻塞原因见「查看证据」；停止只影响当前会话</div>' +
+      histHtml;
   }
 
   function scheduleShadowBoostPoll(data) {
@@ -6343,20 +6375,34 @@ body.legacy .sidebar { background:var(--bg-sidebar); }
     try {
       const d = await api('/api/shadow/boost/runs/' + encodeURIComponent(runId));
       const ev = d.evidence || [];
+      const p = d.progress || {};
+      const usage = d.usage || {};
+      const usageTxt = Object.keys(usage).map(k => k + ': ' + Object.keys(usage[k] || {}).map(s => s + '=' + usage[k][s]).join('/')).join(' · ') || '暂无用量';
+      const steps = (d.summary && d.summary.steps) || {};
+      const stepsTxt = Object.keys(steps).map(k => k + '=' + JSON.stringify(steps[k])).join('；') || '暂无步骤计数';
+      const qs = ((d.batches || [])[0] || {}).queries || [];
+      const qTxt = qs.map(q => 'q#' + esc(q.id) + ' [' + esc(q.status || '—') + '] ' + esc(q.query || '')).join('<br>');
       const rows = ev.length ? ev.map(x => '<div class="task-row"><div class="task-row-grid">' +
+        taskField('公司', esc(x.company || '—')) +
         taskField('域名', esc(x.root_domain || '—')) +
         taskField('阶段 / 归属', esc((x.stage || '') + ' · ' + (x.attribution || ''))) +
         taskField('样本序号', esc(String(x.sample_rank || 0))) +
         taskField('相关', esc(x.relevant ? '是' : '否')) +
         taskField('公开邮箱', esc(x.has_public_email ? '有' : '无')) +
         taskField('表单', esc(x.has_form ? '有' : '无')) +
+        taskField('候选状态', esc(x.candidate_status || '—')) +
+        taskField('桶位', esc(x.bucket || '—')) +
+        taskField('地区', esc(x.location || '—')) +
         taskField('query_id', esc(String(x.query_id || 0))) +
-        taskField('原因', esc(x.reason || '—')) +
+        taskField('具体拒因', esc(x.reject_reason || x.reason || '—')) +
         '</div></div>').join('') : '<div class="empty">暂无证据条目</div>';
-      const usage = d.usage || {};
-      const usageTxt = Object.keys(usage).map(k => k + ': ' + Object.keys(usage[k] || {}).map(s => s + '=' + usage[k][s]).join('/')).join(' · ') || '暂无用量';
+      const head = '<div class="muted" style="margin-bottom:8px">状态：' + esc(d.state || '—') + ' · 批次 #' + esc((d.batch_ids || [])[0] || '—') + ' · 结束：' + esc(taskFmtTime(d.finished_at)) +
+        '<br>进度：已判定 ' + num(p.decided) + '/' + num(p.queries_total) + ' · 新主域 ' + num(p.new_domains) + ' · 相关 ' + num(p.relevant) +
+        ' · 公开邮箱 ' + num(p.public_emails) + ' · 表单 ' + num(p.forms) + '<br>用量：' + esc(usageTxt) +
+        '<br>步骤计数：' + esc(stepsTxt) +
+        (qTxt ? '<br>搜索词：<br>' + qTxt : '') + '</div>';
       openModal({ title: '加速证据 · run #' + esc(runId), wide: true,
-        body: '<div class="muted" style="margin-bottom:8px">阶段/进度：' + esc(JSON.stringify(d.progress || {})) + '<br>用量：' + esc(usageTxt) + '</div>' + rows,
+        body: head + rows,
         actions: [{ label: '关闭', cls: 'primary', onClick: closeModal }] });
     } catch (e) { showErrorModal('加载加速证据失败', e); }
   }
