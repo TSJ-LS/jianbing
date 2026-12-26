@@ -4524,13 +4524,8 @@ def api_shadow_autopilot_run(payload: dict = Body(default={})):
     _ensure_shadow_db()
     con = _shadow_conn()
     try:
-        try:
-            if shadow_boost.active_run(con):
-                raise HTTPException(409, detail="加速会话运行中（boost_active），暂停普通自动一次性链")
-        except HTTPException:
-            raise
-        except Exception:  # noqa: BLE001
-            pass
+        if shadow_boost.active_run(con):
+            raise HTTPException(409, detail="加速会话运行中（boost_active），暂停普通自动一次性链")
     finally:
         con.close()
     try:

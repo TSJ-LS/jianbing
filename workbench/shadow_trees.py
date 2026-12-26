@@ -1175,14 +1175,12 @@ def _candidate_metrics(con, cand_ids, exclude_domains=None):
     if excluded:
         rows = [r for r in rows if _domain_of(r) not in excluded]
     domains, live_rows = set(), []
-    domain_rows, no_domain = {}, 0
+    domain_rows = {}
     for r in rows:
         d = _domain_of(r)
         if d:
             domains.add(d)
             domain_rows.setdefault(d, []).append(r)
-        else:
-            no_domain += 1
         st = str(r.get("status") or "")
         if (st not in ("rejected", "parked_qdd")
                 and str(r.get("bucket") or "").lower() == "terminal"

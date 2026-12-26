@@ -31,9 +31,6 @@ class WebSearchError(RuntimeError):
     pass
 
 
-_USAGE_LOCK = threading.Lock()
-
-
 def _atomic_write_json(path, data):
     """请求发出前原子写 usage JSON：临时文件 + 原子替换。"""
     p = Path(path)

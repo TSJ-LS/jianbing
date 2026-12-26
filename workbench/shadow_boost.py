@@ -161,13 +161,6 @@ def _table_names(con):
         return set()
 
 
-def _columns(con, table):
-    try:
-        return {str(r[1]) for r in con.execute("PRAGMA table_info(%s)" % table).fetchall()}
-    except sqlite3.Error:
-        return set()
-
-
 def _audit(activity_path, run_id, action, detail="", actor="shadow_boost"):
     if not activity_path:
         return
@@ -1568,11 +1561,15 @@ def control_run(con, run_id, payload, now=None, activity_path=None, main_db_path
             raise BoostError("会话状态已变化", 409, "not_interrupted")
         if int(cur.get("version") or 1) != ev:
             raise BoostError("会话版本已变化", 409, "version_conflict")
-        # 重新批准批次（若中断时被标记 failed），但不改 deadline
+        # 重新批准批次（heartbeat 中断时为 failed；显式中断时为 stopped）
+        # 并恢复被 _stop_batch_soft 置为 skipped/rejected 的未跑词，否则 resume 后无词可跑
         try:
             con.execute(
                 "UPDATE living_water_batches SET status='approved', updated_at=? "
-                "WHERE id=? AND status='failed'", (now_iso, bid))
+                "WHERE id=? AND status IN ('failed','stopped')", (now_iso, bid))
+            con.execute(
+                "UPDATE query_queue SET status='pending', approval_status='approved', used_on=NULL "
+                "WHERE batch_id=? AND approval_status='rejected' AND status='skipped'", (bid,))
         except sqlite3.Error:
             pass
         con.execute(
@@ -1842,7 +1839,7 @@ def _record_hits(con, run_id, batch_id, ctl, manifest_queries, pre_max, main_kno
         for cid, rd in by_q.get(qid, []):
             if len(discovered) >= max_domains:
                 break
-            if any(x[2] == rd for x in discovered):
+            if any(x[1] == rd for x in discovered):
                 attribution = "auxiliary"
             else:
                 attribution = "primary"
@@ -1991,8 +1988,6 @@ def _do_harvest(con, run, ctl, manifest_queries, cursor, now, runner=None,
 
 
 def _scoped_domains_for_step(con, run_id, step, cursor):
-    sampled_ids = [int(x) for x in (cursor.get("sampled_ids") or []) if str(x).isdigit() or isinstance(x, int)]
-    # sampled_ids may contain ints; re-normalize
     ids = []
     for x in cursor.get("sampled_ids") or []:
         try:

@@ -34,7 +34,6 @@ SHADOW_DB = sdb.SHADOW_DB
 SHADOW_ACTIVITY_FILE = ROOT / "02-线索" / "_shadow_activity.jsonl"
 
 VALID_VERIFY_STATUSES = ("safe", "valid", "role_account")
-VERIFIED_RANK = {"safe": 0, "valid": 0, "role_account": 1}
 PROMOTED_FILTERS = ("all", "unpromoted", "promoted")
 CONTACT_KINDS = ("any", "email", "form", "none")
 
@@ -280,7 +279,7 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
             if ckind_filter == "email":
                 return has_em
             if ckind_filter == "form":
-                return has_fm
+                return has_fm and not has_em
             return ck == "none"
         rows = [r for r in rows if _filter_ck(r)]
     if not rows:

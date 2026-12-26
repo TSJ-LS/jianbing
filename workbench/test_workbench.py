@@ -9076,6 +9076,7 @@ def test_v43_2b_boost():
     from workbench import shadow_worker as sw
     from workbench import shadow_websearch as sws
     from workbench import shadow_trees as stb
+    from workbench import shadow_cards as sc
     llmc = llm_client
 
     base = json.loads((ROOT / "00-方案" / "尖兵V4.3-影子加速与任务解耦" / "基线与验收样例.json")
@@ -9170,7 +9171,7 @@ def test_v43_2b_boost():
 
             def make_runner(sp, nid, *, fill_f=False, fail_script=None, rate_limit=False,
                             harvest_rc=0, fallback_rc=0, delay_started=None, delay_release=None,
-                            record=None, shadow_blocks=2):
+                            record=None, shadow_blocks=2, shared_domain=False):
                 def opt(args, flag, default=None):
                     if flag in args and args.index(flag) + 1 < len(args):
                         return args[args.index(flag) + 1]
@@ -9209,8 +9210,15 @@ def test_v43_2b_boost():
                             for qi, qid in enumerate(qids):
                                 blocks = shadow_blocks if script == "shadow_websearch.py" else 1
                                 for j in range(blocks):
-                                    dom = "%s-q%s-%s.example" % (sp.stem, qid, j)
-                                    ex = c2.execute("SELECT id FROM candidates WHERE root_domain=?", (dom,)).fetchone()
+                                    if shared_domain:
+                                        root = "%s-shared.example" % sp.stem
+                                        dom = "q%s.%s" % (qid, root)
+                                        if qi > 0:
+                                            root = root.upper()
+                                    else:
+                                        dom = "%s-q%s-%s.example" % (sp.stem, qid, j)
+                                        root = dom
+                                    ex = c2.execute("SELECT id FROM candidates WHERE domain=?", (dom,)).fetchone()
                                     if ex:
                                         cid = int(ex[0])
                                     else:
@@ -9218,7 +9226,7 @@ def test_v43_2b_boost():
                                             "INSERT INTO candidates(source,handle,name,company,domain,root_domain,"
                                             "location,status,fetched,score,website,bucket,tree_node_id) "
                                             "VALUES ('websearch',?,?,?,?,?,'美国','new',0,0,?,'terminal',?)",
-                                            ("h-" + dom, "Co " + dom, "Co", dom, dom, "https://" + dom, nid)).lastrowid
+                                            ("h-" + dom, "Co " + dom, "Co", dom, root, "https://" + dom, nid)).lastrowid
                                         c2.execute("INSERT OR IGNORE INTO candidate_nodes(candidate_id,tree_node_id,query_id) "
                                                    "VALUES (?,?,?)", (cid, nid, qid))
                             c2.commit()
@@ -9748,6 +9756,93 @@ def test_v43_2b_boost():
                   and not rows(sp8c, "SELECT id FROM shadow_jobs WHERE job_type='boost_step' AND status='queued'")
                   and "shared_budget_unknown" in [x["code"] for x in pv8d.get("blockers", [])],
                   "d=%s u=%s" % (d8c.get("state"), u8c))
+            # OCR P0-1 回归：显式中断（未预留用量）→ resume 恢复批次与 skipped/rejected 词，继续跑完
+            sp8e, nid8e = new_sp("b8e")
+            bid8e, q8e = add_batch(sp8e, nid8e, "LW-B8E", ["b8e q1", "b8e q2"])
+            now8e = datetime(2026, 12, 26, 16, 0, 0)
+            st8e = start(sp8e, bid8e, "b8e-run", now8e)
+            sw.run_once(db_path=sp8e, main_db_path=str(tmp / "missing_main_8e.db"), activity_path=act,
+                        lock_path=lock_path, runner=make_runner(sp8e, nid8e), llm_fn=fake_llm, now=now8e)
+            d8e_int = run_detail(sp8e, st8e["run_id"], now=now8e)
+            b8e_int = rows(sp8e, "SELECT status FROM living_water_batches WHERE id=?", (bid8e,))[0]["status"]
+            q8e_int = rows(sp8e, "SELECT status,approval_status FROM query_queue WHERE batch_id=? ORDER BY id", (bid8e,))
+            c8e = sqlite3.connect(str(sp8e)); c8e.row_factory = sqlite3.Row
+            try:
+                res8e = sbb.control_run(c8e, st8e["run_id"], {
+                    "action": "resume", "request_id": "b8e-resume",
+                    "expected_version": d8e_int["version"], "reason": "test resume"},
+                    now=datetime(2026, 12, 26, 16, 5, 0), activity_path=act)
+                b8e_res = c8e.execute("SELECT status FROM living_water_batches WHERE id=?", (bid8e,)).fetchone()[0]
+                q8e_res = [tuple(r) for r in c8e.execute(
+                    "SELECT status,approval_status FROM query_queue WHERE batch_id=? ORDER BY id", (bid8e,)).fetchall()]
+            finally:
+                c8e.close()
+            drain(sp8e, make_runner(sp8e, nid8e, fill_f=False), datetime(2026, 12, 26, 16, 6, 0))
+            d8e_fin = run_detail(sp8e, st8e["run_id"], now=datetime(2026, 12, 26, 16, 6, 0))
+            check("OCR P0-1 显式中断后 resume 恢复批次 approved 与 skipped/rejected 词，继续跑完",
+                  d8e_int.get("state") == "interrupted"
+                  and str(d8e_int.get("reason") or "").startswith("main_db_unavailable")
+                  and b8e_int == "stopped" and q8e_int == [{"status": "skipped", "approval_status": "rejected"}] * 2
+                  and "resume" in (d8e_int.get("allowed_actions") or [])
+                  and res8e.get("state") in ("queued", "running")
+                  and b8e_res == "approved"
+                  and q8e_res == [("pending", "approved"), ("pending", "approved")]
+                  and d8e_fin.get("state") == "completed"
+                  and all(r["status"] == "done" for r in rows(sp8e, "SELECT status FROM query_queue WHERE batch_id=?", (bid8e,))),
+                  "int=%s/%s/%s res=%s b=%s q=%s fin=%s qfin=%s allowed=%s reason=%s" % (
+                      d8e_int.get("state"), b8e_int, q8e_int, res8e.get("state"), b8e_res, q8e_res,
+                      d8e_fin.get("state"), rows(sp8e, "SELECT status FROM query_queue WHERE batch_id=?", (bid8e,)),
+                      d8e_int.get("allowed_actions"), d8e_int.get("reason")))
+
+            # OCR P1-2 回归：同主域跨词命中，第二词标 auxiliary
+            sp_attr, nid_attr = new_sp("attr")
+            bid_attr, q_attr = add_batch(sp_attr, nid_attr, "LW-ATTR", ["attr q1", "attr q2"])
+            now_attr = datetime(2026, 12, 26, 16, 20, 0)
+            st_attr = start(sp_attr, bid_attr, "attr-run", now_attr)
+            sw.run_once(db_path=sp_attr, main_db_path=dst, activity_path=act, lock_path=lock_path,
+                        runner=make_runner(sp_attr, nid_attr, fill_f=True, shared_domain=True),
+                        llm_fn=fake_llm, now=now_attr)
+            hits_attr = rows(sp_attr, "SELECT query_id, attribution FROM shadow_boost_hits WHERE run_id=? ORDER BY query_id, id",
+                             (st_attr["run_id"],))
+            attr_by_q = {int(h["query_id"]): h["attribution"] for h in hits_attr}
+            d_attr = run_detail(sp_attr, st_attr["run_id"], now=now_attr)
+            check("OCR P1-2 同主域跨词 attribution：首词 primary、次词 auxiliary",
+                  len(attr_by_q) == 2 and attr_by_q.get(q_attr[0]) == "primary"
+                  and attr_by_q.get(q_attr[1]) == "auxiliary",
+                  "attr=%s state=%s reason=%s hits=%s cands=%s links=%s" % (
+                      attr_by_q, d_attr.get("state"), d_attr.get("reason"), hits_attr,
+                      rows(sp_attr, "SELECT id,domain,root_domain FROM candidates ORDER BY id"),
+                      rows(sp_attr, "SELECT candidate_id,query_id FROM candidate_nodes ORDER BY candidate_id")))
+
+            # OCR P1-1 回归：form 仅官网表单筛选排除同时含邮箱的行
+            sp_form, nid_form = new_sp("formfilter")
+            cf_db = sqlite3.connect(str(sp_form))
+            try:
+                def _ins_form_row(dom, emails, contact_url):
+                    cur = cf_db.execute(
+                        "INSERT INTO candidates(source,handle,name,company,domain,root_domain,status,fetched,"
+                        "score,website,bucket,tree_node_id,f_what,emails,contact_url,verify_status) "
+                        "VALUES ('tavily',?,?,?,?,?, 'enriched',1,5,?,'terminal',?,'做设备',?,?,'')",
+                        ("h-" + dom, "FE " + dom, "FE Co", dom, dom, "https://" + dom, nid_form, emails, contact_url))
+                    return int(cur.lastrowid)
+                id_f_email = _ins_form_row("form-email.example", "buy@form-email.example", "")
+                id_f_form = _ins_form_row("form-only.example", "", "https://form-only.example/contact")
+                id_f_both = _ins_form_row("form-both.example", "buy@form-both.example",
+                                          "https://form-both.example/contact")
+                cf_db.commit()
+            finally:
+                cf_db.close()
+            cf_ro = sqlite3.connect(str(sp_form)); cf_ro.row_factory = sqlite3.Row
+            try:
+                r_cf_email = {int(x["id"]) for x in sc.list_shadow_cards(cf_ro, main_db_path=dst, contact_kind="email", limit=50)}
+                r_cf_form = {int(x["id"]) for x in sc.list_shadow_cards(cf_ro, main_db_path=dst, contact_kind="form", limit=50)}
+            finally:
+                cf_ro.close()
+            check("OCR P1-1 contact_kind=form 仅返回纯表单行；邮箱+表单行归 email 且不进 form",
+                  id_f_email in r_cf_email and id_f_form in r_cf_form and id_f_form not in r_cf_email
+                  and id_f_both in r_cf_email and id_f_both not in r_cf_form,
+                  "email=%s form=%s" % (sorted(r_cf_email), sorted(r_cf_form)))
+
             # B10 保护窗口：等待不发起外部请求；窗口结束由 tick 重新入队
             sp10, nid10 = new_sp("b10")
             bid10, _ = add_batch(sp10, nid10, "LW-B10", ["b10 q1"])

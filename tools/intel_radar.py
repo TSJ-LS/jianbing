@@ -493,7 +493,7 @@ def _proposal_prompt(prep):
         "suggested_mode": prep.get("suggested_mode"),
         "target_status": prep.get("target_status"),
         "reference_winners_old_tree": _sanitize_for_llm(
-            [_radar_winner_projection(x) for x in (prep.get("winners") or [])][:5], max_len=700),
+            (prep.get("winners") or [])[:5], max_len=700),
         "real_feedback_old_tree": _sanitize_for_llm(prep.get("feedback") or [], max_len=700),
         "avoid_stopped_batches": _sanitize_for_llm((prep.get("avoid") or {}).get("stopped_batches") or [], max_len=700),
         "pruned_niche_nodes_must_avoid": _sanitize_for_llm((prep.get("avoid") or {}).get("shadow_pruned_nodes") or [], max_len=700),
