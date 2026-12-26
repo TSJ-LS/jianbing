@@ -54,6 +54,7 @@ BOOST_DAILY_LIMITS = {
 }
 SHADOW_REOON_REQUESTS = 0
 TRIAL_STEPS = ("harvest", "enrich", "classify", "deep_probe", "email_hunt", "backfill", "finalize")
+DEEP_PROBE_STEP_DOMAINS = 2
 ACTIVE_STATES = tuple(sdb.BOOST_ACTIVE_STATES)
 TERMINAL_STATES = tuple(sdb.BOOST_TERMINAL_STATES)
 MIN_REMAINING_SECONDS = 15 * 60
@@ -1738,13 +1739,15 @@ def _step_check_state(con, run_id):
 
 
 def _complete_step(con, run_id, batch_id, step, expected_version, now, cursor_updates=None,
-                   result_summary=None, activity_path=None):
+                   result_summary=None, activity_path=None, next_step_override=None):
     dt = _now_dt(now)
     now_iso = _iso(dt)
     next_step = None
     if step in TRIAL_STEPS:
         idx = TRIAL_STEPS.index(step)
         next_step = TRIAL_STEPS[idx + 1] if idx + 1 < len(TRIAL_STEPS) else None
+    if next_step_override is not None:
+        next_step = next_step_override if next_step_override in TRIAL_STEPS else None
     _begin_immediate(con)
     try:
         run = _run_row(con, run_id)
@@ -1790,6 +1793,9 @@ def _complete_step(con, run_id, batch_id, step, expected_version, now, cursor_up
             summary = _read_json_map(run.get("summary_json"))
             if result_summary:
                 summary.setdefault("steps", {})[step] = result_summary
+                if result_summary.get("deep_probe_partial_timeout"):
+                    summary["deep_probe_partial_timeout"] = True
+                    summary["deep_probe_warning"] = str(result_summary.get("deep_probe_warning") or "timeout")
             summary["last_step"] = step
             con.execute(
                 "UPDATE shadow_boost_runs SET state='running', version=COALESCE(version,1)+1, "
@@ -2116,7 +2122,37 @@ def _scoped_domains_for_step(con, run_id, step, cursor):
         except sqlite3.Error:
             pass
     if step == "deep_probe":
-        return ids[:int(PER_BATCH_LIMITS["deep_probe"])]
+        # §5.2 步骤5：仅探测非 rejected/hard_reject 且尚无公开邮箱的已抽样候选；
+        # 已有可信公开邮箱直接跳过；每子进程最多 2 域，由游标分批推进避免 90s 强杀。
+        done = set()
+        for x in cursor.get("deep_probe_done_ids") or []:
+            try:
+                done.add(int(x))
+            except (TypeError, ValueError):
+                pass
+        picked = []
+        eligible_seen = 0
+        cap_total = int(PER_BATCH_LIMITS["deep_probe"])
+        for cid in ids:
+            row = con.execute("SELECT * FROM candidates WHERE id=?", (int(cid),)).fetchone()
+            if not row:
+                continue
+            cd = _rowdict(row)
+            status = str(cd.get("status") or "").strip().lower()
+            bucket = str(cd.get("bucket") or "").strip().lower()
+            if status in ("rejected", "parked_qdd") or bucket == "hard_reject":
+                continue
+            if st._row_credible_email(cd):
+                continue
+            eligible_seen += 1
+            if eligible_seen > cap_total:
+                break
+            if int(cid) in done:
+                continue
+            picked.append(int(cid))
+            if len(picked) >= int(DEEP_PROBE_STEP_DOMAINS):
+                break
+        return picked
     if step == "email_hunt":
         # 仅对缺可信邮箱的相关公司补邮；低相关/已拒绝/已有可信地址/重复主域跳过
         picked = []
@@ -2201,27 +2237,82 @@ def _do_scoped_step(con, run, ctl, step, cursor, now, runner=None, llm_fn=None,
                    "--strict-scope", "--usage-json", usage_path]
         res = _run_cmd(cmd, runner=runner, timeout=90)
         actual = _read_usage_file(usage_path)
-        if op_id:
-            _settle_op(con, op_id, actual_by_kind=actual, unknown=(actual is None))
         text = (res.get("stdout") or "") + "\n" + (res.get("stderr") or "")
+        try:
+            rc = int(res.get("rc") or 0)
+        except (TypeError, ValueError):
+            rc = -1
+        is_timeout = bool(res.get("timeout")) or rc == 124
         status, _ = _step_check_state(con, int(run["id"]))
+
+        def _settle_once(actual_map=None, unknown=False):
+            nonlocal op_id
+            if op_id:
+                _settle_op(con, op_id, actual_by_kind=actual_map, unknown=unknown)
+                op_id = None
+
         if status == "cancelled":
+            _settle_once(actual_map=actual, unknown=(actual is None))
             return {"ok": True, "cancelled": True}
-        if res.get("rc") != 0:
-            if _rate_limited(text):
-                nxt = _now_dt(now) + timedelta(seconds=60)
-                _block_waiting(con, run, ctl, "rate_limited", now,
-                               cursor_extra={"next_retry_at": _iso(nxt)}, next_retry_at=nxt)
-                return {"ok": True, "waiting": "rate_limited", "log": text[:600]}
-            _finalize_terminal(con, run, "failed", "%s_failed:rc=%s" % (step, res.get("rc")),
-                               now=now, activity_path=activity_path, main_db_path=main_db_path)
-            return {"ok": True, "failed": step, "log": text[:600]}
-        counters = _read_json_map(cursor.get("counters"))
-        counters[step] = int(counters.get(step) or 0) + 1
-        new_cursor = dict(cursor)
-        new_cursor["counters"] = counters
-        return {"ok": True, "cursor": new_cursor,
-                "summary": {"step": step, "scope": len(sampled_ids), "rc": 0}}
+        if rc == 0:
+            _settle_once(actual_map=actual, unknown=(actual is None))
+            counters = _read_json_map(cursor.get("counters"))
+            counters[step] = int(counters.get(step) or 0) + 1
+            new_cursor = dict(cursor)
+            new_cursor["counters"] = counters
+            summary = {"step": step, "scope": len(sampled_ids), "rc": 0}
+            if step == "deep_probe":
+                done_ids = []
+                for x in cursor.get("deep_probe_done_ids") or []:
+                    try:
+                        done_ids.append(int(x))
+                    except (TypeError, ValueError):
+                        pass
+                done_ids = sorted(set(done_ids) | {int(x) for x in sampled_ids})
+                new_cursor["deep_probe_done_ids"] = done_ids
+                remain_scope = _scoped_domains_for_step(
+                    con, int(run["id"]), "deep_probe",
+                    dict(new_cursor, deep_probe_done_ids=done_ids))
+                summary["remaining"] = len(remain_scope)
+                if remain_scope:
+                    return {"ok": True, "cursor": new_cursor, "next_step": "deep_probe",
+                            "summary": summary}
+            return {"ok": True, "cursor": new_cursor, "summary": summary}
+        if _rate_limited(text):
+            _settle_once(actual_map=actual, unknown=(actual is None))
+            nxt = _now_dt(now) + timedelta(seconds=60)
+            _block_waiting(con, run, ctl, "rate_limited", now,
+                           cursor_extra={"next_retry_at": _iso(nxt)}, next_retry_at=nxt)
+            return {"ok": True, "waiting": "rate_limited", "log": text[:600]}
+        if step == "deep_probe":
+            # 单步抓站超时/非限流错误：已有真实 usage 用真实值，否则保守按本步预留页数
+            # 记为 spent；不产生 unknown 阻塞，记录告警并继续 email_hunt→backfill→finalize。
+            settle_map = actual if actual is not None else {step_kind: cap}
+            _settle_once(actual_map=settle_map, unknown=False)
+            done_ids = []
+            for x in cursor.get("deep_probe_done_ids") or []:
+                try:
+                    done_ids.append(int(x))
+                except (TypeError, ValueError):
+                    pass
+            done_ids = sorted(set(done_ids) | {int(x) for x in sampled_ids})
+            new_cursor = dict(cursor)
+            new_cursor["deep_probe_done_ids"] = done_ids
+            new_cursor["deep_probe_partial_timeout"] = True
+            warn = "timeout" if is_timeout else ("rc=%s" % rc)
+            _audit_step(activity_path, int(run["id"]), "boost_step_partial_timeout",
+                        "deep_probe step=%s scope=%d warning=%s" % (
+                            ",".join(str(x) for x in sampled_ids), len(sampled_ids), warn))
+            return {"ok": True, "cursor": new_cursor, "next_step": "email_hunt",
+                    "summary": {"step": "deep_probe", "scope": len(sampled_ids), "rc": rc,
+                                "timeout": is_timeout,
+                                "deep_probe_partial_timeout": True,
+                                "deep_probe_warning": warn,
+                                "usage_settled": "spent"}}
+        _settle_once(actual_map=actual, unknown=(actual is None))
+        _finalize_terminal(con, run, "failed", "%s_failed:rc=%s" % (step, res.get("rc")),
+                           now=now, activity_path=activity_path, main_db_path=main_db_path)
+        return {"ok": True, "failed": step, "log": text[:600]}
     finally:
         if usage_path:
             try:
@@ -2234,19 +2325,24 @@ def _do_backfill(con, run, ctl, cursor, now, llm_fn=None, db_path=None,
                  main_db_path=None, activity_path=None):
     date_str = _now_dt(now).date().isoformat()
     sampled_ids = _scoped_domains_for_step(con, int(run["id"]), "backfill", cursor)
-    # 只选缺失背调字段的候选，最多 model_companies 家
-    targets = []
+    # 只选缺失背调字段的未拒候选；优先 status='new' + bucket='unknown'（含多语种独立官网），
+    # 让 LLM 背调补齐行业归类，同时避免 rejected/parked_qdd 占用 model_companies 名额。
+    preferred, other = [], []
     for cid in sampled_ids:
         row = con.execute(
-            "SELECT id, COALESCE(f_what,''), COALESCE(f_hook,''), COALESCE(f_pain,'') "
+            "SELECT id, COALESCE(status,''), COALESCE(bucket,''), "
+            "COALESCE(f_what,''), COALESCE(f_hook,''), COALESCE(f_pain,'') "
             "FROM candidates WHERE id=?", (int(cid),)).fetchone()
         if not row:
             continue
-        if str(row[1] or "").strip() and str(row[2] or "").strip() and str(row[3] or "").strip():
+        stt = str(row[1] or "").strip().lower()
+        bkt = str(row[2] or "").strip().lower()
+        if stt in ("rejected", "parked_qdd") or bkt == "hard_reject":
             continue
-        targets.append(int(cid))
-        if len(targets) >= int(PER_BATCH_LIMITS["model_companies"]):
-            break
+        if str(row[3] or "").strip() and str(row[4] or "").strip() and str(row[5] or "").strip():
+            continue
+        (preferred if (stt == "new" and bkt == "unknown") else other).append(int(cid))
+    targets = (preferred + other)[:int(PER_BATCH_LIMITS["model_companies"])]
     if not targets:
         return {"ok": True, "skipped": True, "reason": "empty_scope",
                 "cursor": cursor, "summary": {"step": "backfill", "skipped": "empty_scope"}}
@@ -2439,7 +2535,7 @@ def run_step_job(con, payload, runner=None, llm_fn=None, now=None, db_path=None,
                 "log_text": "run terminal during step"}
     done = _complete_step(con, run_id, batch_id, step, cursor_version, dt,
                           cursor_updates=out.get("cursor"), result_summary=out.get("summary"),
-                          activity_path=activity_path)
+                          activity_path=activity_path, next_step_override=out.get("next_step"))
     if done.get("cancelled"):
         return {"result": {"ok": True, "cancelled": True}, "log_text": "cancelled at complete"}
     if done.get("skipped"):

@@ -9181,7 +9181,8 @@ def test_v43_2b_boost():
 
             def make_runner(sp, nid, *, fill_f=False, fail_script=None, rate_limit=False,
                             harvest_rc=0, fallback_rc=0, delay_started=None, delay_release=None,
-                            record=None, shadow_blocks=2, shared_domain=False):
+                            record=None, shadow_blocks=2, shared_domain=False,
+                            enrich_email=True, deep_probe_timeout=False, deep_probe_record=None):
                 def opt(args, flag, default=None):
                     if flag in args and args.index(flag) + 1 < len(args):
                         return args[args.index(flag) + 1]
@@ -9250,6 +9251,7 @@ def test_v43_2b_boost():
                         return subprocess.CompletedProcess(cmd, 0, "ok", "")
                     if script == "enrich_candidates.py":
                         ids = [int(x) for x in (opt(args, "--only-ids") or "").split(",") if x.strip()]
+                        em = ("info@" + sp.stem + ".example") if enrich_email else ""
                         c2 = sqlite3.connect(str(sp))
                         try:
                             for cid in ids:
@@ -9257,11 +9259,11 @@ def test_v43_2b_boost():
                                     c2.execute(
                                         "UPDATE candidates SET fetched=1, f_what='做设备', f_hook='缺舵机', "
                                         "f_pain='交期', emails=?, contact_url=? WHERE id=?",
-                                        ("info@" + sp.stem + ".example", "https://" + sp.stem + ".example/contact", cid))
+                                        (em, "https://" + sp.stem + ".example/contact", cid))
                                 else:
                                     c2.execute(
                                         "UPDATE candidates SET fetched=1, emails=?, contact_url=? WHERE id=?",
-                                        ("info@" + sp.stem + ".example", "https://" + sp.stem + ".example/contact", cid))
+                                        (em, "https://" + sp.stem + ".example/contact", cid))
                             c2.commit()
                         finally:
                             c2.close()
@@ -9271,6 +9273,11 @@ def test_v43_2b_boost():
                         wu({"total": 0, "by_kind": {}})
                         return subprocess.CompletedProcess(cmd, 0, "ok", "")
                     if script == "deep_probe.py":
+                        if deep_probe_record is not None:
+                            deep_probe_record.append(
+                                [x for x in (opt(args, "--domains") or "").split(",") if x.strip()])
+                        if deep_probe_timeout:
+                            return subprocess.CompletedProcess(cmd, 124, "", "timeout")
                         wu({"total": 1, "by_kind": {"page": 1}})
                         return subprocess.CompletedProcess(cmd, 0, "ok", "")
                     if script == "email_hunt.py":
@@ -9576,7 +9583,7 @@ def test_v43_2b_boost():
             b5_b_before = rows(sp5, "SELECT * FROM query_queue WHERE batch_id=? ORDER BY id", (bid5b,))
             b5_c_before = rows(sp5, "SELECT * FROM candidates WHERE id=?", (cid5b,))
             cmd5 = []
-            r5 = make_runner(sp5, nid5, fill_f=True, record=cmd5)
+            r5 = make_runner(sp5, nid5, fill_f=True, record=cmd5, enrich_email=False)
             st5 = start(sp5, bid5a, "b5-run", datetime(2026, 12, 26, 3, 0, 0))
             drain(sp5, r5, datetime(2026, 12, 26, 3, 0, 0))
             # 空集批次 C
@@ -10042,7 +10049,7 @@ def test_v43_2b_boost():
             bid_e, q_e = add_batch(sp_e, nid_e, "LW-E2E", ["e2e q1", "e2e q2"])
             now_e = datetime(2026, 12, 26, 15, 0, 0)
             cmds_e = []
-            r_e = make_runner(sp_e, nid_e, fill_f=False, record=cmds_e)
+            r_e = make_runner(sp_e, nid_e, fill_f=False, record=cmds_e, enrich_email=False)
             st_e = start(sp_e, bid_e, "e2e-run", now_e)
             with patch.object(sw, "reoon_balance", side_effect=AssertionError("boost must not call reoon")), \
                     patch.object(wbchat, "smtp_send_default", side_effect=AssertionError("boost must not send smtp")), \
@@ -10066,6 +10073,140 @@ def test_v43_2b_boost():
                   hashlib.sha256(dst.read_bytes()).hexdigest() == main_sha0
                   and not rows(sp_e, "SELECT op_id FROM shadow_boost_usage WHERE run_id=? AND state='unknown'", (st_e["run_id"],))
                   and (ROOT / "workbench" / "shadow_boost.py").read_text(encoding="utf-8").find("reoon_balance(") < 0)
+
+            # ── run #2 修复回归：公开邮箱跳过 deep_probe / 每步≤2域分批 / 超时降级继续 backfill→finalize ──
+            def dp_scenario(name, dp_timeout):
+                spd, nidd = new_sp(name)
+                bidd, qd = add_batch(spd, nidd, "LW-" + name,
+                                     ["dp q1", "dp q2", "dp q3", "dp q4"])
+                dp_calls = []
+                llm_seen = []
+                specs = [
+                    {"q": 0, "domain": "dp-rejected.example", "status": "rejected",
+                     "bucket": "hard_reject", "emails": ""},
+                    {"q": 0, "domain": "simtec-like.example", "status": "new",
+                     "bucket": "unknown", "emails": "info@simtec-like.example"},
+                    {"q": 1, "domain": "dp-noemail1.example", "status": "new",
+                     "bucket": "unknown", "emails": ""},
+                    {"q": 2, "domain": "dp-noemail2.example", "status": "new",
+                     "bucket": "unknown", "emails": ""},
+                    {"q": 3, "domain": "dp-noemail3.example", "status": "new",
+                     "bucket": "unknown", "emails": ""},
+                ]
+
+                def opt_dp(args, flag, default=None):
+                    if flag in args and args.index(flag) + 1 < len(args):
+                        return args[args.index(flag) + 1]
+                    return default
+
+                def runner_dp(cmd, cwd=None, timeout=None):
+                    args = [str(x) for x in cmd]
+                    script = Path(args[1]).name if len(args) > 1 else ""
+                    up = opt_dp(args, "--usage-json")
+
+                    def wu(data):
+                        if up:
+                            Path(up).write_text(json.dumps(data), encoding="utf-8")
+
+                    if script == "harvest_tavily.py":
+                        qids = [int(x) for x in (opt_dp(args, "--query-ids") or "").split(",") if x.strip()]
+                        c2 = sqlite3.connect(str(spd))
+                        c2.row_factory = sqlite3.Row
+                        try:
+                            for spec in specs:
+                                qid = qids[spec["q"]]
+                                c2.execute(
+                                    "INSERT INTO candidates(source,handle,name,company,domain,root_domain,"
+                                    "location,status,fetched,score,website,bucket,tree_node_id,emails) "
+                                    "VALUES ('websearch',?,?,?,?,?,'美国',?,0,0,?,?,?,?)",
+                                    ("h-" + spec["domain"], "Co " + spec["domain"], "Co " + spec["domain"],
+                                     spec["domain"], spec["domain"], spec["status"],
+                                     "https://" + spec["domain"], spec["bucket"], nidd, spec["emails"]))
+                                cid = int(c2.execute("SELECT id FROM candidates WHERE domain=?",
+                                                     (spec["domain"],)).fetchone()[0])
+                                c2.execute("INSERT OR IGNORE INTO candidate_nodes(candidate_id,tree_node_id,query_id) "
+                                           "VALUES (?,?,?)", (cid, nidd, qid))
+                            c2.commit()
+                        finally:
+                            c2.close()
+                        wu({"total": len(qids), "by_kind": {"search": len(qids)}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    if script == "enrich_candidates.py":
+                        ids = [int(x) for x in (opt_dp(args, "--only-ids") or "").split(",") if x.strip()]
+                        c2 = sqlite3.connect(str(spd))
+                        try:
+                            for cid in ids:
+                                c2.execute("UPDATE candidates SET fetched=1, contact_url=? WHERE id=?",
+                                           ("https://" + spd.stem + ".example/contact", cid))
+                            c2.commit()
+                        finally:
+                            c2.close()
+                        wu({"total": len(ids), "by_kind": {"page": len(ids)}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    if script == "classify.py":
+                        wu({"total": 0, "by_kind": {}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    if script == "deep_probe.py":
+                        doms = [x for x in (opt_dp(args, "--domains") or "").split(",") if x.strip()]
+                        dp_calls.append(doms)
+                        if dp_timeout:
+                            return subprocess.CompletedProcess(cmd, 124, "", "timeout")
+                        wu({"total": len(doms), "by_kind": {"page": max(1, len(doms))}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    if script == "email_hunt.py":
+                        wu({"total": 2, "by_kind": {"search": 1, "model": 1}})
+                        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                    return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+                def llm_dp(system, user):
+                    try:
+                        llm_seen.append(json.loads(user))
+                    except Exception:  # noqa: BLE001
+                        llm_seen.append({})
+                    return {"f_what": "做特效展陈", "f_hook": "缺舵机", "f_pain": "交期"}
+
+                now_dp = datetime(2026, 12, 26, 16, 0, 0)
+                st_dp = start(spd, bidd, "dp-%s" % name, now_dp)
+                drain(spd, runner_dp, now_dp, max_steps=15, llm=llm_dp)
+                det_dp = run_detail(spd, st_dp["run_id"], now=now_dp)
+                return spd, st_dp, det_dp, dp_calls, llm_seen
+
+            sp_dp1, st_dp1, det_dp1, calls_dp1, llm_dp1 = dp_scenario("dp ok", False)
+            dp_flat = [d for call in calls_dp1 for d in call]
+            simtec_rows = rows(sp_dp1, "SELECT f_what,emails FROM candidates WHERE domain='simtec-like.example'")
+            check("run#2 修复：已有公开邮箱/已拒站点跳过 deep_probe；每步≤2域分批；unknown/new 可进 backfill",
+                  det_dp1.get("state") == "completed"
+                  and all(len(c) <= 2 for c in calls_dp1)
+                  and len(calls_dp1) == 2 and sorted(len(c) for c in calls_dp1) == [1, 2]
+                  and set(dp_flat) == {"dp-noemail1.example", "dp-noemail2.example", "dp-noemail3.example"}
+                  and "simtec-like.example" not in dp_flat and "dp-rejected.example" not in dp_flat
+                  and any((x or {}).get("domain") == "simtec-like.example" for x in llm_dp1)
+                  and bool(simtec_rows) and bool(str(simtec_rows[0].get("f_what") or "").strip())
+                  and not (det_dp1.get("summary") or {}).get("deep_probe_partial_timeout"),
+                  "state=%s calls=%s llm=%s simtec=%s" % (
+                      det_dp1.get("state"), calls_dp1,
+                      [x.get("domain") for x in llm_dp1], simtec_rows))
+
+            sp_dp2, st_dp2, det_dp2, calls_dp2, llm_dp2 = dp_scenario("dp timeout", True)
+            u_dp2 = rows(sp_dp2, "SELECT kind,units,state FROM shadow_boost_usage WHERE run_id=?",
+                         (st_dp2["run_id"],))
+            page_spent2 = sum(int(x["units"] or 0) for x in u_dp2
+                              if x["kind"] == "page" and x["state"] == "spent")
+            dp_steps2 = ((det_dp2.get("summary") or {}).get("steps") or {}).get("deep_probe") or {}
+            check("run#2 修复：deep_probe 超时/非0 降级继续 backfill→finalize，不误标整场 failed，usage 保守记 spent",
+                  det_dp2.get("state") == "completed" and not det_dp2.get("reason")
+                  and (det_dp2.get("summary") or {}).get("deep_probe_partial_timeout") is True
+                  and dp_steps2.get("deep_probe_partial_timeout") is True
+                  and dp_steps2.get("timeout") is True
+                  and len(calls_dp2) == 1 and len(calls_dp2[0]) <= 2
+                  and any((x or {}).get("domain") == "simtec-like.example" for x in llm_dp2)
+                  and not [x for x in u_dp2 if x["state"] == "unknown"]
+                  and page_spent2 >= 40,
+                  "state=%s reason=%s summary=%s calls=%s usage=%s llm=%s" % (
+                      det_dp2.get("state"), det_dp2.get("reason"),
+                      {k: (det_dp2.get("summary") or {}).get(k)
+                       for k in ("deep_probe_partial_timeout", "deep_probe_warning", "last_step")},
+                      calls_dp2, u_dp2, [x.get("domain") for x in llm_dp2]))
 
             # ── C05 前端静态：入口/三步抽屉/进度卡/轮询/隐藏暂停/防连点/无自动重试/响应式 ──
             html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
