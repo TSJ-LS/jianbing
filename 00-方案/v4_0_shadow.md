@@ -34,7 +34,7 @@
   - `tools/enrich_candidates.py`、`classify.py`、`deep_probe.py`、`email_hunt.py`：统一新增 `--db` 支持，所有内部辅助连接接通传入库。
   - `tools/verify_api.py`：新增 `--db`、`--reserve-daily N`（底仓熔断）、`--daily-only`（与 `--allow-instant` 互斥）。
   - 同步更新 `README.md`、`docs/变更记录-2026-12-15.md`、`00-方案/14-日更管线.md`。
-- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化 723，Phase 4.1 后 743，雷达兜底后 748，Phase 4.2 Autopilot 后 767，12-25 代码审查修复后 775，reply_sync v2 后 798，ai_draft 防呆后 833，销售反馈客户对话 + 审计收口后 838，reply_sync v2.1 + 企邮手动往来 + 历史引用折叠后累计 876，代码审查 15 条修复后 885，商机 5 字段 + 回信公司级统计后 894，工作台 UI v1.2 视觉重做后 919，V4.3 A 线第一波后 948，第二波 2A/2B 后 1016）**
+- **A 线（commit `dc74feb`，当时 651 条断言 ✅；Phase 2 后 665，Phase 3 审查修复后 697，Phase 4 + 审查修复 + UI 优化 723，Phase 4.1 后 743，雷达兜底后 748，Phase 4.2 Autopilot 后 767，12-25 代码审查修复后 775，reply_sync v2 后 798，ai_draft 防呆后 833，销售反馈客户对话 + 审计收口后 838，reply_sync v2.1 + 企邮手动往来 + 历史引用折叠后累计 876，代码审查 15 条修复后 885，商机 5 字段 + 回信公司级统计后 894，工作台 UI v1.2 视觉重做后 919，V4.3 A 线第一波后 948，第二波 2A/2B 后 1016，A 线 S4 收口 / N3-N4 审查修复 / UI 改造完成后 1026）**
   - `tools/living_water.py`：修复引号单边截断 Bug，改为成对包裹且内部平衡时才剥离外层引号。
   - `workbench/shadow_db.py`：实现 `init_shadow_db()` 幂等建表（7 张兼容基础表 + `tree_nodes` / `intel_signals` / `shadow_jobs` 3 张核心表），已初始化 `02-线索/shadow_leads.db`（同步 3 树干 + 33 叶子 = 36 个基线节点）；封装 `get_main_ro_conn()` 与 4 个只读汲取函数。
 
@@ -96,7 +96,7 @@
 
 **目标**：可视化双循环全貌，支持人工验收虚拟模拟卡并将优质线索单向反哺主库。
 
-**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5` + Phase 4.1 `4c902e8` + c82832f + 47bb84c + Phase 4.2 `596e8cc`；12-25 代码审查 `4224a73` + reply_sync v2 `f0decee` + ai_draft 防呆 `c99517f` + 销售反馈客户对话 `d27c6c2` + 审计收口 `66a76fc` + reply_sync v2.1 `f38a7dc` + 企邮手动往来 `19c2761` + 历史引用折叠 `4febe34` + 代码审查修复 `d6cf250` + 商机 5 字段/公司级统计 `5b1643e` + B 线库存口径 `3908366` + B 线 V4.3 第一枪 `d8dd9a6` + H1 数据层 `bfc820b` + 工作台 UI v1.2 视觉重做 `cf227d3` + A 线 V4.3 第一波 `3d161f9` + ANSI 清理 `24b13d0` + A 线 V4.3 2A `199f337` + 2B `fd76e0a`；workbench 1016/0，invariants 463 ✅）**：
+**落地结果（2026-12-23 commit `37bbd51`；2026-12-24 审查修复 `dbd4f79` + UI 优化 `1e5cdb5` + Phase 4.1 `4c902e8` + c82832f + 47bb84c + Phase 4.2 `596e8cc`；12-25 代码审查 `4224a73` + reply_sync v2 `f0decee` + ai_draft 防呆 `c99517f` + 销售反馈客户对话 `d27c6c2` + 审计收口 `66a76fc` + reply_sync v2.1 `f38a7dc` + 企邮手动往来 `19c2761` + 历史引用折叠 `4febe34` + 代码审查修复 `d6cf250` + 商机 5 字段/公司级统计 `5b1643e` + B 线库存口径 `3908366` + B 线 V4.3 第一枪 `d8dd9a6` + H1 数据层 `bfc820b` + 工作台 UI v1.2 视觉重做 `cf227d3` + A 线 V4.3 第一波 `3d161f9` + ANSI 清理 `24b13d0` + A 线 V4.3 2A `199f337` + 2B `fd76e0a` + S4 收口 `8e7601e` + A 线 N3/N4 审查修复 `53936e4` + UI 改造完成 `b0fc602` + C01 同步；workbench 1026/0，invariants 480 ✅）**：
 
 - **虚拟模拟卡池与人工晋升（新建 `workbench/shadow_cards.py` + `workbench/shadow_db.py` 补表）**：`shadow_promotions` 晋升追踪表（幂等）；`list_shadow_cards()` 纯只读（影子库 `fetched=1` + 非 rejected/parked_qdd + `f_what` 非空；`verified_only` / `promoted` / `tree_node_id` / `bucket` / `limit`；主库 `get_main_ro_conn()` 只读比对 candidates+leads 打 `already_in_main / promoted / main_candidate_id / promoted_at`；完整客户卡字段）；`promote_shadow_card_to_main()` 唯一受控回流（API 层 `confirm===true`、硬门禁：非拒绝/搁置、`root_domain` 非空、`f_what/f_hook/f_pain` 齐全、禁区地区、飞特欧洲存量经销商/敏感军用无人机红线且扫描全部内容字段并处理否定句；`file_lock + BEGIN IMMEDIATE` 二次查重主域 409；白名单固定 `source='shadow_promoted'` / `handle='shadow:'+root_domain` / `status='enriched'` / `delivered_on=sent_on=NULL`，note 带 `[shadow_promoted sid=... node=...]`；同步 `candidate_nodes`；主库提交成功后写 `shadow_promotions` + 独立 `_shadow_activity.jsonl`）。
 - **API（`workbench/app.py`）**：`GET /api/shadow/cards`、`POST /api/shadow/cards/{id}/promote`（400/404/409 透传）、`GET /api/shadow/activity`（最近 50 条，缺失返回 `[]`）；既有 `/api/shadow/*` 全保留。
@@ -150,6 +150,13 @@
 - **S3**：`shadow_db.py` 增量 4 表 `shadow_boost_runs/shadow_batch_control/shadow_boost_hits/shadow_boost_usage` + `shadow_jobs.job_key` + 活动会话部分唯一索引 + 建表前自动备份（生产 `02-线索/backups/leads-20261226-004508-962077-before-boost-schema.db`）；`shadow_boost.py` 单批 trial 引擎：既有单 Worker `boost_step` 微批 `harvest→enrich→classify→deep_probe→email_hunt→backfill→finalize`；首轮每词≤2 新主域/整批≤8 家；预算 12/6/120 与日 24/12/240；`preview` 零副作用、`start` 202 原子批准+冻结+首步入队、`request_id` 幂等/异参 409、`manifest_changed` 409、`control` stop/resume 乐观锁；状态机 `queued/running/waiting/stopping/interrupted/completed/partial/cancelled/failed`；15s 心跳 + 90s 租约；保护窗口/限流 waiting；unknown 用量保守占预算；停止/中断不剪枝；旧入口 `batch_reserved` 拒绝，旧 stop 委托取消流程；5 条 `/api/shadow/boost/*` 路由。
 - **S4**：影子页「加速跑」入口（默认禁用 + 开关提示）+ 三步抽屉 + 进度卡（普通自动 vs 加速当日用量分列、剩余时间、已判定/新主域/相关/公开邮箱/表单、证据、停止新增任务）；运行 4s/空闲 30s 轮询、页面隐藏暂停、停止防连点、失败保留 selection/request_id 不自动重试；双批对照 S5/渠道/Reoon/Hunter/新建提案预留锁定；默认 `shadow_boost_enabled=false` / `shadow_compare_enabled=false`。
 - **验收**：workbench **1016 通过 / 0 失败**（2A +31、2B +37；B01–B12/C05–C06/A01）；旧 `核对基线.py` 仅因 API 77→84 差异失败（未删新路由），增量 84 routes / 55 静态控件 / dynamic 仅 `t2-skip-reason`；8787 重启 PID 20388，默认开关下总控/影子/M36/M37/设置页任务中心无回归。
+
+### Phase 4.6 / V4.3 S4 试跑收口 + A 线 N3/N4 审查修复 + UI 完成（2026-12-26 · commits `8e7601e` / `53936e4` / `b0fc602`）
+
+- **S4（`8e7601e`）**：run #1（批次 #10 / `LW-20261226-03`）兜底根因为 Tavily 432（3 把 key 首词受限）；`shadow_websearch.py` 搜索提示仅海外目标市场独立官网，硬过滤 `.cn/.com.cn/.org.cn`、国内 B2B/企业库、中文标题/备案信号并记 `filtered` 不占首轮抽样名额，主域剥离 `m./www./B2B` 前缀；`shadow_boost.py` `has_form` 仅 enrich/deep_probe 检出，`screened_domains` 仅 enrich+classify，样本不足落 `insufficient/insufficient_screened` 不误红，证据接口补齐 `candidate_status/bucket/location/reject_reason`；前端「最近加速会话」+「加速证据」弹窗（55 静态控件）；批次 #10 重评 `red`→`insufficient`（Q4/N27/S7/R0）；8787 重启 PID 23824，boost=true/compare=false，S5 未开；1024 断言。
+- **A 线 N3/N4（`53936e4`）**：空 opp payload 拒绝；`_latest_opp_maps` / `customer_chat.load_conversation` 部分更新保留最近非空字段；清理 `OPP_LOSS_STAGES`、重复 `opp_stats`；`task_center` 缺失时间返回 `unknown/evidence_missing`、overlap 全组合不依赖行序、删不可达分支；`test_task_center` 8/8、`test_review_a_fixes` 3/3。
+- **UI（`b0fc602`）**：工作台 UI 改造最终提交（仅 `index.html` + `test_workbench.py`），影子加速证据/最近会话、商机进展卡片、审稿区/报告/总览口径收口，55 控件与旧版回退保留。
+- **验收**：C01 同步满额 2→1 天后 `workbench/test_workbench.py` **1026 通过 / 0 失败**；`py_compile` OK；`test_invariants` 480 ✅；A 线 53936e4 / UI 提交后 8787 尚未重启加载。
 
 ---
 

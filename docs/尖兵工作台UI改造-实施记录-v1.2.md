@@ -401,3 +401,10 @@ C2 通过其余检查，但 `#view-shadow` 仍把整片森林一次全铺开，�
 - **最终验证**：`核对基线.py` PASS；`py_compile` 0 错；内联脚本 `node --check` exit 0；全量 `workbench/test_workbench.py` **919 通过 / 0 失败**；`git diff --check` 通过；1440×1100 无头 Chrome 8 页截图与原型逐页对照。
 - **回退**：`?ui=legacy` 配色回退 + `cp workbench/static/index.v1.html workbench/static/index.html` 恢复改造前完整旧版。
 - **旧版与并行线**：`docs/工作台UI改造*`、v1.2 交接包/zip、V4.3 文档等并行线未跟踪文件未改、不纳入本次提交。
+
+## 十九、12-26 最终收口（commit `b0fc602`）
+
+- **提交范围**：仅 `workbench/static/index.html` 与 `workbench/test_workbench.py`（786 insertions / 199 deletions）；`app.py / db.py / customer_chat.py / tools/*` 未改。
+- **最终补齐/收口**：影子页「最近加速会话」摘要条 + 「加速证据」弹窗（completed/partial/cancelled/failed 可点开看步骤、用量、公司画像与拒因）；已联系客户商机进展卡片独立展开编辑（保留反馈与 5 项商机字段）；审稿区客户上下文/背调/产品匹配/正文编辑/QA/保存覆推可达；数据报告商机统计改用后端 `fb.opp_stats`；今日概览「非特效终端」/「二次跟进」文案与布局溢出修复。
+- **最终验证**：`node --check` exit 0；`git diff --check` 通过；全量 `workbench/test_workbench.py` **1026 通过 / 0 失败**（C01 已同步 B 线满额 2→1 天；`test_task_center` 8/8、`test_review_a_fixes` 3/3）；55 静态控件 + `t2-skip-reason`、M36/M37、`index.v1.html` 回退保留。旧 `核对基线.py` 仍按 77 API 断言，当前已 84 API（2A +2、2B +5），按增量核对 84 API / 55 静态控件。
+- **历史说明**：本文件前 18 节中的 896/919 断言与 77 API 为当时记录；后续 2A/2B/S4/N3-N4 后的最终计数以本节 **1026/0** 为准。
