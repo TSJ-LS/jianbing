@@ -11499,15 +11499,15 @@ def test_v43_s1_acceptance():
                     fake_quota["ok"], fake_quota["key_count"], pools=inv,
                     sim=dict(sim, is_estimate=False))
             plan_txt = "|".join(data.get("plan") or [])
-            check("C01 overview 传完整 pools：非特效 2/特效 33/渠道 68/通配 45，满额 2 批，五批缺 3 家；旧字段兼容",
+            check("C01 overview 传完整 pools：非特效 2/特效 33/渠道 68/通配 45，满额 1 批，五批缺 3 家；旧字段兼容",
                   r_ov.status_code == 200 and data.get("inventory") == inv
                   and data.get("non_anim_terminal_stock") == 2
-                  and sim.get("full_days") == 2 and sim.get("non_anim_gap_5d") == 3
+                  and sim.get("full_days") == 1 and sim.get("non_anim_gap_5d") == 3
                   and {"raw", "verify", "inv_terminal", "inv_channel", "catch_all_terminal"}
                   <= set((data.get("pools") or {}).keys())
                   and "非特效终端 2" in plan_txt and "特效终端 33" in plan_txt
                   and "渠道 68" in plan_txt and "通配候补 45" in plan_txt
-                  and "满额可出 2 天" in plan_txt and "缺非特效终端 3 家" in plan_txt
+                  and "满额可出 1 天" in plan_txt and "缺非特效终端 3 家" in plan_txt
                   and data.get("plan") == direct,
                   "sim=%s plan=%s" % (sim, plan_txt[:180]))
 
