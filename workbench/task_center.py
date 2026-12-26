@@ -383,6 +383,8 @@ def _report_evidence(task_id: str, execution: Dict[str, Any], hermes_root: Path,
         if details["status"] in ("running", "queued", "pending", "claimed"):
             return "unknown", "正在执行", None
         return "unknown", "待核实", None
+    if not local_date:
+        return "unknown", "待核实：缺少执行时间", "evidence_missing"
     # 先匹配本次明确的跳过信息（只读白名单状态，不输出原文）。
     if _read_output_skip(hermes_root, task_id, local_date):
         return "skipped", "按规则跳过（本次未生成报告）", None
@@ -546,8 +548,6 @@ def _business_for(task_id: str, execution: Dict[str, Any], hermes_root: Path,
         return "completed", "执行完成", None
     if details["status"] == "skipped":
         return "skipped", "按规则跳过", None
-    if details["status"] in ("failed", "error", "timeout", "interrupted"):
-        return "failed", "执行失败", details["error_code"] or "execution_error"
     return "unknown", "待核实", None
 
 
@@ -588,17 +588,14 @@ def _runs_for_task(task_id: str, rows: List[Dict[str, Any]]) -> List[Dict[str, A
 
 
 def _compute_overlap_ids(rows: List[Dict[str, Any]]) -> set:
-    pairs = [r for r in rows if str(r.get("job_id") or "") in ("b23aa7028c58", "ac4229ead977")]
+    b23_runs = [r for r in rows if str(r.get("job_id") or "") == "b23aa7028c58"]
+    ac_runs = [r for r in rows if str(r.get("job_id") or "") == "ac4229ead977"]
     out = set()
-    for i, a in enumerate(pairs):
-        if str(a.get("job_id") or "") != "b23aa7028c58":
-            continue
+    for a in b23_runs:
         ad, _ = _execution_times(a)
         if not (ad["started"] and ad["finished"]):
             continue
-        for b in pairs[i + 1:]:
-            if str(b.get("job_id") or "") != "ac4229ead977":
-                continue
+        for b in ac_runs:
             bd, _ = _execution_times(b)
             if not (bd["started"] and bd["finished"]):
                 continue

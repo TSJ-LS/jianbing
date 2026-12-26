@@ -636,6 +636,44 @@ class TestTaskCenter(BaseCase):
         self.assertEqual(len(t3["items"]), 6)
         self.assertEqual(after, self.snapshot_files())
 
+    def test_review_overlap_detection_order_independent(self):
+        """ac42 行排在 b23 行前面时也必须检出 overlap（不依赖 SELECT 行序）。"""
+        self.write_jobs(_base_jobs())
+        self.write_executions([
+            {"id": "run-overlap-ac", "job_id": "ac4229ead977", "status": "completed",
+             "scheduled_instant": "2026-12-23T00:15:00+00:00",
+             "started_at": "2026-12-23T08:15:57+08:00",
+             "finished_at": "2026-12-23T08:28:53+08:00"},
+            {"id": "run-overlap-b23", "job_id": "b23aa7028c58", "status": "completed",
+             "scheduled_instant": "2026-12-22T23:00:00+00:00",
+             "started_at": "2026-12-23T07:00:57+08:00",
+             "finished_at": "2026-12-23T08:21:43+08:00"},
+        ])
+        ac = tc.list_runs("ac4229ead977", hermes_root=self.hermes,
+                          project_root=self.project, now=NOW)
+        b23 = tc.list_runs("b23aa7028c58", hermes_root=self.hermes,
+                           project_root=self.project, now=NOW)
+        self.assertIn("run_overlap", ac["warnings"])
+        self.assertIn("run_overlap", b23["warnings"])
+        self.assertIn("重叠", b23["items"][0]["summary"])
+
+    def test_review_report_missing_times_does_not_match_history(self):
+        """完成态但时间戳全缺失时，不得用空日期扫描历史报告/输出误判。"""
+        self.write_jobs(_base_jobs())
+        self.write_executions([
+            {"id": "run-c24f-no-time", "job_id": "c24f01d2e7fe", "status": "completed",
+             "scheduled_instant": None, "started_at": None, "finished_at": None},
+        ])
+        self.write_report("2026-12-24")
+        self.write_output("c24f01d2e7fe", "2026-12-24_20-00-46.md",
+                          "距上次报告 1 天，未满 3 天，本次跳过。")
+        runs = tc.list_runs("c24f01d2e7fe", hermes_root=self.hermes,
+                            project_root=self.project, now=NOW)
+        item = runs["items"][0]
+        self.assertEqual(item["business_status"], "unknown")
+        self.assertEqual(item["error_code"], "evidence_missing")
+        self.assertIn("缺少执行时间", item["summary"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -3045,19 +3045,25 @@ def _opp_company_key(row):
 
 
 def _latest_opp_maps(rows):
-    """返回 (按 candidate 的最新非空 opp_stage 记录, 按公司去重后的最新记录)。"""
+    """返回 (按 candidate 的最新非空 opp_stage 记录, 按公司去重后的最新记录)。
+
+    后到的部分更新行（例如只传 opp_stage）会保留之前同候选/同公司的非空字段，
+    避免把已保存的 opp_need / next_action / next_follow_on / loss_reason 抹成空串。
+    """
     by_cid, by_company = {}, {}
     for r in rows:
         stage = str(r.get("opp_stage") or "").strip()
         if not stage:
             continue
-        rec = {k: str(r.get(k) or "") for k in _OPP_KEYS}
+        cur = {k: str(r.get(k) or "").strip() for k in _OPP_KEYS}
         cid = r.get("candidate_id")
         if cid is not None:
-            by_cid[int(cid)] = rec
+            prev = by_cid.get(int(cid), {})
+            by_cid[int(cid)] = {k: cur[k] or prev.get(k, "") for k in _OPP_KEYS}
         key = _opp_company_key(r)
         if key:
-            by_company[key] = rec
+            prev = by_company.get(key, {})
+            by_company[key] = {k: cur[k] or prev.get(k, "") for k in _OPP_KEYS}
     return by_cid, by_company
 
 
@@ -3077,8 +3083,8 @@ def _opp_stats_from_rows(rows):
 
 
 def _parse_opp_payload(payload):
-    """解析可选轻量商机字段；未传任何 5 字段返回 (False, {}) 保持旧写入逻辑。"""
-    if not any(k in payload for k in _OPP_KEYS):
+    """解析可选轻量商机字段；未传任何非空 5 字段返回 (False, {}) 保持旧写入逻辑。"""
+    if not any(str(payload.get(k) or "").strip() for k in _OPP_KEYS):
         return False, {}
     stage = "" if payload.get("opp_stage") is None else str(payload.get("opp_stage")).strip()
     if stage not in OPP_STAGES:
@@ -3187,7 +3193,6 @@ def api_feedback_get(date_filter: str = Query("", alias="date"), q: str = Query(
                 latest[r["candidate_id"]] = dict(r)
         opp_rows = _feedback_opp_rows(con)
         opp_by_cid, _ = _latest_opp_maps(opp_rows)
-        opp_stats = _opp_stats_from_rows(opp_rows)
         customers_all = []
         date_counts = {}
         for r in rows:
