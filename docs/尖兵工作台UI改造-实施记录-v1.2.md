@@ -408,3 +408,9 @@ C2 通过其余检查，但 `#view-shadow` 仍把整片森林一次全铺开，�
 - **最终补齐/收口**：影子页「最近加速会话」摘要条 + 「加速证据」弹窗（completed/partial/cancelled/failed 可点开看步骤、用量、公司画像与拒因）；已联系客户商机进展卡片独立展开编辑（保留反馈与 5 项商机字段）；审稿区客户上下文/背调/产品匹配/正文编辑/QA/保存覆推可达；数据报告商机统计改用后端 `fb.opp_stats`；今日概览「非特效终端」/「二次跟进」文案与布局溢出修复。
 - **最终验证**：`node --check` exit 0；`git diff --check` 通过；全量 `workbench/test_workbench.py` **1026 通过 / 0 失败**（C01 已同步 B 线满额 2→1 天；`test_task_center` 8/8、`test_review_a_fixes` 3/3）；55 静态控件 + `t2-skip-reason`、M36/M37、`index.v1.html` 回退保留。旧 `核对基线.py` 仍按 77 API 断言，当前已 84 API（2A +2、2B +5），按增量核对 84 API / 55 静态控件。
 - **历史说明**：本文件前 18 节中的 896/919 断言与 77 API 为当时记录；后续 2A/2B/S4/N3-N4 后的最终计数以本节 **1026/0** 为准。
+
+## 二十、12-26 15:16 模拟卡「背调待补」角标（commit `2d83377`）
+
+- `workbench/static/index.html` 的 `shadowCardHtml` 在 `c.backfill_pending` 时显示 `<span class="badge warn">背调待补</span>`；未新增静态控件（55 基线保持），晋升按钮/后端硬门禁不改。
+- 配套 `workbench/shadow_cards.py` 放宽模拟卡可见性并返回 `backfill_pending`；`workbench/test_workbench.py` 新增 `[M33]` 回归。
+- 最终验证：`node --check` RC=0；`workbench/test_workbench.py` **1029 通过 / 0 失败**；`/api/shadow/cards` 实测 315/316/324 `backfill_pending=true` 不可晋升、332/333/335 补齐后 `backfill_pending=false`。
