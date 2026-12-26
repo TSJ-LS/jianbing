@@ -12,6 +12,7 @@
     python tools/enrich_candidates.py --report   # 看富化结果与评分
 """
 import argparse
+import inspect
 import json
 import re
 import sqlite3
@@ -163,8 +164,13 @@ def _scope_ids_arg(v):
             try:
                 out.append(int(s))
             except ValueError:
-                pass
+                raise ValueError("非法候选 ID：%r（只接受逗号分隔整数）" % (s,))
     return list(dict.fromkeys(out))
+
+
+def _scope_missing_schema(exc):
+    msg = str(exc).lower()
+    return "no such table" in msg or "no such column" in msg
 
 
 def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id=None):
@@ -174,11 +180,8 @@ def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id
     sets = []
     if only_ids is not None:
         sets.append(set(_scope_ids_arg(only_ids) or []))
-    try:
-        tables = {x[0] for x in con.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-    except Exception:
-        tables = set()
+    tables = {x[0] for x in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
     if batch_id is not None:
         ids = set()
         try:
@@ -203,8 +206,9 @@ def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id
                             "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
                             "WHERE batch_id=? AND candidate_id IS NOT NULL", (int(batch_id),))
                     ids |= {int(x[0]) for x in rows}
-        except Exception:
-            pass
+        except sqlite3.DatabaseError as e:
+            if not _scope_missing_schema(e):
+                raise
         sets.append(ids)
     if query_ids is not None:
         qids = _scope_ids_arg(query_ids) or []
@@ -215,8 +219,9 @@ def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id
                 ids = {int(x[0]) for x in con.execute(
                     f"SELECT DISTINCT candidate_id FROM candidate_nodes "
                     f"WHERE query_id IN ({ph}) AND candidate_id IS NOT NULL", tuple(qids))}
-        except Exception:
-            pass
+        except sqlite3.DatabaseError as e:
+            if not _scope_missing_schema(e):
+                raise
         sets.append(ids)
     if run_id is not None:
         ids = set()
@@ -227,8 +232,9 @@ def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id
                     ids = {int(x[0]) for x in con.execute(
                         "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
                         "WHERE run_id=? AND candidate_id IS NOT NULL", (run_id,))}
-        except Exception:
-            pass
+        except sqlite3.DatabaseError as e:
+            if not _scope_missing_schema(e):
+                raise
         sets.append(ids)
     out = set(sets[0])
     for s in sets[1:]:
@@ -246,6 +252,21 @@ def reset_net_usage():
         _NET_USAGE["by_kind"] = {}
 
 
+def _callback_arity(fn):
+    """按签名决定回调参数个数，避免 TypeError 试错把回调内部异常误当签名不匹配。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return 1
+    n = 0
+    for p in sig.parameters.values():
+        if p.kind == p.VAR_POSITIONAL:
+            return 1
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+            n += 1
+    return n
+
+
 def _net_tick(usage, kind, provider="", on_request=None):
     payload = {"kind": kind, "provider": provider, "n": 1}
     with _NET_LOCK:
@@ -258,25 +279,29 @@ def _net_tick(usage, kind, provider="", on_request=None):
             nb = _NET_USAGE.setdefault("by_kind", {})
             nb[kind] = int(nb.get(kind, 0) or 0) + 1
     if on_request is not None:
-        try:
+        arity = _callback_arity(on_request)
+        if arity == 0:
+            on_request()
+        elif arity == 1:
             on_request(payload)
-        except TypeError:
-            try:
-                on_request(kind, provider)
-            except TypeError:
-                on_request(kind)
+        elif arity == 2:
+            on_request(kind, provider)
+        else:
+            on_request(payload, kind, provider)
 
 
 def _dump_usage(path, usage=None):
     if not path:
-        return
+        return True
     try:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(json.dumps(
             usage if isinstance(usage, dict) else _NET_USAGE,
             ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        return True
+    except Exception as e:
+        print(f"⚠ --usage-json 写入失败：{type(e).__name__}: {e}", file=sys.stderr)
+        return False
 
 
 def fill_cc_tld(con, only_ids=None, domains=None):
@@ -291,10 +316,10 @@ def fill_cc_tld(con, only_ids=None, domains=None):
         where.append("id IN (%s)" % ",".join("?" * len(ids)))
         params.extend(ids)
     if domains is not None:
-        ds = [str(d).strip().lower() for d in domains if str(d).strip()]
+        ds = [str(d).strip().lower().replace("www.", "") for d in domains if str(d).strip()]
         if not ds:
             return 0
-        where.append("LOWER(domain) IN (%s)" % ",".join("?" * len(ds)))
+        where.append("LOWER(REPLACE(domain,'www.','')) IN (%s)" % ",".join("?" * len(ds)))
         params.extend(ds)
     rows = con.execute(
         "SELECT id, domain FROM candidates WHERE " + " AND ".join(where),
@@ -452,8 +477,8 @@ def run(limit=200, domains=None, db_path=None, workers=5, only_ids=None,
     try:
         scope_ids = _resolve_scope_ids(con, only_ids=only_ids, batch_id=batch_id,
                                        query_ids=query_ids, run_id=run_id)
-    except Exception as e:
-        print(f"❌ 范围解析失败：{type(e).__name__}: {e}")
+    except (ValueError, sqlite3.DatabaseError) as e:
+        print(f"❌ 范围解析失败：{type(e).__name__}: {e}", file=sys.stderr)
         con.close()
         return 2
     if scope_ids is not None and not scope_ids:
@@ -484,7 +509,7 @@ def run(limit=200, domains=None, db_path=None, workers=5, only_ids=None,
     rows = [dict(r) for r in rows]
     if rows or scope_ids is None and domains is None:
         if scope_ids is not None:
-            n_cc = fill_cc_tld(con, only_ids=scope_ids)
+            n_cc = fill_cc_tld(con, only_ids=scope_ids, domains=domains)
         elif domains is not None:
             n_cc = fill_cc_tld(con, domains=domains)
         else:
@@ -598,11 +623,22 @@ if __name__ == "__main__":
     if a.db is not None and not str(a.db).strip():
         print("❌ --db 不能为空路径")
         sys.exit(2)
+    if a.usage_json is not None and not str(a.usage_json).strip():
+        print("❌ --usage-json 不能为空路径")
+        sys.exit(2)
     if a.strict_scope and all(x is None for x in
                               (a.domains, a.only_ids, a.batch_id, a.query_ids, a.run_id)):
         print("❌ --strict-scope 必须提供 --domains / --only-ids / --batch-id / --query-ids")
         sys.exit(2)
     db_path = Path(a.db) if a.db else None
+    if a.usage_json is not None:
+        try:
+            if Path(a.usage_json).resolve() == (db_path if db_path else DB).resolve():
+                print("❌ --usage-json 不能与 --db 指向同一文件，拒绝执行（防止覆盖 SQLite）")
+                sys.exit(2)
+        except OSError as e:
+            print(f"❌ 路径解析失败：{type(e).__name__}: {e}", file=sys.stderr)
+            sys.exit(2)
     doms = None
     if a.domains is not None:
         doms = [d.strip() for d in a.domains.split(",") if d.strip()]
@@ -615,8 +651,14 @@ if __name__ == "__main__":
             sys.exit(0)
         con = connect(db_path)
         ensure_cols(con)
-        scope_ids = _resolve_scope_ids(con, only_ids=a.only_ids, batch_id=a.batch_id,
-                                       query_ids=a.query_ids, run_id=a.run_id)
+        try:
+            scope_ids = _resolve_scope_ids(con, only_ids=a.only_ids, batch_id=a.batch_id,
+                                           query_ids=a.query_ids, run_id=a.run_id)
+        except (ValueError, sqlite3.DatabaseError) as e:
+            print(f"❌ 范围解析失败：{type(e).__name__}: {e}", file=sys.stderr)
+            con.close()
+            _dump_usage(a.usage_json, usage)
+            sys.exit(2)
         if scope_ids is not None and not scope_ids:
             print("范围为空（批内/指定候选为空集），直接返回，不扫全库")
             con.close()

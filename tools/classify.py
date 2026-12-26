@@ -332,8 +332,13 @@ def _scope_ids_arg(v):
             try:
                 out.append(int(s))
             except ValueError:
-                pass
+                raise ValueError("非法候选 ID：%r（只接受逗号分隔整数）" % (s,))
     return list(dict.fromkeys(out))
+
+
+def _scope_missing_schema(exc):
+    msg = str(exc).lower()
+    return "no such table" in msg or "no such column" in msg
 
 
 def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id=None):
@@ -342,11 +347,8 @@ def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id
     sets = []
     if only_ids is not None:
         sets.append(set(_scope_ids_arg(only_ids) or []))
-    try:
-        tables = {x[0] for x in con.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-    except Exception:
-        tables = set()
+    tables = {x[0] for x in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
     if batch_id is not None:
         ids = set()
         try:
@@ -371,8 +373,9 @@ def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id
                             "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
                             "WHERE batch_id=? AND candidate_id IS NOT NULL", (int(batch_id),))
                     ids |= {int(x[0]) for x in rows}
-        except Exception:
-            pass
+        except sqlite3.DatabaseError as e:
+            if not _scope_missing_schema(e):
+                raise
         sets.append(ids)
     if query_ids is not None:
         qids = _scope_ids_arg(query_ids) or []
@@ -383,8 +386,9 @@ def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id
                 ids = {int(x[0]) for x in con.execute(
                     f"SELECT DISTINCT candidate_id FROM candidate_nodes "
                     f"WHERE query_id IN ({ph}) AND candidate_id IS NOT NULL", tuple(qids))}
-        except Exception:
-            pass
+        except sqlite3.DatabaseError as e:
+            if not _scope_missing_schema(e):
+                raise
         sets.append(ids)
     if run_id is not None:
         ids = set()
@@ -395,13 +399,28 @@ def _resolve_scope_ids(con, only_ids=None, batch_id=None, query_ids=None, run_id
                     ids = {int(x[0]) for x in con.execute(
                         "SELECT DISTINCT candidate_id FROM shadow_boost_hits "
                         "WHERE run_id=? AND candidate_id IS NOT NULL", (run_id,))}
-        except Exception:
-            pass
+        except sqlite3.DatabaseError as e:
+            if not _scope_missing_schema(e):
+                raise
         sets.append(ids)
     out = set(sets[0])
     for s in sets[1:]:
         out &= s
     return sorted(out)
+
+
+def _dump_usage(path, usage=None):
+    if not path:
+        return True
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(
+            json.dumps(usage if isinstance(usage, dict) else {"total": 0, "by_kind": {}},
+                       ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
+    except Exception as e:
+        print(f"⚠ --usage-json 写入失败：{type(e).__name__}: {e}", file=sys.stderr)
+        return False
 
 
 def main():
@@ -424,6 +443,17 @@ def main():
     if a.db is not None and not str(a.db).strip():
         print("❌ --db 不能为空路径")
         return 2
+    if a.usage_json is not None and not str(a.usage_json).strip():
+        print("❌ --usage-json 不能为空路径")
+        return 2
+    if a.usage_json is not None:
+        try:
+            if Path(a.usage_json).resolve() == (Path(a.db) if a.db else DB).resolve():
+                print("❌ --usage-json 不能与 --db 指向同一文件，拒绝执行（防止覆盖 SQLite）")
+                return 2
+        except OSError as e:
+            print(f"❌ 路径解析失败：{type(e).__name__}: {e}", file=sys.stderr)
+            return 2
     if a.strict_scope and all(x is None for x in
                               (a.only_ids, a.batch_id, a.query_ids, a.run_id, a.domains)):
         print("❌ --strict-scope 必须提供范围参数")
@@ -440,6 +470,7 @@ def main():
             print(f"  {(r['domain'] or '')[:30]:<32}{(r['tree_node_id'] or '')[:22]:<24}"
                   f"词{r['servo_hits']:<3}{(r['emails'] or '—')[:28]}")
         con.close()
+        _dump_usage(a.usage_json)
         return 0
 
     doms = None
@@ -448,12 +479,20 @@ def main():
         if not doms:
             print("范围为空（domains 为空集），直接返回，不扫全库")
             con.close()
+            _dump_usage(a.usage_json)
             return 0
-    scope_ids = _resolve_scope_ids(con, only_ids=a.only_ids, batch_id=a.batch_id,
-                                   query_ids=a.query_ids, run_id=a.run_id)
+    try:
+        scope_ids = _resolve_scope_ids(con, only_ids=a.only_ids, batch_id=a.batch_id,
+                                       query_ids=a.query_ids, run_id=a.run_id)
+    except (ValueError, sqlite3.DatabaseError) as e:
+        print(f"❌ 范围解析失败：{type(e).__name__}: {e}", file=sys.stderr)
+        con.close()
+        _dump_usage(a.usage_json)
+        return 2
     if scope_ids is not None and not scope_ids:
         print("范围为空（批内/指定候选为空集），直接返回，不扫全库")
         con.close()
+        _dump_usage(a.usage_json)
         return 0
     where, params = [], []
     if scope_ids is not None:
@@ -561,14 +600,7 @@ def main():
 
         print("\n（未写库，加 --write 落库）")
 
-    if a.usage_json:
-        try:
-            Path(a.usage_json).parent.mkdir(parents=True, exist_ok=True)
-            Path(a.usage_json).write_text(
-                json.dumps({"total": 0, "by_kind": {}}, ensure_ascii=False, indent=2),
-                encoding="utf-8")
-        except Exception:
-            pass
+    _dump_usage(a.usage_json)
     con.close()
 
     return 0

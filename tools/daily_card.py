@@ -697,11 +697,12 @@ def simulate_delivery_days(pools, card_cfg, max_batches=5):
         ch_take = min(chan_cap, ca_c + r_cr)
         use_ca_c = min(ca_c, ch_take)
         use_cr = ch_take - use_ca_c
-        # 终端：先吞 catch_all 席位，再吃特效（受 animatronics_cap）、最后常规非特效
+        # 终端：先吞 catch_all 席位，再吃常规非特效，最后特效（受 animatronics_cap）
+        # 与真实 terminal_sort_key 顺序一致（非 P0 特效沉底）
         term_need = max(0, cap - ch_take)
         t_ca = min(ca_t, term_need)
-        t_anim = min(r_na, anim_cap, term_need - t_ca)
-        t_nn = min(r_nn, term_need - t_ca - t_anim)
+        t_nn = min(r_nn, term_need - t_ca)
+        t_anim = min(r_na, anim_cap, term_need - t_ca - t_nn)
         term_take = t_ca + t_anim + t_nn
         r_tca -= t_ca
         r_na -= t_anim
@@ -722,14 +723,14 @@ def simulate_delivery_days(pools, card_cfg, max_batches=5):
             still_full = False
 
     # 连续 max_batches 批满额所需的常规非特效终端缺口（容量口径，不模拟顺序浪费）
+    # catch_all 席位终端优先，剩余才给渠道（与真实流程/main 一致）
     b5 = n_batches
     ch_reg_use = min(cr, b5 * chan_cap)
     ch_need = max(0, b5 * chan_cap - ch_reg_use)
-    ch_ca_use = min(cca, b5 * ca_cap, ch_need)
+    tca_use = min(tca, b5 * ca_cap)
+    ch_ca_use = min(cca, max(0, b5 * ca_cap - tca_use), ch_need)
     ch_total = ch_reg_use + ch_ca_use
     term_need_total = max(0, b5 * cap - ch_total)
-    ca_left = max(0, b5 * ca_cap - ch_ca_use)
-    tca_use = min(tca, ca_left)
     anim_use = min(na, b5 * anim_cap)
     non_anim_gap_5d = max(0, term_need_total - anim_use - nn - tca_use)
 

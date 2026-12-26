@@ -14,6 +14,7 @@ pending 剩不到 12 条时日志告警，提醒补词（`python tools/seed_queu
     python tools/harvest_tavily.py --source kit_shop   # 旧接口（不走队列）
 """
 import argparse
+import inspect
 import json
 import re
 import sqlite3
@@ -43,6 +44,21 @@ def reset_usage():
         NET_USAGE["by_kind"] = {}
 
 
+def _callback_arity(fn):
+    """按签名决定回调参数个数，避免 TypeError 试错把回调内部异常误当签名不匹配。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return 1
+    n = 0
+    for p in sig.parameters.values():
+        if p.kind == p.VAR_POSITIONAL:
+            return 1
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+            n += 1
+    return n
+
+
 def _usage_tick(usage, kind, provider="", on_request=None, meta=None):
     """外部请求发出前记账（B04）：全局 NET_USAGE + 可选 usage dict + on_request 回调。"""
     payload = {"kind": kind, "provider": provider, "n": 1}
@@ -58,26 +74,30 @@ def _usage_tick(usage, kind, provider="", on_request=None, meta=None):
             nb = NET_USAGE.setdefault("by_kind", {})
             nb[kind] = int(nb.get(kind, 0) or 0) + 1
     if on_request is not None:
-        try:
+        arity = _callback_arity(on_request)
+        if arity == 0:
+            on_request()
+        elif arity == 1:
             on_request(payload)
-        except TypeError:
-            try:
-                on_request(kind, provider)
-            except TypeError:
-                on_request(kind)
+        elif arity == 2:
+            on_request(kind, provider)
+        else:
+            on_request(payload, kind, provider)
     return payload
 
 
 def _dump_usage(path, usage=None):
     if not path:
-        return
+        return True
     try:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(usage if isinstance(usage, dict) else NET_USAGE,
                                 ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        return True
+    except Exception as e:
+        print(f"⚠ --usage-json 写入失败：{type(e).__name__}: {e}", file=sys.stderr)
+        return False
 
 
 def load_mode(path=None, active=None):
@@ -292,19 +312,29 @@ def main():
     if a.exclude_db is not None and not str(a.exclude_db).strip():
         print("❌ --exclude-db 不能为空路径")
         return 2
-    if a.db is not None and a.exclude_db is not None:
-        try:
-            if Path(a.db).resolve() == Path(a.exclude_db).resolve():
-                print("❌ --db 与 --exclude-db 指向同一文件，拒绝执行（防止影子/主库混写）")
+    if a.usage_json is not None and not str(a.usage_json).strip():
+        print("❌ --usage-json 不能为空路径")
+        return 2
+    db_path = Path(a.db) if a.db else DB
+    try:
+        db_res = db_path.resolve()
+        if a.exclude_db is not None and Path(a.exclude_db).resolve() == db_res:
+            print("❌ --db 与 --exclude-db 指向同一文件，拒绝执行（防止影子/主库混写）")
+            return 2
+        if a.usage_json is not None:
+            u_res = Path(a.usage_json).resolve()
+            if u_res == db_res or (a.exclude_db is not None
+                                   and u_res == Path(a.exclude_db).resolve()):
+                print("❌ --usage-json 不能与 --db/--exclude-db 指向同一文件，拒绝执行（防止覆盖 SQLite）")
                 return 2
-        except Exception:
-            pass
+    except OSError as e:
+        print(f"❌ 路径解析失败：{type(e).__name__}: {e}", file=sys.stderr)
+        return 2
     if a.strict_scope and a.batch_id is None and a.query_ids is None:
         print("❌ --strict-scope 必须提供 --batch-id 或 --query-ids")
         return 2
 
     cfg = json.loads(CFG.read_text(encoding="utf-8"))
-    db_path = Path(a.db) if a.db else DB
     con = sqlite3.connect(db_path, timeout=30)
     con.row_factory = sqlite3.Row
     con.execute("""CREATE TABLE IF NOT EXISTS query_queue (
@@ -326,7 +356,6 @@ def main():
         con.close()
         return 2
     ki = 0
-    usage = {"total": 0, "by_kind": {}}
     reset_usage()
     usage = NET_USAGE
 

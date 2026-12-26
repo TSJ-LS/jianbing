@@ -2552,9 +2552,9 @@ def main():
          "channel_regular": 52, "channel_catch_all": 0},
         {"terminal": 6, "channel_cap": 4, "animatronics_cap": 3,
          "catch_all_cap": 2, "cap": 10}, max_batches=5)
-    check("12-25: simulate_delivery_days 第 1 批满额、第 2 批起终端缺口",
+    check("12-25: simulate_delivery_days 第 1 批满额、第 2 批起终端缺口（常规非特效优先）",
           _sim37["full_days"] == 1
-          and _sim37["batch_totals"][:2] == [10, 8]
+          and _sim37["batch_totals"][:2] == [10, 7]
           and all(x["shortfall"] > 0 for x in _sim37["batches"][1:]),
           str(_sim37))
     check("12-25: simulate_delivery_days 5 批非特效缺口 = 11",
@@ -2618,17 +2618,17 @@ def main():
 
     # 1) P1 fixture C01
     _sim38 = _dc38.simulate_delivery_days(_fx38["pools"], _cfg38["card"], 5)
-    check("V4.3-P1: fixture_inventory 稳定输出 满额2批/5批缺3家/非特效2/特效33/渠道68/通配45",
-          _sim38["full_days"] == 2 and _sim38["non_anim_gap_5d"] == 3
+    check("V4.3-P1: fixture_inventory 稳定输出 满额1批(常规非特效优先)/5批缺3家/非特效2/特效33/渠道68/通配45",
+          _sim38["full_days"] == 1 and _sim38["non_anim_gap_5d"] == 3
           and _fx38["pools"]["terminal_non_anim"] == 2 and _fx38["pools"]["terminal_anim"] == 33
           and _fx38["pools"]["channel_regular"] == 68
           and _fx38["pools"]["terminal_catch_all"] + _fx38["pools"]["channel_catch_all"] == 45,
           str(_sim38["batch_totals"]))
     _pl38fixture = _pl38.build_plan("fill", _cfg38, 100, 0, 35, 68, 22, 40, 100, True, 3,
                                     pools=_fx38["pools"])
-    check("V4.3-P1: plan.py 基线样例第③行 = 非特效2/特效33/渠道68/通配45/满额2天/缺3家",
+    check("V4.3-P1: plan.py 基线样例第③行 = 非特效2/特效33/渠道68/通配45/满额1天/缺3家",
           "实际可出卡常规池：非特效终端 2 / 特效终端 33 / 渠道 68｜通配候补 45" in _pl38fixture[3]
-          and "按当前配额满额可出 2 天（连出 5 批缺非特效终端 3 家）" in _pl38fixture[3]
+          and "按当前配额满额可出 1 天（连出 5 批缺非特效终端 3 家）" in _pl38fixture[3]
           and len(_pl38fixture) == 6,
           _pl38fixture[3])
 
@@ -3055,6 +3055,254 @@ def main():
           and _ins38.signature(_dp38.select_pool).parameters["only_ids"].default is None
           and _ins38.signature(_dc38.simulate_delivery_days).parameters["max_batches"].default == 5,
           "ok")
+
+    # ── [39] 12-26 B线审查修复 N1+N2 回归 ──
+    print("[39] 12-26 B线审查修复回归（N1/N2 25 条）")
+    _io39 = _io38
+    # P1-2 常规非特效先于特效
+    _sim39a = _dc38.simulate_delivery_days(
+        {"terminal_non_anim": 4, "terminal_anim": 10, "terminal_catch_all": 0,
+         "channel_regular": 10, "channel_catch_all": 0},
+        {"terminal": 6, "channel_cap": 4, "animatronics_cap": 3,
+         "catch_all_cap": 2, "cap": 10}, 1)
+    check("N1-P1-2: simulate_delivery_days 先吃常规非特效再吃特效",
+          _sim39a["batches"][0]["terminal_non_anim"] == 4
+          and _sim39a["batches"][0]["terminal_anim"] == 2,
+          str(_sim39a["batches"][0]))
+    # P1-3 catch_all 席位终端优先
+    _sim39b = _dc38.simulate_delivery_days(
+        {"terminal_non_anim": 0, "terminal_anim": 0, "terminal_catch_all": 5,
+         "channel_regular": 0, "channel_catch_all": 5},
+        {"terminal": 6, "channel_cap": 4, "animatronics_cap": 3,
+         "catch_all_cap": 2, "cap": 10}, 1)
+    check("N1-P1-3: 5天缺口估算 catch_all 席位先终端后渠道",
+          _sim39b["batches"][0]["terminal_catch_all"] == 2
+          and _sim39b["batches"][0]["channel_catch_all"] == 0
+          and _sim39b["non_anim_gap_5d"] == 8,
+          str(_sim39b))
+    # P0-1 / P2-12 usage-json 与 DB 同文件拒绝（含默认 DB / exclude-db）
+    _db39h = _newdb38("p039h")
+    _orig_argv39 = sys.argv
+    _orig_keys39 = _ht38.keys
+    _orig_db39 = _ht38.DB
+    _ht38.keys = lambda: ["k"]
+    try:
+        sys.argv = ["harvest_tavily.py", "--db", str(_db39h),
+                    "--usage-json", str(_db39h)]
+        with _ctx38.redirect_stdout(_io39.StringIO()), \
+                _ctx38.redirect_stderr(_io39.StringIO()):
+            _rc39_same = _ht38.main()
+        _head39 = _db39h.read_bytes()[:15]
+        _ht38.DB = _db39h
+        sys.argv = ["harvest_tavily.py", "--usage-json", str(_db39h)]
+        with _ctx38.redirect_stdout(_io39.StringIO()), \
+                _ctx38.redirect_stderr(_io39.StringIO()):
+            _rc39_def = _ht38.main()
+        sys.argv = ["harvest_tavily.py", "--exclude-db", str(_db39h)]
+        with _ctx38.redirect_stdout(_io39.StringIO()), \
+                _ctx38.redirect_stderr(_io39.StringIO()):
+            _rc39_exc = _ht38.main()
+    finally:
+        sys.argv = _orig_argv39
+        _ht38.keys = _orig_keys39
+        _ht38.DB = _orig_db39
+    check("N1-P0-1/P2-12: harvest --usage-json 与 db/exclude/默认DB 同文件拒绝且不覆盖 SQLite",
+          _rc39_same == 2 and _rc39_def == 2 and _rc39_exc == 2
+          and _head39 == b"SQLite format 3",
+          f"rc={_rc39_same},{_rc39_def},{_rc39_exc} head={_head39!r}")
+    # P1-5 usage-json 写失败 stderr 告警
+    _err39 = _io39.StringIO()
+    with _ctx38.redirect_stderr(_err39):
+        _ok39 = _ht38._dump_usage(str(_td33), {"total": 0})
+    check("N1-P1-5: harvest --usage-json 写失败不再静默",
+          _ok39 is False and "写入失败" in _err39.getvalue(),
+          _err39.getvalue()[:120])
+    # P2-13 回调内部 TypeError 不被二次重试
+    _cb39 = [0]
+    def _bad_cb39(p):
+        _cb39[0] += 1
+        raise TypeError("callback bug")
+    _raised39 = False
+    try:
+        _ht38._usage_tick(None, "search", "tavily", on_request=_bad_cb39)
+    except TypeError:
+        _raised39 = True
+    check("N1-P2-13: on_request 按签名调用，内部 TypeError 不重试/不重复副作用",
+          _raised39 and _cb39[0] == 1, f"raised={_raised39} calls={_cb39[0]}")
+    # P1-1 DB 异常不被四个 _resolve_scope_ids 吞成空集
+    class _BadCon39:
+        def execute(self, *a, **k):
+            raise _sq38.OperationalError("database is locked")
+    _bad39 = _BadCon39()
+    _raised39m = []
+    for _m39 in (_cl38, _dp38, _eh38, _ec38):
+        try:
+            _m39._resolve_scope_ids(_bad39, only_ids="1")
+            _raised39m.append(False)
+        except _sq38.OperationalError:
+            _raised39m.append(True)
+    check("N1-P1-1: 四工具 _resolve_scope_ids 不再宽泛吞 DB 异常",
+          _raised39m == [True, True, True, True], str(_raised39m))
+    # P2-1 非法候选 ID token 拒绝
+    _badargs39 = []
+    for _m39 in (_cl38, _dp38, _eh38, _ec38):
+        try:
+            _m39._scope_ids_arg("12a")
+            _badargs39.append(False)
+        except ValueError:
+            _badargs39.append(True)
+    _db39c = _newdb38("p039cl")
+    sys.argv = ["classify.py", "--db", str(_db39c), "--only-ids", "12a"]
+    _err39b = _io39.StringIO()
+    with _ctx38.redirect_stdout(_io39.StringIO()), _ctx38.redirect_stderr(_err39b):
+        _rc39clbad = _cl38.main()
+    sys.argv = _orig_argv39
+    check("N1-P2-1: 四工具非法 --only-ids 拒绝并 CLI 非零退出",
+          _badargs39 == [True, True, True, True] and _rc39clbad == 2
+          and "范围解析失败" in _err39b.getvalue(),
+          f"{_badargs39} rc={_rc39clbad} err={_err39b.getvalue()[:100]}")
+    # P2-2 classify 提前返回也写 zero usage-json
+    _u39a = _td33 / "cl_show_usage.json"
+    _u39b = _td33 / "cl_empty_usage.json"
+    sys.argv = ["classify.py", "--db", str(_db39c), "--show", "unknown",
+                "--usage-json", str(_u39a)]
+    with _ctx38.redirect_stdout(_io39.StringIO()):
+        _rc39show = _cl38.main()
+    sys.argv = ["classify.py", "--db", str(_db39c), "--domains", "",
+                "--usage-json", str(_u39b)]
+    with _ctx38.redirect_stdout(_io39.StringIO()):
+        _rc39dom = _cl38.main()
+    sys.argv = _orig_argv39
+    _ju39a = _j38.loads(_u39a.read_text(encoding="utf-8")) if _u39a.exists() else {}
+    _ju39b = _j38.loads(_u39b.read_text(encoding="utf-8")) if _u39b.exists() else {}
+    check("N1-P2-2: classify --show / 空 domains 提前返回也写 zero usage-json",
+          _rc39show == 0 and _rc39dom == 0
+          and _ju39a.get("total") == 0 and _ju39b.get("total") == 0,
+          f"{_ju39a} {_ju39b}")
+    # P1-4/P2-5 enrich fill_cc_tld 同时传 scope_ids+domains 严格交集，www 归一
+    _db39e = _newdb38("p039e")
+    _c39e = _sq38.connect(str(_db39e)); _c39e.row_factory = _sq38.Row
+    _mk38(_c39e, 701, "allowed.de", location="")
+    _mk38(_c39e, 702, "other.de", location="")
+    _mk38(_c39e, 703, "blocked.de", location="")
+    _mk38(_c39e, 704, "www.allowed.de", location="")
+    _c39e.commit()
+    _n39e = _ec38.fill_cc_tld(_c39e, only_ids="701,702,704",
+                              domains=["www.allowed.de"])
+    _loc39 = {r["id"]: r["location"] for r in _c39e.execute(
+        "SELECT id,location FROM candidates WHERE id IN (701,702,703,704)")}
+    _c39e.close()
+    check("N1-P1-4/P2-5: enrich fill_cc_tld 透传 domains 严格交集且 www 归一",
+          _n39e == 2 and _loc39[701] and _loc39[704]
+          and _loc39[702] == "" and _loc39[703] == "",
+          str(_loc39))
+    # P2-3 deep_probe only_ids+domains 不在 SQL 先 LIMIT
+    _db39d = _newdb38("p039d")
+    _c39d = _sq38.connect(str(_db39d)); _c39d.row_factory = _sq38.Row
+    for _k39 in range(4):
+        _mk38(_c39d, 711 + _k39, "other-%d.de" % _k39)
+    _mk38(_c39d, 715, "target.de")
+    _c39d.commit()
+    _pool39 = _dp38.select_pool(_c39d, limit=1, only_ids="711,712,713,714,715",
+                               domains=["target.de"])
+    _c39d.close()
+    check("N1-P2-3: deep_probe only_ids+domains 先过滤后 LIMIT，不漏匹配",
+          _pool39 == ["target.de"], str(_pool39))
+    # P2-4 email_hunt scope_ids+domains 对 www 归一
+    _db39m = _newdb38("p039m")
+    _c39m = _sq38.connect(str(_db39m)); _c39m.row_factory = _sq38.Row
+    _mk38(_c39m, 721, "www.shared-robotics.de", bucket="terminal", emails="")
+    _c39m.commit(); _c39m.close()
+    _orig_hunt39 = _eh38.hunt
+    _eh38.hunt = lambda dom, name, keys: (["found@shared-robotics.de"], "")
+    _orig_keys39b = _eh38.load_keys
+    _eh38.load_keys = lambda: ["k"]
+    try:
+        _out39m = _io39.StringIO()
+        sys.argv = ["email_hunt.py", "--db", str(_db39m), "--only-ids", "721",
+                    "--domains", "shared-robotics.de", "--dry-run"]
+        with _ctx38.redirect_stdout(_out39m):
+            _rc39m = _eh38.main()
+    finally:
+        _eh38.hunt = _orig_hunt39
+        _eh38.load_keys = _orig_keys39b
+        sys.argv = _orig_argv39
+    check("N1-P2-4: email_hunt scope_ids+domains 匹配候选存 www. 域名",
+          _rc39m == 0 and "1/1 个域挖到地址" in _out39m.getvalue(),
+          f"rc={_rc39m} out={_out39m.getvalue()[:120]}")
+    # P1-6 mode.json 缺失/档位缺失不静默
+    _err39c = _io39.StringIO()
+    with _ctx38.redirect_stderr(_err39c):
+        _name39g, _cfg39g = _va38._gap_mode_cfg("__missing_mode__")
+    check("N1-P1-6: _gap_mode_cfg 档位缺失打印告警不静默用默认配额",
+          _cfg39g == {} and "没有档位" in _err39c.getvalue(),
+          _err39c.getvalue()[:120])
+    # P2-11 recent_no_gain 外层异常告警
+    _c39n = _sq38.connect(":memory:"); _c39n.close()
+    _err39d = _io39.StringIO()
+    with _ctx38.redirect_stderr(_err39d):
+        _ng39 = _va38.recent_no_gain_rounds(_c39n)
+    check("N1-P2-11: recent_no_gain_rounds DB 异常打印 stderr 告警",
+          _ng39 == 0 and "recent_no_gain" in _err39d.getvalue(),
+          _err39d.getvalue()[:120])
+    # P2-10 max_domains=0 合法、负数拒绝
+    _db39p = _newdb38("p039p")
+    _c39p = _sq38.connect(str(_db39p)); _c39p.row_factory = _sq38.Row
+    _mk38(_c39p, 731, "md39.de", emails="info@md39.de")
+    _c39p.commit()
+    _neg39 = False
+    try:
+        _va38.gap_verify_plan(_c39p, mode_cfg=_cfg38, inventory=_fx38["pools"],
+                              sim=_sim38, daily=40, max_domains=-1)
+    except ValueError:
+        _neg39 = True
+    _g0 = _va38.gap_verify_plan(_c39p, mode_cfg=_cfg38, inventory=_fx38["pools"],
+                                sim=_sim38, daily=40, max_domains=0)
+    _c39p.close()
+    check("N1-P2-10: max_domains 0 合法且不再变 5，负数 ValueError",
+          _neg39 and _g0.get("max_domains") == 0 and _g0.get("candidates") == [],
+          f"neg={_neg39} g0={( _g0.get('max_domains'), _g0.get('candidates'))}")
+    # P2-9 key_count 死参数已删除
+    check("N1-P2-9: gap_verify_plan 不再保留未使用的 key_count 参数",
+          "key_count" not in _ins38.signature(_va38.gap_verify_plan).parameters, "ok")
+    # P2-6 build_plan 格式化异常告警不静默
+    _err39e = _io39.StringIO()
+    with _ctx38.redirect_stderr(_err39e):
+        _pl39bad = _pl38.build_plan("fill", _cfg38, 100, 0, 35, 68, 22, 40, 100,
+                                    True, 3, pools=_fx38["pools"], gap_plan={"gap": "bad"})
+    check("N1-P2-6: format_gap_hint 异常打印 stderr 告警",
+          len(_pl39bad) == 6 and "格式化失败" in _err39e.getvalue(),
+          _err39e.getvalue()[:100])
+    # P1-7/P2-7 plan.main 缺口异常告警 + eligible_inventory 只扫一次
+    _db39pl = _newdb38("p039pl")
+    _orig_db_pl = _pl38.DB
+    _orig_quota_pl = _pl38.get_quota
+    _orig_gap_pl = _va38.gap_verify_plan
+    _orig_inv_pl = _dc38.eligible_inventory
+    _inv_calls39 = [0]
+    def _count_inv39(con, *a, **k):
+        _inv_calls39[0] += 1
+        return _orig_inv_pl(con, *a, **k)
+    _dc38.eligible_inventory = _count_inv39
+    _pl38.DB = _db39pl
+    _pl38.get_quota = lambda: (40, 100, True, 1)
+    _va38.gap_verify_plan = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("gap boom"))
+    _out39pl = _io39.StringIO(); _err39pl = _io39.StringIO()
+    try:
+        sys.argv = ["plan.py"]
+        with _ctx38.redirect_stdout(_out39pl), _ctx38.redirect_stderr(_err39pl):
+            _pl38.main()
+    finally:
+        sys.argv = _orig_argv39
+        _pl38.DB = _orig_db_pl
+        _pl38.get_quota = _orig_quota_pl
+        _va38.gap_verify_plan = _orig_gap_pl
+        _dc38.eligible_inventory = _orig_inv_pl
+    _lines39pl = [x for x in _out39pl.getvalue().splitlines() if x.strip()]
+    check("N1-P1-7/P2-7: plan 缺口异常打印 stderr 且 eligible_inventory 只扫一次",
+          len(_lines39pl) == 6 and "缺口建议计算失败" in _err39pl.getvalue()
+          and _inv_calls39[0] == 1,
+          f"lines={len(_lines39pl)} calls={_inv_calls39[0]} err={_err39pl.getvalue()[:80]}")
 
     _sh33.rmtree(_td33, ignore_errors=True)
     return 1 if FAILED else 0

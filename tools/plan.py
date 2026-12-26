@@ -43,10 +43,11 @@ def get_quota():
         return 0, 0, False, len(getattr(va, "KEYS", []))
 
 
-def pool_counts(con):
+def pool_counts(con, inv=None):
     """和 verify_api.funnel_board 同口径的 5 个读数：(raw, verify_n, inv_t, inv_c, ca_term)。
 
     2026-12-25：inv_t / inv_c / ca_term 改由 daily_card.eligible_inventory 统一口径给出（只读）。
+    inv 可传入已算好的 eligible_inventory，避免 main 重复全量扫描。
     """
     import daily_card as _dc
     raw = con.execute("""SELECT COUNT(*) FROM candidates
@@ -65,7 +66,8 @@ def pool_counts(con):
         rows3 = [r for r in rows3 if not is_banned_location(r[1])]
     t3 = sum(1 for r in rows3 if r[0] == "terminal")
     h3 = sum(1 for r in rows3 if r[0] == "channel_parked")
-    inv = _dc.eligible_inventory(con, min_score=0)
+    if inv is None:
+        inv = _dc.eligible_inventory(con, min_score=0)
     return raw, t3 + h3, inv["terminal_regular_total"], inv["channel_regular"], inv["terminal_catch_all"]
 
 
@@ -75,14 +77,16 @@ def inventory_pools(con):
     return _dc.eligible_inventory(con, min_score=0)
 
 
-def delivery_forecast(con, mode_cfg=None, max_batches=5, min_score=0, card_date=None):
+def delivery_forecast(con, mode_cfg=None, max_batches=5, min_score=0, card_date=None,
+                      pools=None):
     """P1/C04：库存 + 汇总推演 + 真实选卡无写入连续取样对账（供总控/回归复用）。"""
     import daily_card as _dc
     if mode_cfg is None:
         _name, mode_cfg = load_mode()
     card_cfg = (mode_cfg or {}).get("card", {})
     return _dc.compare_delivery_simulation(
-        con, card_cfg, max_batches=max_batches, card_date=card_date, min_score=min_score)
+        con, card_cfg, max_batches=max_batches, card_date=card_date, min_score=min_score,
+        pools=pools)
 
 
 def build_plan(mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
@@ -117,7 +121,10 @@ def build_plan(mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
         verify_act = f"daily_left={daily} < {min_loop} → 不追验（目标剩余 ≤{target_rem}）"
 
     if pools is None:
+        # 旧调用口只给 total，无法拆分特效/非特效；保留 terminal_regular_total 并沿用
+        # 既有兼容口径（全部计入非特效），新调用请传 eligible_inventory。
         pools = inventory or {
+            "terminal_regular_total": max(0, int(inv_t)),
             "terminal_non_anim": max(0, int(inv_t)),
             "terminal_anim": 0,
             "terminal_catch_all": max(0, int(ca_term)),
@@ -140,7 +147,8 @@ def build_plan(mode_name, mode_cfg, raw, verify_n, inv_t, inv_c, ca_term,
         try:
             import verify_api as _va_g
             _gh = "｜" + _va_g.format_gap_hint(gap_plan)
-        except Exception:
+        except Exception as e:
+            print(f"  ⚠ 缺口建议格式化失败：{type(e).__name__}: {e}", file=sys.stderr)
             _gh = ""
     return [
         f"模式={mode_name}｜理论日容={key_count}×{DAILY_PER_KEY}={theoretical}",
@@ -162,9 +170,9 @@ def main():
     name, cfg = load_mode(active=a.active_mode)
     con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     try:
-        raw, verify_n, inv_t, inv_c, ca_term = pool_counts(con)
         inv = inventory_pools(con)
-        fc = delivery_forecast(con, mode_cfg=cfg)
+        raw, verify_n, inv_t, inv_c, ca_term = pool_counts(con, inv=inv)
+        fc = delivery_forecast(con, mode_cfg=cfg, pools=inv)
     finally:
         con.close()
     daily, instant, ok, key_count = get_quota()
@@ -175,11 +183,11 @@ def main():
         try:
             gap_plan = _va.gap_verify_plan(
                 con_g, mode_name=name, mode_cfg=cfg, inventory=inv,
-                sim=fc.get("simulated"), daily=daily, instant=instant,
-                ok=ok, key_count=key_count)
+                sim=fc.get("simulated"), daily=daily, instant=instant, ok=ok)
         finally:
             con_g.close()
-    except Exception:
+    except Exception as e:
+        print(f"  ⚠ 缺口建议计算失败：{type(e).__name__}: {e}", file=sys.stderr)
         gap_plan = None
     sim_out = dict(fc.get("simulated") or {})
     sim_out["is_estimate"] = fc.get("is_estimate")

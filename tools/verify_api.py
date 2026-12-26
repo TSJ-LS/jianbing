@@ -961,13 +961,19 @@ def report(con):
 
 
 def _gap_mode_cfg(mode_name=None):
-    """只读加载 mode.json 的某档配置（不写文件）。"""
+    """只读加载 mode.json 的某档配置（不写文件）。读取失败不静默用默认配额。"""
     try:
         d = json.loads((Path(__file__).resolve().parent / "mode.json").read_text(encoding="utf-8"))
-        name = mode_name or d.get("active_mode") or "fill"
-        return name, (d.get("modes") or {}).get(name) or {}
-    except Exception:
+    except Exception as e:
+        print(f"⚠ mode.json 读取失败（{type(e).__name__}: {e}），缺口估算将使用内置默认配额",
+              file=sys.stderr)
         return (mode_name or "fill"), {}
+    name = mode_name or d.get("active_mode") or "fill"
+    modes = d.get("modes") or {}
+    if name not in modes:
+        print(f"⚠ mode.json 没有档位 {name!r}，缺口估算将使用内置默认配额", file=sys.stderr)
+        return name, {}
+    return name, (modes.get(name) or {})
 
 
 def _gap_preferred_email(r):
@@ -1020,17 +1026,21 @@ def recent_no_gain_rounds(con):
                       AND status NOT IN ('rejected','parked_qdd')
                       AND COALESCE(sent_on,'')='' AND COALESCE(delivered_on,'')=''
                 """, (d,)).fetchone()[0]
-            except Exception:
+            except Exception as e:
+                print(f"⚠ recent_no_gain 查询失败（{type(e).__name__}: {e}），按 0 处理",
+                      file=sys.stderr)
                 n = 0
             if n == 0:
                 no_gain += 1
         return 2 if no_gain >= 2 else (1 if no_gain == 1 else 0)
-    except Exception:
+    except Exception as e:
+        print(f"⚠ recent_no_gain 读取失败（{type(e).__name__}: {e}），按无历史处理",
+              file=sys.stderr)
         return 0
 
 
 def gap_verify_plan(con, mode_name=None, mode_cfg=None, inventory=None, sim=None,
-                    daily=0, instant=0, ok=True, key_count=1, reserve_daily=0,
+                    daily=0, instant=0, ok=True, reserve_daily=0,
                     max_domains=5, today=None, prior_no_gain=None):
     """P2 主轨缺口验证建议（默认 observe 只读，不调用 verify / 不写库 / 不猜邮）。
 
@@ -1039,6 +1049,9 @@ def gap_verify_plan(con, mode_name=None, mode_cfg=None, inventory=None, sim=None
     """
     if con.row_factory is None:
         con.row_factory = sqlite3.Row
+    md = 5 if max_domains is None else int(max_domains)
+    if md < 0:
+        raise ValueError("max_domains 不能为负数")
     if mode_cfg is None:
         mode_name, mode_cfg = _gap_mode_cfg(mode_name)
     mode_name = mode_name or "fill"
@@ -1066,7 +1079,7 @@ def gap_verify_plan(con, mode_name=None, mode_cfg=None, inventory=None, sim=None
     base = {
         "policy": "observe", "observe": True, "auto_verify": False,
         "mode": mode_name, "gap": gap, "candidates": [],
-        "max_domains": int(max_domains or 5), "request_cap": 0,
+        "max_domains": md, "request_cap": 0,
         "daily": int(daily or 0), "reserve_daily": int(reserve_daily or 0),
         "observe_only": True, "allow_instant": False, "allow_guess": False,
         "stop_reason": "", "stop_detail": "",
@@ -1128,6 +1141,8 @@ def gap_verify_plan(con, mode_name=None, mode_cfg=None, inventory=None, sim=None
                                  -(r["servo_hits"] or 0), r["id"]))
     seen_domains, picked = set(), []
     for r in filtered:
+        if len(picked) >= md:
+            break
         dom = _root_domain(r["root_domain"] or r["domain"] or "")
         if not dom or dom in seen_domains:
             continue
@@ -1146,8 +1161,6 @@ def gap_verify_plan(con, mode_name=None, mode_cfg=None, inventory=None, sim=None
             "priority_email": email,
             "reason": "补常规非特效终端缺口（5 批缺 %d 家）" % non_anim_gap,
         })
-        if len(picked) >= max(0, int(max_domains or 5)):
-            break
     base["candidates"] = picked
     base["gap"]["qualified_candidates_total"] = len(picked)
     if not picked:
@@ -1171,7 +1184,7 @@ def gap_verify_plan(con, mode_name=None, mode_cfg=None, inventory=None, sim=None
         base.update(stop_reason="budget_unavailable",
                     stop_detail="可用日额扣除保留量后为 0，不发送验证请求")
         return base
-    cap = min(int(max_domains or 5), remaining, len(picked))
+    cap = min(md, remaining, len(picked))
     base["candidates"] = picked[:cap]
     base["request_cap"] = cap
     base.update(stop_reason="observe_only",
@@ -1224,6 +1237,8 @@ def main():
         ap.error("--daily-only 与 --allow-instant 互斥，不能同时使用")
     if a.reserve_daily < 0:
         ap.error("--reserve-daily 不能为负数")
+    if a.max_domains < 0:
+        ap.error("--max-domains 不能为负数")
 
     global DB
     if a.db is not None:
@@ -1240,8 +1255,7 @@ def main():
             daily_g, instant_g, ok_g = quota()
             g = gap_verify_plan(
                 con_g, daily=daily_g, instant=instant_g, ok=ok_g,
-                key_count=len(KEYS), reserve_daily=a.reserve_daily,
-                max_domains=a.max_domains)
+                reserve_daily=a.reserve_daily, max_domains=a.max_domains)
             print("【验证缺口建议 · observe 只读模式】")
             print(format_gap_hint(g))
             for c in g.get("candidates") or []:
