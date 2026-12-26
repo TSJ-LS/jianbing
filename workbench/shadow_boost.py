@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -29,6 +30,7 @@ from workbench import shadow_websearch as sww
 SHANGHAI = timezone(timedelta(hours=8))
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
+logger = logging.getLogger(__name__)
 
 PROFILE_LIMITS = {
     "trial": {"batches": 1, "max_queries": 4, "minutes": 60},
@@ -229,15 +231,27 @@ def active_run(con):
 
 
 def batch_locked(con, batch_id):
-    """批次已被加速控制表保留（任何活动/历史控制记录都占用该批次执行归属）。"""
+    """批次已被加速控制表保留（任何活动/历史控制记录都占用该批次执行归属）。
+
+    仅旧库缺表（no such table）时兼容放行；其余 sqlite3.Error / 非预期异常记录告警
+    并按已保留处理（fail-closed），避免保留批次保护静默失效。
+    """
     try:
         if "shadow_batch_control" not in _table_names(con):
             return False
         row = con.execute("SELECT run_id, state FROM shadow_batch_control WHERE batch_id=?",
                           (int(batch_id),)).fetchone()
         return row is not None
-    except (sqlite3.Error, TypeError, ValueError):
-        return False
+    except sqlite3.Error as exc:
+        if "no such table" in str(exc).lower():
+            logger.warning("加速保留校验跳过（旧库缺表）：%s", exc)
+            return False
+        logger.warning("加速保留状态读取失败，按已保留处理（fail-closed）：%s", exc)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("加速保留状态校验异常，按已保留处理（fail-closed）：%s: %s",
+                       type(exc).__name__, exc)
+        return True
 
 
 def main_protection_window(now=None):
@@ -1164,7 +1178,7 @@ def progress_for_run(con, run_id):
     }
 
 
-def _allowed_actions(r, control=None):
+def _allowed_actions(r, control=None, now=None):
     state = str((r or {}).get("state") or "")
     acts = []
     if state in ("queued", "running", "waiting"):
@@ -1174,7 +1188,7 @@ def _allowed_actions(r, control=None):
     elif state == "interrupted":
         acts.append("stop")
         dl = _parse_dt((r or {}).get("deadline_at"))
-        if dl and _now_dt() < dl:
+        if dl and _now_dt(now) < dl:
             acts.append("resume")
     return acts
 
@@ -1211,7 +1225,7 @@ def _run_summary(con, row, now=None):
         "control": {"batch_id": int(ctl["batch_id"]), "step": ctl.get("step"),
                     "state": ctl.get("state"), "version": int(ctl.get("version") or 1)}
         if ctl else None,
-        "allowed_actions": _allowed_actions(r, ctl),
+        "allowed_actions": _allowed_actions(r, ctl, now=dt),
         "evidence": None,
     }
 
@@ -1944,6 +1958,7 @@ def _record_hits(con, run_id, batch_id, ctl, manifest_queries, pre_max, main_kno
     sampled_domains = []
     seen_primary = set()
     discovered = []
+    discovered_domains = set()
     per_q_limit = int(PER_BATCH_LIMITS["first_round_per_query"])
     global_sample_cap = int(PER_BATCH_LIMITS["first_round_max_domains"])
     max_domains = int(PER_BATCH_LIMITS["max_domains"])
@@ -1951,13 +1966,14 @@ def _record_hits(con, run_id, batch_id, ctl, manifest_queries, pre_max, main_kno
         qid = int(q["id"])
         q_count = 0
         for cid, rd in by_q.get(qid, []):
-            if len(discovered) >= max_domains:
+            if len(discovered_domains) >= max_domains:
                 break
-            if any(x[1] == rd for x in discovered):
+            if rd in discovered_domains:
                 attribution = "auxiliary"
             else:
                 attribution = "primary"
                 seen_primary.add(rd)
+                discovered_domains.add(rd)
             is_sampled = (q_count < per_q_limit and len(sampled_ids) < global_sample_cap
                           and rd not in sampled_domains)
             sample_rank = 0
@@ -1984,7 +2000,7 @@ def _record_hits(con, run_id, batch_id, ctl, manifest_queries, pre_max, main_kno
                      "main_duplicate" if rd in main_known else "", _iso(_now_dt(now))))
             except sqlite3.Error:
                 pass
-        if len(discovered) >= max_domains:
+        if len(discovered_domains) >= max_domains:
             # 余下词标 done(0) 以防重复采集；超上限只保留已登记证据
             pass
     con.commit()
@@ -2007,10 +2023,46 @@ def _record_hits(con, run_id, batch_id, ctl, manifest_queries, pre_max, main_kno
             "filtered": filtered_counts}
 
 
+def _pending_harvest_queries(con, manifest_queries):
+    """结合 query_queue 实时 status 判断仍需采集的词（旧库缺表时回退 manifest 快照）。"""
+    qrows = [q for q in (manifest_queries or []) if isinstance(q, dict) and q.get("id") is not None]
+    if not qrows:
+        return []
+    qids = []
+    for q in qrows:
+        try:
+            qids.append(int(q["id"]))
+        except (TypeError, ValueError):
+            pass
+    live = {}
+    if qids:
+        try:
+            ph = ",".join("?" * len(qids))
+            for r in con.execute(
+                    "SELECT id, COALESCE(status,'') FROM query_queue WHERE id IN (%s)" % ph,
+                    tuple(qids)).fetchall():
+                try:
+                    live[int(r[0])] = str(r[1] or "").strip().lower()
+                except (TypeError, ValueError):
+                    pass
+        except sqlite3.Error as exc:
+            logger.warning("harvest 恢复读取 query_queue 实时状态失败，回退 manifest 快照：%s", exc)
+    out = []
+    for q in qrows:
+        try:
+            qid = int(q["id"])
+        except (TypeError, ValueError):
+            continue
+        status = live.get(qid, str(q.get("status") or "").strip().lower())
+        if status == "pending":
+            out.append(q)
+    return out
+
+
 def _do_harvest(con, run, ctl, manifest_queries, cursor, now, runner=None,
                 db_path=None, main_db_path=None, activity_path=None):
     date_str = _now_dt(now).date().isoformat()
-    pending = [q for q in manifest_queries if str(q.get("status") or "") == "pending"]
+    pending = _pending_harvest_queries(con, manifest_queries)
     if not pending:
         return {"ok": True, "skipped": True, "reason": "no_pending_queries",
                 "cursor": cursor, "summary": {"step": "harvest", "skipped": "no_pending_queries"}}

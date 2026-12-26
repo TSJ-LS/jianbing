@@ -11990,6 +11990,155 @@ def test_v43_backfill_pending_visibility():
                                       str(err) if err else None))
 
 
+def test_v43_review_13_fixes():
+    print("\n[M34] V4.3 审查 13 条收口（P1-1..P1-4 / P2-1 / P2-5 / P2-6 / P2-7）回归")
+    from workbench import shadow_cards as sc
+    from workbench import shadow_db as sdb
+    from workbench import shadow_boost as sbb
+    from workbench import shadow_trees as st
+
+    with tempfile.TemporaryDirectory(prefix="wb_rv13_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            sp = Path(tmp) / "shadow_leads.db"
+            sdb.init_shadow_db(db_path=sp, main_db_path=dst, sources_path=tools / "sources.json")
+            con = sqlite3.connect(str(sp)); con.row_factory = sqlite3.Row
+            try:
+                def ins(dom, **kw):
+                    vals = {"source": "websearch", "handle": "h-" + dom,
+                            "name": kw.get("name", "Co " + dom), "company": "Co " + dom,
+                            "domain": dom, "root_domain": dom, "location": "美国",
+                            "status": kw.get("status", "new"), "fetched": kw.get("fetched", 1),
+                            "score": kw.get("score", 1), "website": "https://" + dom,
+                            "bucket": kw.get("bucket", "terminal"),
+                            "tree_node_id": "industry/animatronics",
+                            "title": kw.get("title", ""), "f_what": kw.get("f_what", ""),
+                            "f_hook": kw.get("f_hook", ""), "f_pain": kw.get("f_pain", ""),
+                            "emails": kw.get("emails", ""), "verified_email": kw.get("verified_email", ""),
+                            "contact_url": kw.get("contact_url", ""), "note": kw.get("note", ""),
+                            "found_on": "2026-12-26", "enriched_on": "2026-12-26"}
+                    cols = ",".join(vals)
+                    return int(con.execute(
+                        "INSERT INTO candidates(%s) VALUES (%s)" % (cols, ",".join("?" for _ in vals)),
+                        tuple(vals.values())).lastrowid)
+
+                # P1-1: noise 行在 N 与 S 两侧同口径排除
+                c_norm = ins("rv-normal.example", f_what="animatronic maker")
+                c_noise = ins("robotspoint.com", name="Robot Point", title="Robot Point",
+                              f_what="portal news")
+                m = st._candidate_metrics(con, [c_norm, c_noise])
+                noise_row = dict(con.execute("SELECT * FROM candidates WHERE id=?", (c_noise,)).fetchone())
+                check("P1-1 noise 行在 N/S 两侧同口径排除（_row_screened 尊重 noise 参数）",
+                      m.get("new_domains") == 1 and m.get("screened_domains") == 1
+                      and st._row_screened(noise_row, "portal_or_news:portal") is False
+                      and st._row_screened(noise_row, "") is True,
+                      "N=%s S=%s noise=%s" % (m.get("new_domains"), m.get("screened_domains"),
+                                              noise_row.get("id")))
+
+                # P1-2: max_domains 按唯一主域计数，重复辅助命中不挤占 24 预算
+                cids = [ins("rvhit%02d.example" % i, f_what="animatronic maker") for i in range(20)]
+                for qid, links, tnid in ((9001, cids[:15], "industry/animatronics"),
+                                         (9002, cids, "industry/animatronics/q2")):
+                    for cid in links:
+                        con.execute(
+                            "INSERT INTO candidate_nodes(candidate_id,tree_node_id,query_id) VALUES (?,?,?)",
+                            (cid, tnid, qid))
+                con.commit()
+                rec = sbb._record_hits(
+                    con, 901, 901, {},
+                    [{"id": 9001, "status": "pending"}, {"id": 9002, "status": "pending"}],
+                    0, set(), datetime(2026, 12, 26, 16, 0, 0))
+                check("P1-2 max_domains 按唯一主域集合计数（重复 auxiliary 不挤占 24 预算）",
+                      rec.get("discovered_count") == 20 and rec.get("new_hits") == 35,
+                      "discovered=%s new_hits=%s" % (rec.get("discovered_count"), rec.get("new_hits")))
+
+                # P1-3: contact_kind=form 分页取足，不被 SQL LIMIT 前排窗口截断
+                for i in range(95):
+                    dom = "rvemail%03d.example" % i
+                    ins(dom, f_what="animatronic maker", emails="sales@" + dom, score=100 + i)
+                ins("rv-form-only.example", f_what="animatronic maker", emails="",
+                    contact_url="https://rv-form-only.example/contact", score=1)
+                con.commit()
+                form_cards = sc.list_shadow_cards(con, main_db_path=dst, limit=10, contact_kind="form")
+                check("P1-3 contact_kind=form 小类在 limit=10 下仍返回全部匹配卡片",
+                      len(form_cards) == 1
+                      and form_cards[0].get("domain") == "rv-form-only.example"
+                      and form_cards[0].get("contact_kind") == "form",
+                      "n=%s domains=%s" % (len(form_cards),
+                                           [x.get("domain") for x in form_cards[:3]]))
+
+                # P2-1: harvest 恢复按 query_queue 实时状态判断待执行词
+                c_q = sqlite3.connect(":memory:")
+                c_q.execute("CREATE TABLE query_queue (id INTEGER PRIMARY KEY, status TEXT)")
+                c_q.executemany("INSERT INTO query_queue(id,status) VALUES (?,?)",
+                                [(1, "done"), (2, "pending")])
+                c_q.commit()
+                hp = sbb._pending_harvest_queries(
+                    c_q, [{"id": 1, "status": "pending"}, {"id": 2, "status": "pending"},
+                          {"id": 3, "status": "pending"}])
+                hr = sbb._do_harvest(c_q, {"id": 1}, {"batch_id": 1},
+                                     [{"id": 1, "status": "pending"}], {},
+                                     datetime(2026, 12, 26, 16, 0, 0))
+                check("P2-1 harvest 恢复读取实时 query_queue.status；全部 done 时直接跳过不误耗预算",
+                      [int(q["id"]) for q in hp] == [2, 3]
+                      and hr.get("skipped") is True and hr.get("reason") == "no_pending_queries",
+                      "pending=%s do_harvest=%s" % ([q["id"] for q in hp], hr))
+                c_q.close()
+
+                # P2-5: _guard_boost_reserved / batch_locked fail-closed，仅缺表放行
+                seen_guard = []
+                with patch.object(sbb, "batch_locked", return_value=True):
+                    try:
+                        st._guard_boost_reserved(object(), 1)
+                    except st.ShadowTreeError as e:
+                        seen_guard.append((e.status_code, e.reason))
+                with patch.object(sbb, "batch_locked", side_effect=RuntimeError("boom")):
+                    try:
+                        st._guard_boost_reserved(object(), 1)
+                    except st.ShadowTreeError as e:
+                        seen_guard.append((e.status_code, e.reason))
+                with patch.object(sbb, "batch_locked",
+                                  side_effect=sqlite3.OperationalError("no such table: shadow_batch_control")):
+                    st._guard_boost_reserved(object(), 1)
+                with patch.object(sbb, "_table_names",
+                                  side_effect=sqlite3.OperationalError("database is locked")):
+                    locked_err = sbb.batch_locked(object(), 1)
+                with patch.object(sbb, "_table_names",
+                                  side_effect=sqlite3.OperationalError("no such table: shadow_batch_control")):
+                    locked_missing = sbb.batch_locked(object(), 1)
+                check("P2-5 保留校验 fail-closed（仅旧库缺表放行，batch_locked 读取失败按已保留）",
+                      seen_guard == [(409, "batch_reserved"), (503, "boost_guard_unavailable")]
+                      and locked_err is True and locked_missing is False,
+                      "guard=%s locked_err=%s locked_missing=%s" % (
+                          seen_guard, locked_err, locked_missing))
+
+                # P2-6: evaluated + pending/running query -> running
+                ph_run = st._batch_eval_phase("evaluated", [{"status": "pending"}])
+                ph_done = st._batch_eval_phase("evaluated", [{"status": "done"}])
+                v_run = st.evaluate_exploration_verdict(
+                    {"Q": 1, "N": 1, "S": 1, "R": 0, "E": 0, "F": 0, "U": 0},
+                    phase="running").get("verdict")
+                check("P2-6 evaluated 且仍有 pending/running 词返回 running（与判定器对齐）",
+                      ph_run == "running" and ph_done == "complete" and v_run == "running",
+                      "run=%s done=%s verdict=%s" % (ph_run, ph_done, v_run))
+
+                # P2-7: _batch_dedupe_info 支持 main_dups_cache 复用
+                dd = st._batch_dedupe_info(con, 999, [c_norm], main_dups_cache={"rv-normal.example"})
+                check("P2-7 _batch_dedupe_info 支持 main_dups_cache 复用单次主库读取",
+                      dd.get("main_duplicate_domains") == ["rv-normal.example"]
+                      and dd.get("degraded") is False,
+                      "dups=%s degraded=%s" % (dd.get("main_duplicate_domains"), dd.get("degraded")))
+            finally:
+                con.close()
+
+    html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+    check("P1-4 前端 previewSeq 请求序号保护（成功/失败两支均丢弃过期响应）",
+          "previewSeq: 0" in html and "const seq = ++state.boost.previewSeq;" in html
+          and html.count("if (seq !== state.boost.previewSeq) return;") >= 2
+          and "state.boost.previewSeq = Number(state.boost.previewSeq || 0) + 1;" in html)
+    check("P2-9 前端清理未使用 cls 状态变量",
+          "const cls = x.state === 'failed'" not in html)
+
+
 def main():
     print("=== 工作台 M0 + M1 回归测试（临时库） ===")
     for fn in (test_file_lock, test_wal_concurrency, test_backup_db, test_feedback_migration,
@@ -12036,7 +12185,7 @@ def main():
                test_shadow_autopilot_chain_and_prune,
                test_shadow_review_fixes_m29,
                test_overview_lazy_fold_report_quota,
-               test_v43_s1_acceptance, test_v43_2a_h1_task_center, test_v43_2b_boost, test_v43_s4_trial_fixes, test_v43_backfill_pending_visibility, test_static_page_and_api_alignment, test_launcher_m4):
+               test_v43_s1_acceptance, test_v43_2a_h1_task_center, test_v43_2b_boost, test_v43_s4_trial_fixes, test_v43_backfill_pending_visibility, test_v43_review_13_fixes, test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

@@ -2418,7 +2418,7 @@ body.compact .leads .item,body.compact #work .item { min-height:42px; padding-bl
               graphView: { k: 1, tx: 0, ty: 0 }, drag: null, dragMoved: false,
               nodePositions: {}, layout: null, autopilot: null, maxDepth: 4, showNodeIndex: false },
     tasks: { data: null, loading: false, seq: 0, expanded: {}, runs: {}, loadingRuns: {} },
-    boost: { data: null, selectedBatchId: null, preview: null, requestId: '', stopReqId: '',
+    boost: { data: null, selectedBatchId: null, preview: null, previewSeq: 0, requestId: '', stopReqId: '',
              pollTimer: null, submitting: false, batches: [] }
   };
 
@@ -6813,7 +6813,6 @@ body.compact .leads .item,body.compact #work .item { min-height:42px; padding-bl
         '<div class="boost-history-list">' + hist.map(x => {
           const pp = x.progress || {};
           const zh = BOOST_STATE_ZH[x.state] || x.state || '未知';
-          const cls = x.state === 'failed' ? 'err' : (x.state === 'completed' ? 'ok' : (['cancelled', 'partial'].includes(String(x.state)) ? 'warn' : 'info'));
           return '<button class="boost-history-row" type="button" data-boost-evidence="' + esc(x.run_id) + '" title="点击查看证据">' +
             '<div class="bh-main">会话 #' + esc(x.run_id) + ' · 批次 #' + esc((x.batch_ids || [])[0] || '—') + ' · ' + esc(zh) +
               ' <span class="muted">' + esc(taskFmtTime(x.finished_at)) + '</span></div>' +
@@ -6955,6 +6954,7 @@ body.compact .leads .item,body.compact #work .item { min-height:42px; padding-bl
 
   function boostResetDrawer(msg) {
     state.boost.selectedBatchId = null; state.boost.preview = null;
+    state.boost.previewSeq = Number(state.boost.previewSeq || 0) + 1;
     state.boost.requestId = boostNewRequestId(); state.boost.submitting = false;
     ['boost-step-2', 'boost-step-3'].forEach(id => { const el = $('#' + id); if (el) el.classList.add('hidden'); });
     const pv = $('#boost-preview'); if (pv) pv.innerHTML = '';
@@ -7004,10 +7004,12 @@ body.compact .leads .item,body.compact #work .item { min-height:42px; padding-bl
     const msg = $('#boost-drawer-msg');
     const btnConf = $('#boost-btn-confirm');
     if (!id) return;
+    const seq = ++state.boost.previewSeq;
     if (msg) msg.innerHTML = '<span class="muted">只读预检中…</span>';
     if (btnConf) btnConf.disabled = true;
     try {
       const pv = await api('/api/shadow/boost/preview', { method: 'POST', body: { profile: 'trial', batch_ids: [id] } });
+      if (seq !== state.boost.previewSeq) return;
       state.boost.preview = pv;
       const s2 = $('#boost-step-2'); if (s2) s2.classList.remove('hidden');
       const s3 = $('#boost-step-3'); if (s3) s3.classList.remove('hidden');
@@ -7020,6 +7022,7 @@ body.compact .leads .item,body.compact #work .item { min-height:42px; padding-bl
       const note = $('#boost-confirm-note');
       if (note) note.textContent = pv.eligible ? ('request_id=' + state.boost.requestId + '（同键同参幂等；失败不换键自动重试）') : '预检未通过，确认按钮保持禁用';
     } catch (e) {
+      if (seq !== state.boost.previewSeq) return;
       state.boost.preview = null;
       if (btnConf) btnConf.disabled = true;
       if (msg) msg.innerHTML = '<span class="badge err">' + esc(e.message || '预检失败') + '</span>';

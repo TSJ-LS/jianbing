@@ -271,28 +271,51 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
         where.append("EXISTS (SELECT 1 FROM shadow_promotions sp WHERE sp.shadow_candidate_id=candidates.id)")
     elif promoted == "unpromoted" and has_promos:
         where.append("NOT EXISTS (SELECT 1 FROM shadow_promotions sp WHERE sp.shadow_candidate_id=candidates.id)")
-    order = (" ORDER BY COALESCE(score,0) DESC, id DESC LIMIT ?")
-    # 多取一些再在 Python 层过滤影子噪音与 contact_kind，避免同行/门户占满 limit
-    fetch_lim = min(max(lim * 4, lim + 80), 1500)
-    rows = [dict(r) for r in shadow_con.execute(
-        "SELECT * FROM candidates WHERE " + " AND ".join(where) + order,
-        tuple(args) + (fetch_lim,)).fetchall()]
-    rows = [r for r in rows if not shadow_trees._shadow_noise_reason(r)]
-    if ckind_filter != "any":
-        def _filter_ck(r):
-            em = _parse_public_emails(r.get("emails"))
-            ve = str(r.get("verified_email") or "").strip().lower()
-            if ve and ve not in em:
-                em.insert(0, ve)
-            has_em = bool(em)
-            has_fm = shadow_trees._row_has_form(r)
-            ck = "email" if has_em else ("form" if has_fm else "none")
-            if ckind_filter == "email":
-                return has_em
-            if ckind_filter == "form":
-                return has_fm and not has_em
-            return ck == "none"
-        rows = [r for r in rows if _filter_ck(r)]
+    def _match_ck(r):
+        em = _parse_public_emails(r.get("emails"))
+        ve = str(r.get("verified_email") or "").strip().lower()
+        if ve and ve not in em:
+            em.insert(0, ve)
+        has_em = bool(em)
+        has_fm = shadow_trees._row_has_form(r)
+        ck = "email" if has_em else ("form" if has_fm else "none")
+        if ckind_filter == "email":
+            return has_em
+        if ckind_filter == "form":
+            return has_fm and not has_em
+        return ck == "none"
+
+    select_sql = "SELECT * FROM candidates WHERE " + " AND ".join(where)
+    if ckind_filter == "any":
+        # 既有口径：先取 score 前排窗口，再按 contact_kind 分组排序
+        fetch_lim = min(max(lim * 4, lim + 80), 1500)
+        rows = [dict(r) for r in shadow_con.execute(
+            select_sql + " ORDER BY COALESCE(score,0) DESC, id DESC LIMIT ?",
+            tuple(args) + (fetch_lim,)).fetchall()]
+        rows = [r for r in rows if not shadow_trees._shadow_noise_reason(r)]
+    else:
+        # contact_kind 过滤需覆盖 SQL LIMIT 之外的数据：分页扫描直至凑足 lim 个匹配项，
+        # 避免 form/none 等小类被前排分数窗口截断（原实现在 LIMIT 后再 Python 过滤）。
+        fetch_size = min(max(lim * 4, lim + 80), 1500)
+        rows, offset = [], 0
+        while len(rows) < lim:
+            batch = [dict(r) for r in shadow_con.execute(
+                select_sql + " ORDER BY COALESCE(score,0) DESC, id DESC LIMIT ? OFFSET ?",
+                tuple(args) + (fetch_size, offset)).fetchall()]
+            if not batch:
+                break
+            for r in batch:
+                if shadow_trees._shadow_noise_reason(r):
+                    continue
+                if not _match_ck(r):
+                    continue
+                rows.append(r)
+                if len(rows) >= lim:
+                    break
+            if len(batch) < fetch_size:
+                break
+            offset += fetch_size
+        rows = rows[:lim]
     if not rows:
         return []
     ids = [int(r.get("id") or 0) for r in rows]

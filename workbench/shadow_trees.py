@@ -1158,6 +1158,8 @@ def _row_relevant(row, noise=""):
 
 def _row_screened(row, noise=""):
     """仅真正完成 enrich（fetched=1）且 classify 产出桶位/备注/背调的样本计入 screened。"""
+    if noise:
+        return False
     try:
         if int(row.get("fetched") or 0) != 1:
             return False
@@ -1188,6 +1190,7 @@ def _candidate_metrics(con, cand_ids, exclude_domains=None):
     rows = _dict_rows(con, "SELECT * FROM candidates WHERE id IN (%s)" % ph, tuple(ids))
     if excluded:
         rows = [r for r in rows if _domain_of(r) not in excluded]
+    noise_by_id = {r.get("id"): _shadow_noise_reason(r) for r in rows}
     domains, live_rows = set(), []
     domain_rows = {}
     for r in rows:
@@ -1198,8 +1201,11 @@ def _candidate_metrics(con, cand_ids, exclude_domains=None):
         st = str(r.get("status") or "")
         if (st not in ("rejected", "parked_qdd")
                 and str(r.get("bucket") or "").lower() == "terminal"
-                and not _shadow_noise_reason(r)):
+                and not noise_by_id.get(r.get("id"))):
             live_rows.append(r)
+    noise_domains = {d for d, drows in domain_rows.items()
+                     if drows and all(noise_by_id.get(r.get("id")) for r in drows)}
+    domains -= noise_domains
     live_domains = {_domain_of(r) for r in live_rows if _domain_of(r)}
     with_email = sum(1 for r in live_rows
                      if (r.get("verified_email") or "").strip() or (r.get("emails") or "").strip())
@@ -1226,7 +1232,9 @@ def _candidate_metrics(con, cand_ids, exclude_domains=None):
     form_term, form_chan = set(), set()
     refs = []
     for d, drows in domain_rows.items():
-        noises = {r.get("id"): _shadow_noise_reason(r) for r in drows}
+        if d in noise_domains:
+            continue
+        noises = {r.get("id"): noise_by_id.get(r.get("id"), "") for r in drows}
         if any(_row_screened(r, noises.get(r.get("id"), "")) for r in drows):
             screened.add(d)
         ref = None
@@ -1279,12 +1287,16 @@ def _candidate_metrics(con, cand_ids, exclude_domains=None):
             "evidence_refs": refs[:50]}
 
 
-def _batch_dedupe_info(con, batch_id, cids, main_db_path=None):
-    """A09：主库已存在域 / 跨批历史重复域排重，返回可查原因；新域才计入 N。"""
+def _batch_dedupe_info(con, batch_id, cids, main_db_path=None, main_dups_cache=None):
+    """A09：主库已存在域 / 跨批历史重复域排重，返回可查原因；新域才计入 N。
+
+    main_dups_cache 为可选的已知主库域名集合，批量评估时复用单次主库读取，避免 N+1 全表扫。
+    """
     ids = sorted({int(x) for x in (cids or []) if x is not None})
     info = {"raw_domains": 0, "new_domains": 0, "main_duplicate_domains": [],
             "historical_repeat_domains": [], "excluded_domains": [],
-            "overlap_batches": {}, "reasons": {}, "delta_after_exclusion": 0}
+            "overlap_batches": {}, "reasons": {}, "delta_after_exclusion": 0,
+            "main_dedupe_error": "", "degraded": False}
     if not ids:
         return info
     tabs = _tables(con)
@@ -1300,12 +1312,19 @@ def _batch_dedupe_info(con, batch_id, cids, main_db_path=None):
             dom_by_cid[int(r["id"])] = d
             domains.add(d)
     main_dups = set()
+    main_dedupe_error = ""
     try:
-        main_domains = sdb.read_known_root_domains(main_db_path or sdb.MAIN_DB)
-        main_canon = {_canonical_domain(x) for x in main_domains}
+        if main_dups_cache is None:
+            main_domains = sdb.read_known_root_domains(main_db_path or sdb.MAIN_DB)
+            main_canon = {_canonical_domain(x) for x in main_domains if _canonical_domain(x)}
+        else:
+            main_canon = {_canonical_domain(x) for x in main_dups_cache if _canonical_domain(x)}
         main_dups = {d for d in domains if d in main_canon}
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("影子排重读取主库已知域名失败，主库排重降级跳过：%s: %s",
+                       type(exc).__name__, exc)
         main_dups = set()
+        main_dedupe_error = "%s: %s" % (type(exc).__name__, exc)
     hist = set()
     overlap_batches = {}
     if "candidate_nodes" in tabs and "query_queue" in tabs:
@@ -1345,6 +1364,8 @@ def _batch_dedupe_info(con, batch_id, cids, main_db_path=None):
         "overlap_batches": {k: sorted(v) for k, v in sorted(overlap_batches.items())},
         "reasons": reasons,
         "delta_after_exclusion": len(domains) - len(new_domains),
+        "main_dedupe_error": main_dedupe_error,
+        "degraded": bool(main_dedupe_error),
     })
     return info
 
@@ -1390,7 +1411,7 @@ def _batch_eval_phase(batch_status, batch_queries):
         if any(x in ("failed", "error", "provider_error") for x in qs):
             return "provider_error"
         if any(x in ("pending", "running") for x in qs):
-            return "incomplete"
+            return "running"
         return "incomplete"
     return "incomplete"
 
@@ -1415,7 +1436,7 @@ def _diag_objs_safe(codes):
 
 
 def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", activity_path=None,
-                   main_db_path=None):
+                   main_db_path=None, main_dups_cache=None):
     b = lw._get_batch(con, batch_id)
     qrows = b.get("queries") or []
     qids = [q["id"] for q in qrows]
@@ -1431,7 +1452,8 @@ def evaluate_batch(con, batch_id, write_event=False, actor="system", note="", ac
     for s in cand_by_query.values():
         all_cids |= s
     # A09：主库已存在域/跨批历史重复域单列，不计入本轮新发现 N（也不刷绿）
-    dedupe = _batch_dedupe_info(con, batch_id, all_cids, main_db_path=main_db_path)
+    dedupe = _batch_dedupe_info(con, batch_id, all_cids, main_db_path=main_db_path,
+                                main_dups_cache=main_dups_cache)
     excluded_domains = set(dedupe.get("excluded_domains") or [])
     bucket = normalize_bucket(b.get("bucket_hint") or "terminal")
     phase = _batch_eval_phase(b.get("status"), qrows)
@@ -1679,18 +1701,43 @@ def shadow_save_proposed_batch(con, ctx, generated, actor="system", activity_pat
             "tree_nodes_created": created_nodes}
 
 
+def _read_main_dups_cache(main_db_path=None):
+    """批量评估复用：读取一次主库已知域名集合；失败返回 None 并告警（逐批评估会标 degraded）。"""
+    try:
+        return {_canonical_domain(x) for x in sdb.read_known_root_domains(main_db_path or sdb.MAIN_DB)
+                if _canonical_domain(x)}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取主库已知域名缓存失败，本次批量评估逐批重试：%s: %s",
+                       type(exc).__name__, exc)
+        return None
+
+
+def _boost_guard_missing_table(exc):
+    return "no such table" in str(exc or "").lower()
+
+
 def _guard_boost_reserved(con, batch_id):
-    """加速会话保留的批次禁止旧审批/改词/删词/转正等抢占入口。"""
+    """加速会话保留的批次禁止旧审批/改词/删词/转正等抢占入口。
+
+    仅旧库缺表（no such table）兼容放行；其余校验异常记录告警并 fail-closed。
+    """
     try:
         from workbench import shadow_boost as _sb  # noqa: PLC0415
-        if _sb.batch_locked(con, batch_id):
-            raise ShadowTreeError(
-                "该批次已被加速会话保留（batch_reserved），请通过加速停止/恢复控制",
-                409, "batch_reserved")
+        locked = bool(_sb.batch_locked(con, batch_id))
     except ShadowTreeError:
         raise
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        if _boost_guard_missing_table(exc):
+            logger.warning("加速保留校验跳过（旧库缺表）：%s", exc)
+            return
+        logger.warning("加速保留校验异常，按已保留处理（fail-closed）：%s: %s",
+                       type(exc).__name__, exc)
+        raise ShadowTreeError("无法验证批次是否被加速会话保留，已阻止本次操作：%s" % exc,
+                              503, "boost_guard_unavailable") from exc
+    if locked:
+        raise ShadowTreeError(
+            "该批次已被加速会话保留（batch_reserved），请通过加速停止/恢复控制",
+            409, "batch_reserved")
 
 
 def shadow_approve_batch(con, batch_id, note="", actor="user", activity_path=None, now=None):
@@ -1795,7 +1842,8 @@ def shadow_promote_batch(con, batch_id, note="", actor="user", activity_path=Non
                 raise ShadowTreeError("已止损批次不可转正", 409, "bad_status")
             raise ShadowTreeError("仅 approved / running / evaluated 批次可转正（当前 %s）" % b["status"],
                                   409, "bad_status")
-        ev = evaluate_batch(con, batch_id, write_event=False)
+        main_cache = _read_main_dups_cache()
+        ev = evaluate_batch(con, batch_id, write_event=False, main_dups_cache=main_cache)
         now = _now()
         con.execute("UPDATE living_water_batches SET status='promoted', decision_note=?, updated_at=? WHERE id=?",
                     (str(note or ""), now, int(batch_id)))
@@ -1813,7 +1861,7 @@ def shadow_promote_batch(con, batch_id, note="", actor="user", activity_path=Non
                   "转正 %s（节点 %s）" % (b.get("code") or "", node.get("id")), actor=actor)
     out = lw._get_batch(con, batch_id)
     out["queries"] = _batch_queries(con, batch_id)
-    out["evaluation"] = evaluate_batch(con, batch_id, write_event=False)
+    out["evaluation"] = evaluate_batch(con, batch_id, write_event=False, main_dups_cache=main_cache)
     out["promoted_node"] = node
     out["trunk_promoted"] = bool(trunk_promoted)
     out["trunk"] = trunk
@@ -1823,12 +1871,12 @@ def shadow_promote_batch(con, batch_id, note="", actor="user", activity_path=Non
 def edit_query(con, qid, new_query, note="", actor="user", activity_path=None):
     try:
         row = con.execute("SELECT batch_id FROM query_queue WHERE id=?", (int(qid),)).fetchone()
-        if row is not None and row[0] is not None:
-            _guard_boost_reserved(con, int(row[0]))
-    except ShadowTreeError:
-        raise
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("查询词批次归属读取失败，按保留保护失败处理（fail-closed）：%s", exc)
+        raise ShadowTreeError("无法验证查询词所属批次，已阻止本次修改：%s" % exc,
+                              503, "boost_guard_unavailable") from exc
+    if row is not None and row[0] is not None:
+        _guard_boost_reserved(con, int(row[0]))
     return lw.edit_query(con, qid, new_query, note=note, actor=actor,
                          activity_path=activity_path or SHADOW_ACTIVITY_FILE)
 
@@ -1836,12 +1884,12 @@ def edit_query(con, qid, new_query, note="", actor="user", activity_path=None):
 def delete_query(con, qid, note="", actor="user", activity_path=None):
     try:
         row = con.execute("SELECT batch_id FROM query_queue WHERE id=?", (int(qid),)).fetchone()
-        if row is not None and row[0] is not None:
-            _guard_boost_reserved(con, int(row[0]))
-    except ShadowTreeError:
-        raise
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("查询词批次归属读取失败，按保留保护失败处理（fail-closed）：%s", exc)
+        raise ShadowTreeError("无法验证查询词所属批次，已阻止本次删除：%s" % exc,
+                              503, "boost_guard_unavailable") from exc
+    if row is not None and row[0] is not None:
+        _guard_boost_reserved(con, int(row[0]))
     return lw.delete_query(con, qid, note=note, actor=actor,
                            activity_path=activity_path or SHADOW_ACTIVITY_FILE)
 
@@ -1904,10 +1952,11 @@ def list_batches(con, status=None, tree_node_id=None):
         args += [str(tree_node_id), str(tree_node_id)]
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     rows = _dict_rows(con, "SELECT * FROM living_water_batches" + clause + " ORDER BY id DESC", tuple(args))
+    main_cache = _read_main_dups_cache()
     out = []
     for row in rows:
         b = lw._batch_dict(con, row)
-        b["evaluation"] = evaluate_batch(con, b["id"], write_event=False)
+        b["evaluation"] = evaluate_batch(con, b["id"], write_event=False, main_dups_cache=main_cache)
         b["queries"] = b["evaluation"]["per_query"]
         out.append(b)
     return out

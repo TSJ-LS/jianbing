@@ -415,8 +415,8 @@ def get_boost_settings(con):
         raw_map = {str(r[0]): r[1] for r in rows}
         for key, (kind, default) in BOOST_SETTING_DEFS.items():
             out[key] = _setting_value_from_db(kind, raw_map.get(key), default)
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        logger.warning("读取加速开关失败，返回默认关闭值：%s", exc)
     return out
 
 
@@ -503,8 +503,8 @@ def init_shadow_db(db_path=SHADOW_DB, main_db_path=MAIN_DB, sources_path=SOURCES
         for idx_ddl in SHADOW_BOOST_INDEXES:
             try:
                 con.execute(idx_ddl)
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                logger.warning("加速索引创建失败（%s）：%s", str(idx_ddl)[:120], exc)
         tree_added = _sync_baseline_tree_nodes(con, con_main, sources_path)
         con.commit()
         after = _table_names(con)

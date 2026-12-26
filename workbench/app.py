@@ -771,12 +771,11 @@ def api_overview(refresh: int = 0):
     con = get_conn(DB)
     try:
         mode_name, mode_cfg = _load_mode_pair()
-        pools = plan_tool.pool_counts(con)
         inventory_error = ""
-        inventory = None
         delivery_sim = None
+        inventory = plan_tool.inventory_pools(con)
+        pools = plan_tool.pool_counts(con, inv=inventory)
         try:
-            inventory = plan_tool.inventory_pools(con)
             delivery_sim = daily_card.simulate_delivery_days(
                 inventory, mode_cfg.get("card", {}), 5)
         except Exception as e:  # noqa: BLE001
