@@ -234,9 +234,20 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
     has_promos = "shadow_promotions" in tabs
     if promoted == "promoted" and not has_promos:
         return []
+    has_boost_hits = "shadow_boost_hits" in tabs
+    visible_conds = ["TRIM(COALESCE(f_what,''))<>''"]
+    if has_boost_hits:
+        visible_conds.append(
+            "EXISTS (SELECT 1 FROM shadow_boost_hits sbh WHERE sbh.candidate_id=candidates.id "
+            "AND COALESCE(sbh.sample_rank,0)>0)")
+    visible_conds += [
+        "TRIM(COALESCE(emails,''))<>''",
+        "TRIM(COALESCE(verified_email,''))<>''",
+        "LOWER(COALESCE(bucket,''))='terminal'",
+    ]
     where = ["COALESCE(fetched,0)=1",
              "COALESCE(status,'') NOT IN ('rejected','parked_qdd')",
-             "TRIM(COALESCE(f_what,''))<>''"]
+             "(" + " OR ".join(visible_conds) + ")"]
     args = []
     if verified_only:
         where.append("LOWER(COALESCE(verify_status,'')) IN (%s)" %
@@ -325,6 +336,7 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
         if main_cid is None and main_cand is not None:
             main_cid = main_cand
         missing = _missing_required(row)
+        backfill_pending = any(not _clean(row.get(k)) for k in ("f_what", "f_hook", "f_pain"))
         block_reason = _forbidden_reason(row)
         if not block_reason and missing:
             block_reason = "缺少必填字段：" + ", ".join(missing)
@@ -412,6 +424,7 @@ def list_shadow_cards(shadow_con, main_db_path=MAIN_DB, tree_node_id=None, verif
             "promoted_at": str(promo.get("promoted_at") or "") if promo else "",
             "promotion_note": str(promo.get("note") or "") if promo else "",
             "missing_fields": missing,
+            "backfill_pending": bool(backfill_pending),
             "block_reason": block_reason,
             "promotable": bool(not missing and not block_reason and not already and not promo),
         }

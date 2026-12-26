@@ -6669,6 +6669,7 @@ body.compact .leads .item,body.compact #work .item { min-height:42px; padding-bl
     const title = c.company || c.name || c.root_domain || c.domain || ('#' + c.id);
     const badge = c.promoted ? '<span class="badge ok">promoted（已晋升）</span>' :
       (c.already_in_main ? '<span class="badge muted">already_in_main（已在主库）</span>' : '<span class="badge info">影子模拟卡</span>');
+    const backfillBadge = c.backfill_pending ? '<span class="badge warn">背调待补</span>' : '';
     const warn = c.block_reason ? '<div class="shadow-warn">晋升前检查：' + esc(c.block_reason) + '</div>' : '';
     const btn = disabled
       ? '<button class="btn sm" disabled>' + (c.promoted ? '已晋升' : '已在主库') + '</button>'
@@ -6678,7 +6679,7 @@ body.compact .leads .item,body.compact #work .item { min-height:42px; padding-bl
     const ck = String(c.contact_kind || (c.has_credible_email ? 'email' : (c.has_form ? 'form' : 'none')));
     const ckLabel = ck === 'email' ? 'email（邮箱）' : (ck === 'form' ? 'form（官网表单）' : 'none（暂无联系路径）');
     return '<div class="shadow-card ' + (disabled ? 'disabled' : '') + '" data-card-id="' + esc(c.id) + '">' +
-      '<div class="shadow-card-title">' + badge + '<b>' + esc(title) + '</b>' +
+      '<div class="shadow-card-title">' + badge + backfillBadge + '<b>' + esc(title) + '</b>' +
         '<span class="mono muted">' + esc(c.root_domain || c.domain || '') + '</span>' +
         '<span class="badge info">' + esc(ckLabel) + '</span>' +
         '<span class="badge ' + (String(c.verdict || '') === 'green' ? 'ok' : 'muted') + '">' + esc(shadowVerdictZh(c.verdict || '')) + '</span>' +

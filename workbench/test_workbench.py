@@ -11935,6 +11935,61 @@ def test_v43_s1_acceptance():
           prod_before == prod_after,
           "changed=%s" % [k for k in set(prod_before) | set(prod_after) if prod_before.get(k) != prod_after.get(k)])
 
+def test_v43_backfill_pending_visibility():
+    print("\n[M33] run#2 补充：模拟卡「背调待补」可见性与晋升硬门禁")
+    from workbench import shadow_cards as sc
+    from workbench import shadow_db as sdb
+
+    with tempfile.TemporaryDirectory(prefix="wb_bp_", ignore_cleanup_errors=True) as tmp:
+        with api_env(tmp) as (dst, out, tools, envfile):
+            sp = Path(tmp) / "shadow_leads.db"
+            sdb.init_shadow_db(db_path=sp, main_db_path=dst, sources_path=tools / "sources.json")
+            con = sqlite3.connect(str(sp))
+            con.row_factory = sqlite3.Row
+            try:
+                cid = int(con.execute(
+                    "INSERT INTO candidates(source,handle,name,company,domain,root_domain,location,"
+                    "status,fetched,score,website,bucket,tree_node_id,f_what,f_hook,f_pain,"
+                    "emails,verified_email,found_on,enriched_on) "
+                    "VALUES ('websearch',?,?,?,?,?,'德国','new',1,7,?,?,?, '', '', '', '', '',"
+                    "'2026-12-26','2026-12-26')",
+                    ("h-bp-sampled.example", "BP Sampled", "BP Sampled Co",
+                     "bp-sampled.example", "bp-sampled.example", "https://bp-sampled.example",
+                     "unknown", "industry/animatronics")).lastrowid)
+                con.execute(
+                    "INSERT INTO shadow_boost_hits(run_id,batch_id,query_id,candidate_id,root_domain,"
+                    "attribution,sample_rank,stage,evidence_json,reason,updated_at) "
+                    "VALUES (1,1,1,?,?,'primary',1,'sampled','{}','','2026-12-26T00:00:00')",
+                    (cid, "bp-sampled.example"))
+                con.commit()
+            finally:
+                con.close()
+            scon = sqlite3.connect(str(sp))
+            scon.row_factory = sqlite3.Row
+            try:
+                cards = sc.list_shadow_cards(scon, main_db_path=dst, limit=100)
+            finally:
+                scon.close()
+            card = next((x for x in cards if int(x.get("id") or 0) == cid), None)
+            err = None
+            try:
+                sc.promote_shadow_card_to_main(cid, main_db_path=dst, shadow_db_path=sp,
+                                               activity_path=out / "_bp_activity.jsonl")
+            except sc.CardError as e:
+                err = e
+            html = (ROOT / "workbench" / "static" / "index.html").read_text(encoding="utf-8")
+            check("run#2 补充：无 f_what 的已抽样海外候选在模拟卡可见且 backfill_pending=true；补齐前晋升返回缺必填字段拦截",
+                  bool(card) and card.get("backfill_pending") is True
+                  and "f_what" in (card.get("missing_fields") or [])
+                  and card.get("promotable") is False
+                  and "缺少必填字段" in str(card.get("block_reason") or "")
+                  and isinstance(err, sc.CardError) and err.reason == "incomplete_card"
+                  and "f_what" in str(err) and "f_hook" in str(err) and "f_pain" in str(err)
+                  and "背调待补" in html and "c.backfill_pending" in html,
+                  "card=%s err=%s" % (str(card)[:300] if card else None,
+                                      str(err) if err else None))
+
+
 def main():
     print("=== 工作台 M0 + M1 回归测试（临时库） ===")
     for fn in (test_file_lock, test_wal_concurrency, test_backup_db, test_feedback_migration,
@@ -11981,7 +12036,7 @@ def main():
                test_shadow_autopilot_chain_and_prune,
                test_shadow_review_fixes_m29,
                test_overview_lazy_fold_report_quota,
-               test_v43_s1_acceptance, test_v43_2a_h1_task_center, test_v43_2b_boost, test_v43_s4_trial_fixes, test_static_page_and_api_alignment, test_launcher_m4):
+               test_v43_s1_acceptance, test_v43_2a_h1_task_center, test_v43_2b_boost, test_v43_s4_trial_fixes, test_v43_backfill_pending_visibility, test_static_page_and_api_alignment, test_launcher_m4):
         try:
             fn()
         except Exception as e:  # noqa: BLE001
